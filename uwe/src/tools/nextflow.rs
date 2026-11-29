@@ -171,6 +171,7 @@ fn definition(
                 examples: Vec::new(),
                 conditions: Vec::new(),
                 active_when: None,
+                binding: None,
             }),
             // The meta map of nf-core modules is made from the sample, not given.
             "val" if declared.name == "meta" => {}
@@ -211,6 +212,7 @@ fn definition(
             created_when: None,
             optional: output.optional,
             schema: Json::Null,
+            capture: None,
         });
     }
     let directives: Vec<&str> = (process.directives.iter())
@@ -291,6 +293,7 @@ fn definition(
         description: meta_text("description"),
         source: Some(source),
         image: image.map(|name| Image { name, digest: None }),
+        command: None,
         license: (tool.as_ref()).and_then(|tool| first_text(tool.get("licence")?)),
         authors: (words("authors").into_iter())
             .map(|name| Author { name, orcid: None })

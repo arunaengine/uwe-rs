@@ -34,6 +34,9 @@ pub struct Node {
     /// Inputs fed from outside the graph, like workflow inputs, by input name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Supply>,
+    /// Extra command line arguments appended after the tool's bound options.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
 }
 
 /// A connection from an output of one node to an input of another.
@@ -127,6 +130,13 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
             values => values.clone(),
         };
         findings.extend(parameters::check(&definition.parameters, &values));
+        if !node.extra_args.is_empty() && !definition.runs_command() {
+            let reason = format!(
+                "extra_args requires a container tool with a command, which {} is not",
+                definition.id
+            );
+            findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, reason));
+        }
         let mut inputs = BTreeMap::new();
         let mut over = Vec::new();
         for (name, supply) in &node.given {

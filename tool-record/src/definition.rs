@@ -3,11 +3,16 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value as Json, json};
-use tool_definition::{Curation, Definition, Image, InputPort, OutputFormat, OutputPort, PortKind};
+use tool_definition::{
+    Command, Curation, Definition, Image, InputBinding, InputPort, OutputCapture, OutputFormat,
+    OutputPort, PortKind,
+};
 
 use crate::command::name;
-use crate::tool::{Kind, Tool};
+use crate::tool::{Binding, Kind, Tool};
 
 impl Tool {
     /// The definition of the tool, named like the file `record` writes. It names no source;
@@ -16,7 +21,18 @@ impl Tool {
         let id = name(&self.base_command);
         let mut inputs = Vec::new();
         let mut properties = Map::new();
+        let mut bindings = BTreeMap::new();
         for input in &self.inputs {
+            let binding = match &input.binding {
+                Binding::Position(position) => InputBinding {
+                    position: i32::try_from(*position).ok(),
+                    ..InputBinding::default()
+                },
+                Binding::Prefix(flag) => InputBinding {
+                    prefix: Some(flag.clone()),
+                    ..InputBinding::default()
+                },
+            };
             match port_kind(input.kind) {
                 Some(kind) => inputs.push(InputPort {
                     name: input.id.clone(),
@@ -36,6 +52,7 @@ impl Tool {
                     examples: Vec::new(),
                     conditions: Vec::new(),
                     active_when: None,
+                    binding: Some(binding),
                 }),
                 None => {
                     let mut schema = json!({"type": json_type(input.kind)});
@@ -43,6 +60,7 @@ impl Tool {
                         schema["default"] = default.clone();
                     }
                     properties.insert(input.id.clone(), schema);
+                    bindings.insert(input.id.clone(), binding);
                 }
             }
         }
@@ -58,6 +76,15 @@ impl Tool {
                 let format = (output.format.as_deref())
                     .map(|format| format.trim_start_matches("edam:").to_owned())
                     .or_else(|| tool_definition::formats::ending(glob).map(str::to_owned));
+                let capture = if self.stdout.as_deref() == Some(output.glob.as_str()) {
+                    Some(OutputCapture::Stdout)
+                } else if self.stderr.as_deref() == Some(output.glob.as_str()) {
+                    Some(OutputCapture::Stderr)
+                } else if !output.glob.is_empty() && !output.glob.contains("$(") {
+                    Some(OutputCapture::Glob(output.glob.clone()))
+                } else {
+                    None
+                };
                 Some(OutputPort {
                     name: output.id.clone(),
                     title: None,
@@ -69,12 +96,20 @@ impl Tool {
                     created_when: None,
                     optional: false,
                     schema: Json::Null,
+                    capture,
                 })
             })
             .collect();
         let parameters = match properties.is_empty() {
             true => Json::Null,
             false => json!({"type": "object", "properties": properties}),
+        };
+        let command = Command {
+            base: self.base_command.clone(),
+            arguments: Vec::new(),
+            bindings,
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
         };
         Definition {
             title: id.clone(),
@@ -83,6 +118,7 @@ impl Tool {
             description: Some(format!("Recorded from `{}`", self.base_command.join(" "))),
             source: None,
             image: (self.image.clone()).map(|name| Image { name, digest: None }),
+            command: (!command.is_empty()).then_some(command),
             license: None,
             authors: Vec::new(),
             citations: Vec::new(),

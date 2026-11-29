@@ -179,3 +179,36 @@ fn finds_local_paths() {
     );
     assert_eq!(tool.staged, ["run.py"]);
 }
+
+#[test]
+fn records_command_bindings() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("reads.txt"), "a\n").unwrap();
+    let words: Vec<String> = ["sort", "--parallel", "4", "reads.txt"]
+        .map(str::to_owned)
+        .to_vec();
+    let mut tool = parse(&words, folder.path());
+    tool.stdout = Some("sorted.txt".into());
+    tool.outputs.push(crate::tool::Output {
+        id: "sorted".into(),
+        kind: Kind::File,
+        glob: "sorted.txt".into(),
+        format: None,
+    });
+    let definition = tool.to_definition();
+    let command = definition.command.as_ref().expect("recorded command");
+    assert_eq!(command.base, ["sort"]);
+    assert_eq!(command.stdout.as_deref(), Some("sorted.txt"));
+    assert_eq!(
+        command
+            .bindings
+            .get("parallel")
+            .and_then(|binding| binding.prefix.as_deref()),
+        Some("--parallel")
+    );
+    assert!(definition.inputs[0].binding.is_some());
+    assert_eq!(
+        definition.outputs[0].capture,
+        Some(tool_definition::OutputCapture::Stdout)
+    );
+}

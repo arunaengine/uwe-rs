@@ -186,6 +186,7 @@ fn follows_input_format() {
         version: tool.version.clone(),
         parameters: json!({"quality": 20}),
         given,
+        extra_args: Vec::new(),
     };
     let edge = |from: &str, output: &str, to: &str, input: &str| Edge {
         from: End {
@@ -506,4 +507,123 @@ fn chosen_case_input() {
         Fit::Fits,
         "the fasta case takes FASTA: {report:?}"
     );
+}
+
+#[test]
+fn command_round_trip() {
+    let default_binding: tool_definition::InputBinding =
+        serde_json::from_str("{}").expect("empty binding decodes");
+    assert_eq!(default_binding, tool_definition::InputBinding::default());
+    assert!(default_binding.separate);
+
+    let container = tool(json!({
+        "id": "samtools_sort",
+        "version": "1.21",
+        "title": "Sort BAM",
+        "source": {"kind": "container", "address": "oci://samtools", "revision": "1.21"},
+        "image": {"name": "quay.io/biocontainers/samtools:1.21", "digest": "sha256:abc"},
+        "command": {
+            "base": ["samtools", "sort"],
+            "arguments": [
+                {"input": "threads"},
+                {"input": "by_name", "prefix": "-n"},
+                "-o",
+                "sorted.bam",
+                {"input": "reads"}
+            ],
+            "bindings": {
+                "threads": {"position": 1, "prefix": "-@"}
+            },
+            "stdout": "sort.log"
+        },
+        "inputs": [{
+            "name": "reads",
+            "kind": "file",
+            "formats": [BAM],
+            "binding": {"position": 2}
+        }],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "threads": {"type": "integer", "default": 2},
+                "by_name": {"type": "boolean"}
+            }
+        },
+        "outputs": [{
+            "name": "sorted",
+            "kind": "file",
+            "format": {"terms": [BAM]},
+            "capture": {"glob": "sorted.bam"}
+        }]
+    }));
+    assert!(container.runs_command());
+    let serialized = serde_json::to_value(&container).expect("serializes");
+    assert_eq!(tool(serialized), container);
+
+    // A CWL tool carrying command metadata still runs via its CWL source, not as a container task.
+    let mut cwl = container.clone();
+    cwl.source = Some(tool_definition::Source {
+        kind: tool_definition::SourceKind::Cwl,
+        address: "sort.cwl".into(),
+        revision: "1".into(),
+    });
+    assert!(!cwl.runs_command());
+
+    // Unknown fields inside command and binding are refused.
+    assert!(serde_json::from_value::<tool_definition::InputBinding>(json!({"extra": 1})).is_err());
+    assert!(serde_json::from_value::<tool_definition::Command>(json!({"shell": true})).is_err());
+}
+
+#[test]
+fn checks_extra_args() {
+    let container = tool(json!({
+        "id": "runner",
+        "version": "1",
+        "title": "Runner",
+        "source": {"kind": "container", "address": "oci://runner", "revision": "1"},
+        "image": {"name": "debian:stable-slim"},
+        "command": {"base": ["sort"]},
+        "inputs": [{"name": "text", "kind": "file", "binding": {"position": 1}}],
+        "outputs": [{"name": "sorted", "kind": "file", "capture": "stdout"}]
+    }));
+    let cwl = tool(json!({
+        "id": "cwl_sort",
+        "version": "1",
+        "title": "CWL Sort",
+        "source": {"kind": "cwl", "address": "sort.cwl", "revision": "1"},
+        "command": {"base": ["sort"]},
+        "inputs": [{"name": "text", "kind": "file"}],
+        "outputs": [{"name": "sorted", "kind": "file"}]
+    }));
+    let supply = serde_json::to_value(file(&[BAM], Cardinality::One)).expect("json");
+    let graph: Graph = serde_json::from_value(json!({
+        "nodes": [
+            {
+                "id": "ok",
+                "tool": "runner",
+                "version": "1",
+                "given": {"text": supply.clone()},
+                "extra_args": ["-u", "-r"]
+            },
+            {
+                "id": "bad",
+                "tool": "cwl_sort",
+                "version": "1",
+                "given": {"text": supply},
+                "extra_args": ["-u"]
+            }
+        ],
+        "edges": []
+    }))
+    .expect("a graph");
+    let report = graph::check(&graph, &[container, cwl]);
+    assert_eq!(report.nodes[0].fit, Fit::Fits, "{:?}", report.nodes[0]);
+    assert_eq!(
+        report.nodes[1].fit,
+        Fit::DoesNotFit,
+        "{:?}",
+        report.nodes[1]
+    );
+    assert_eq!(report.nodes[1].findings[0].aspect, Aspect::Parameter);
+    assert!(report.nodes[1].findings[0].reason.contains("extra_args"));
 }

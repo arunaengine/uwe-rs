@@ -103,6 +103,7 @@ fn definition(template: &Template, source: tool_definition::Source) -> Definitio
             examples: Vec::new(),
             conditions: Vec::new(),
             active_when: None,
+            binding: None,
         })
         .collect();
     let mut properties = Map::new();
@@ -142,6 +143,7 @@ fn definition(template: &Template, source: tool_definition::Source) -> Definitio
         created_when: None,
         optional: false,
         schema: json!({"type": "string"}),
+        capture: None,
     });
     let files = (template.outputs.artifacts.iter()).map(|artifact| OutputPort {
         name: artifact.name.clone(),
@@ -154,6 +156,7 @@ fn definition(template: &Template, source: tool_definition::Source) -> Definitio
         created_when: None,
         optional: artifact.optional,
         schema: Json::Null,
+        capture: None,
     });
     Definition {
         id: template.name.clone(),
@@ -164,6 +167,7 @@ fn definition(template: &Template, source: tool_definition::Source) -> Definitio
         description: None,
         source: Some(source),
         image,
+        command: None,
         license: None,
         authors: Vec::new(),
         citations: Vec::new(),

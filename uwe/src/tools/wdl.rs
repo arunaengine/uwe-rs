@@ -67,6 +67,7 @@ fn definition(document: &wir::Document, name: &str, source: tool_definition::Sou
                 examples: Vec::new(),
                 conditions: Vec::new(),
                 active_when: None,
+                binding: None,
             }),
             None => {
                 let mut schema = value_schema(&port.r#type, defs);
@@ -98,6 +99,7 @@ fn definition(document: &wir::Document, name: &str, source: tool_definition::Sou
                 created_when: None,
                 optional: false,
                 schema: Json::Null,
+                capture: None,
             }
         })
         .collect();
@@ -135,6 +137,7 @@ fn definition(document: &wir::Document, name: &str, source: tool_definition::Sou
         description: None,
         source: Some(source),
         image: image.map(|name| Image { name, digest: None }),
+        command: None,
         license: None,
         authors: Vec::new(),
         citations: Vec::new(),

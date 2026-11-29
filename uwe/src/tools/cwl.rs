@@ -3,14 +3,17 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use cwl_parser::model::{Class, Dynamic, Expression, Part, RequirementClass, Type, short_name};
+use cwl_parser::model::{
+    Class, CommandLineBinding, Dynamic, Expression, Part, RequirementClass, Type, short_name,
+};
 use serde_json::{Map, Value as Json, json};
 use tool_definition::edam::term_id;
 use tool_definition::{
-    Cardinality, Condition, Curation, Definition, Image, InputPort, OutputFormat, OutputPort,
-    PortKind, Resources, SourceKind, ValueType,
+    Cardinality, Command, Condition, Curation, Definition, Image, InputBinding, InputPort,
+    OutputCapture, OutputFormat, OutputPort, PortKind, Resources, SourceKind, ValueType,
 };
 
 /// The definition of the CommandLineTool in the file, or of each CommandLineTool of a packed
@@ -59,15 +62,12 @@ fn definition(
     }
     let document = loader.load(&reference).map_err(|error| error.to_string())?;
     let process = &document.process;
-    let class = match &process.class {
-        Class::CommandLineTool(_) => None,
-        Class::ExpressionTool(_) => Some("ExpressionTool"),
-        Class::Workflow(_) => Some("Workflow"),
-        Class::Operation => Some("Operation"),
+    let tool = match &process.class {
+        Class::CommandLineTool(tool) => tool,
+        Class::ExpressionTool(_) => return Err("a CWL ExpressionTool is not a tool".to_owned()),
+        Class::Workflow(_) => return Err("a CWL Workflow is not a tool".to_owned()),
+        Class::Operation => return Err("a CWL Operation is not a tool".to_owned()),
     };
-    if let Some(class) = class {
-        return Err(format!("a CWL {class} is not a tool"));
-    }
     let requirements: Vec<&RequirementClass> = (process.requirements.iter())
         .chain(&process.hints)
         .map(|requirement| &requirement.class)
@@ -108,6 +108,7 @@ fn definition(
         .unwrap_or_else(|| "1.0".to_owned());
     let mut inputs = Vec::new();
     let mut properties = Map::new();
+    let mut bindings = BTreeMap::new();
     let mut required = Vec::new();
     for input in &process.inputs {
         let name = short_name(&input.id).to_owned();
@@ -116,6 +117,7 @@ fn definition(
             serde_json::from_str(&cwl_runtime::Value::from_node(node).to_json()).ok()
         });
         let description = Some(input.doc.join("\n")).filter(|text| !text.is_empty());
+        let binding = input.binding.as_ref().map(input_binding);
         match file_kind(inner) {
             Some((kind, cardinality)) => inputs.push(InputPort {
                 name,
@@ -133,6 +135,7 @@ fn definition(
                     false => vec![Condition::Indexed],
                 },
                 active_when: None,
+                binding,
             }),
             None => {
                 let mut schema = value_schema(inner);
@@ -146,6 +149,9 @@ fn definition(
                     Some(default) => schema["default"] = default,
                     None if !optional => required.push(json!(name)),
                     None => {}
+                }
+                if let Some(binding) = binding {
+                    bindings.insert(name.clone(), binding);
                 }
                 properties.insert(name, schema);
             }
@@ -163,6 +169,16 @@ fn definition(
                 PortKind::Value(_) => value_schema(inner),
                 _ => Json::Null,
             };
+            let capture = match inner {
+                Type::Stdout => Some(OutputCapture::Stdout),
+                Type::Stderr => Some(OutputCapture::Stderr),
+                _ => output.binding.as_ref().and_then(|binding| {
+                    let [single] = binding.glob.as_slice() else {
+                        return None;
+                    };
+                    literal(single).map(OutputCapture::Glob)
+                }),
+            };
             OutputPort {
                 name: short_name(&output.id).to_owned(),
                 title: output.label.clone(),
@@ -174,6 +190,7 @@ fn definition(
                 created_when: None,
                 optional,
                 schema,
+                capture,
             }
         })
         .collect();
@@ -184,6 +201,13 @@ fn definition(
             parameters["required"] = Json::Array(required);
         }
     }
+    let command = Command {
+        base: tool.base_command.clone(),
+        arguments: Vec::new(),
+        bindings,
+        stdout: tool.stdout.as_ref().and_then(literal),
+        stderr: tool.stderr.as_ref().and_then(literal),
+    };
     // A tool of a packed document names its process after the file, as a run takes it.
     let mut source = super::source(SourceKind::Cwl, path)?;
     if let Some(fragment) = fragment {
@@ -196,6 +220,7 @@ fn definition(
         description: Some(process.doc.join("\n")).filter(|text| !text.is_empty()),
         source: Some(source),
         image,
+        command: (!command.is_empty()).then_some(command),
         license: None,
         authors: Vec::new(),
         citations: Vec::new(),
@@ -280,6 +305,20 @@ fn value_schema(value_type: &Type) -> Json {
             json!({"type": "object", "properties": fields})
         }
         _ => json!({}),
+    }
+}
+
+/// Converts a CWL input binding into a tool-definition binding; dynamic positions are omitted.
+fn input_binding(binding: &CommandLineBinding) -> InputBinding {
+    let position = match binding.position {
+        Some(Dynamic::Value(value)) => i32::try_from(value).ok(),
+        _ => None,
+    };
+    InputBinding {
+        position,
+        prefix: binding.prefix.clone(),
+        separate: binding.separate,
+        separator: binding.item_separator.clone(),
     }
 }
 

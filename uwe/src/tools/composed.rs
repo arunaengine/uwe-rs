@@ -245,6 +245,9 @@ impl ComposedWorkflow {
             {
                 step.insert("parameters".into(), node.parameters.clone());
             }
+            if !node.extra_args.is_empty() {
+                step.insert("extra_args".into(), json!(node.extra_args));
+            }
             steps.insert(node.id.clone(), Json::Object(step));
         }
         object.insert("steps".into(), Json::Object(steps));
@@ -330,7 +333,7 @@ pub fn from_json(value: &Json) -> Result<ComposedWorkflow, String> {
         let step = step
             .as_object()
             .ok_or_else(|| format!("step {id} is not a mapping"))?;
-        let known = ["tool", "version", "in", "parameters"];
+        let known = ["tool", "version", "in", "parameters", "extra_args"];
         if let Some(key) = step.keys().find(|key| !known.contains(&key.as_str())) {
             return Err(format!("step {id}: unknown key {key}"));
         }
@@ -341,12 +344,25 @@ pub fn from_json(value: &Json) -> Result<ComposedWorkflow, String> {
             Some(Json::Number(number)) => number.to_string(),
             _ => String::new(),
         };
+        let extra_args = match step.get("extra_args") {
+            None => Vec::new(),
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("step {id}: extra_args must be a list of strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(format!("step {id}: extra_args must be a list of strings")),
+        };
         workflow.graph.nodes.push(Node {
             id: id.clone(),
             tool: tool.to_owned(),
             version,
             parameters: step.get("parameters").cloned().unwrap_or(Json::Null),
             given: Default::default(),
+            extra_args,
         });
         for (port, from) in step
             .get("in")
@@ -677,6 +693,34 @@ outputs:
             parse(&missing)
                 .unwrap_err()
                 .contains("no workflow input nothing")
+        );
+    }
+
+    #[test]
+    fn keeps_extra_args() {
+        let text = TEXT.replace(
+            "title: Counts",
+            "title: Counts\n    extra_args:\n      - --strict\n      - --limit=10",
+        );
+        let workflow = parse(&text).expect("a composed workflow");
+        assert_eq!(
+            workflow.graph.nodes[1].extra_args,
+            ["--strict", "--limit=10"]
+        );
+        let written = workflow.to_yaml();
+        assert_eq!(parse(&written), Ok(workflow), "{written}");
+
+        let bad_type = TEXT.replace("title: Counts", "title: Counts\n    extra_args: --strict");
+        assert!(
+            parse(&bad_type)
+                .unwrap_err()
+                .contains("extra_args must be a list of strings")
+        );
+        let bad_item = TEXT.replace("title: Counts", "title: Counts\n    extra_args: [1]");
+        assert!(
+            parse(&bad_item)
+                .unwrap_err()
+                .contains("extra_args must be a list of strings")
         );
     }
 }

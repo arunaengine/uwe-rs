@@ -40,6 +40,7 @@ impl Tool {
         let representable = self.can_represent_command();
         let mut inputs = Vec::new();
         let mut properties = Map::new();
+        let mut required = Vec::new();
         let mut bindings = BTreeMap::new();
         for (order, input) in self.inputs.iter().enumerate() {
             let binding = representable.then(|| {
@@ -87,6 +88,8 @@ impl Tool {
                     let mut schema = json!({"type": json_type(input.kind)});
                     if let Some(default) = &input.default {
                         schema["default"] = default.clone();
+                    } else {
+                        required.push(Json::String(input.id.clone()));
                     }
                     properties.insert(input.id.clone(), schema);
                     if let Some(binding) = binding {
@@ -136,7 +139,13 @@ impl Tool {
             .collect();
         let parameters = match properties.is_empty() {
             true => Json::Null,
-            false => json!({"type": "object", "properties": properties}),
+            false => {
+                let mut schema = json!({"type": "object", "properties": properties});
+                if !required.is_empty() {
+                    schema["required"] = Json::Array(required);
+                }
+                schema
+            }
         };
         let command = representable.then(|| Command {
             base: self.base_command.clone(),

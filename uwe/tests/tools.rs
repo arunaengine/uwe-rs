@@ -2787,3 +2787,245 @@ outputs:
     lower(&ov_wf, &library, (root, &root.join("gen-override")))
         .expect("guaranteed null overrides step fallback manual during lowering");
 }
+
+#[test]
+fn replays_recorded_tools() {
+    use uwe::tools::composed;
+    use uwe::tools::lowering::lower;
+    use wir_runtime::{Settings, WirDriver};
+    use workflow_graph::{Launch, Simulator, execute};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    let replay_cwl = |label: &str, cwl_path: &Path| -> Vec<String> {
+        let doc = cwl_parser::load_file(cwl_path, Default::default()).expect("loads cwl");
+        let base = cwl_path.parent().expect("cwl dir");
+        let lowered = cwl_lowering::lower(&doc, base).expect("lowers cwl");
+        let wir_path = root.join(format!("{label}-cwl.wir.json"));
+        std::fs::write(
+            &wir_path,
+            serde_json::to_string_pretty(&lowered.document).expect("json"),
+        )
+        .expect("writes cwl wir");
+        let in_path = root.join(format!("{label}-cwl.in.json"));
+        std::fs::write(&in_path, "{}").expect("writes empty inputs");
+        let launch = Launch {
+            target: wir_path,
+            inputs: Some(in_path),
+            scratch: root.join(format!("scratch-{label}-cwl")),
+            output_dir: Some(root.join(format!("out-{label}-cwl"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        )
+        .expect("cwl driver");
+        let mut sim = Simulator::new(root.join(format!("sim-{label}-cwl")));
+        let run = execute(label, &mut driver, &mut sim)
+            .into_result()
+            .expect("replays cwl");
+        run.nodes[0].task.command.clone()
+    };
+
+    let replay_tool =
+        |label: &str, mut def: tool_definition::Definition, params: serde_json::Value| {
+            def.source = None;
+            def.image = Some(tool_definition::Image {
+                name: "alpine:3.20".into(),
+                digest: None,
+            });
+            let id = def.id.clone();
+            let version = def.version.clone();
+            let mut lib = ToolLibrary::new();
+            lib.add(def, None);
+            let wf_json = json!({
+                "uwe_version": "1",
+                "name": label,
+                "steps": {
+                    "run": {
+                        "tool": id,
+                        "version": version,
+                        "parameters": params
+                    }
+                }
+            });
+            let mut wf = composed::from_json(&wf_json).expect("parses");
+            wf.resolve(&mut lib, None).expect("resolves");
+            let lowered = lower(&wf, &lib, (root, &root.join(format!("gen-{label}"))))?;
+            let wir_path = root.join(format!("{label}-tool.wir.json"));
+            std::fs::write(
+                &wir_path,
+                serde_json::to_string_pretty(&lowered.document).expect("json"),
+            )
+            .expect("writes tool wir");
+            let in_path = root.join(format!("{label}-tool.in.json"));
+            std::fs::write(&in_path, "{}").expect("writes empty inputs");
+            let launch = Launch {
+                target: wir_path,
+                inputs: Some(in_path),
+                scratch: root.join(format!("scratch-{label}-tool")),
+                output_dir: Some(root.join(format!("out-{label}-tool"))),
+                simulated: true,
+                ..Launch::default()
+            };
+            let mut driver = WirDriver::new(
+                &launch,
+                Settings {
+                    print: false,
+                    ..Settings::default()
+                },
+            )
+            .expect("tool driver");
+            let mut sim = Simulator::new(root.join(format!("sim-{label}-tool")));
+            let run = execute(label, &mut driver, &mut sim)
+                .into_result()
+                .expect("replays tool");
+            Ok::<Vec<String>, uwe::tools::LoweringError>(run.nodes[0].task.command.clone())
+        };
+
+    // Subcommand followed by attached option keeps exact argument order in both formats.
+    let order_dir = root.join("rec-order");
+    std::fs::create_dir_all(&order_dir).expect("order dir");
+    let order_rec = tool_record::record(&tool_record::Request {
+        command: vec!["echo".into(), "log".into(), "--format=oneline".into()],
+        name: Some("ordered".into()),
+        image: None,
+        folder: order_dir.clone(),
+        format: tool_record::Format::Both,
+    })
+    .expect("records ordered");
+    assert_eq!(
+        replay_cwl("ordered", &order_rec.path),
+        ["echo", "log", "--format=oneline"]
+    );
+    let order_def: tool_definition::Definition = serde_json::from_str(
+        &std::fs::read_to_string(order_rec.definition.expect("tool json")).expect("reads"),
+    )
+    .expect("parses def");
+    assert_eq!(
+        replay_tool("ordered", order_def, json!({})).expect("replays ordered tool"),
+        ["echo", "log", "--format=oneline"]
+    );
+
+    // Empty attached value (`--suffix=`) replays as the single word `--suffix=` in both formats.
+    let empty_dir = root.join("rec-empty");
+    std::fs::create_dir_all(&empty_dir).expect("empty dir");
+    let empty_rec = tool_record::record(&tool_record::Request {
+        command: vec!["echo".into(), "--suffix=".into()],
+        name: Some("emptyval".into()),
+        image: None,
+        folder: empty_dir.clone(),
+        format: tool_record::Format::Both,
+    })
+    .expect("records empty attached value");
+    assert_eq!(
+        replay_cwl("emptyval", &empty_rec.path),
+        ["echo", "--suffix="]
+    );
+    let empty_def: tool_definition::Definition = serde_json::from_str(
+        &std::fs::read_to_string(empty_rec.definition.expect("tool json")).expect("reads"),
+    )
+    .expect("parses def");
+    assert_eq!(
+        replay_tool("emptyval", empty_def, json!({})).expect("replays empty tool"),
+        ["echo", "--suffix="]
+    );
+
+    // Standalone `.tool.json` requires unsupplied redacted credentials and forwards replacements.
+    let cred_dir = root.join("rec-cred");
+    std::fs::create_dir_all(&cred_dir).expect("cred dir");
+    let cred_rec = tool_record::record(&tool_record::Request {
+        command: vec![
+            "echo".into(),
+            "--api-key=secret_token_99".into(),
+            "ok".into(),
+        ],
+        name: Some("credtool".into()),
+        image: None,
+        folder: cred_dir.clone(),
+        format: tool_record::Format::Tool,
+    })
+    .expect("records cred tool");
+    let cred_text = std::fs::read_to_string(&cred_rec.path).expect("reads cred tool");
+    assert!(!cred_text.contains("secret_token_99"), "{cred_text}");
+    let cred_def: tool_definition::Definition =
+        serde_json::from_str(&cred_text).expect("parses cred def");
+    assert!(
+        replay_tool("cred-missing", cred_def.clone(), json!({})).is_err(),
+        "omitting redacted credential must fail before launch"
+    );
+    assert_eq!(
+        replay_tool("cred-given", cred_def, json!({"api_key": "fresh_tok"}))
+            .expect("replays with replacement credential"),
+        ["echo", "--api-key=fresh_tok", "ok"]
+    );
+
+    // `uwe tool run` resolves plain-name `$anchor` references (`#limit`) to integer CLI flags.
+    let anchor_dir = root.join("anchor-tools");
+    std::fs::create_dir_all(&anchor_dir).expect("anchor dir");
+    let anchor_tool = json!({
+        "id": "anchored",
+        "version": "1",
+        "title": "Anchored integer tool",
+        "source": {"kind": "container", "address": "oci://anchored", "revision": "1"},
+        "image": {"name": "alpine:3.20"},
+        "command": {
+            "base": ["echo"],
+            "bindings": {"count": {"prefix": "--count", "position": 1}}
+        },
+        "parameters": {
+            "$id": "https://example.com/schemas/root.json",
+            "$defs": {
+                "min_five": {"$anchor": "limit", "type": "integer", "minimum": 5}
+            },
+            "type": "object",
+            "properties": {"count": {"$ref": "#limit"}},
+            "required": ["count"]
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    });
+    std::fs::write(
+        anchor_dir.join("anchored.tool.json"),
+        serde_json::to_string_pretty(&anchor_tool).expect("json"),
+    )
+    .expect("writes anchored tool");
+    let (ok_code, ok_out, ok_err) = uwe(
+        root,
+        &[
+            "tool",
+            "run",
+            "-executor",
+            "simulator",
+            "-tools",
+            "anchor-tools",
+            "anchored",
+            "--count",
+            "6",
+        ],
+    );
+    assert_eq!(
+        ok_code, 0,
+        "anchored integer #limit must run:\n{ok_out}\n{ok_err}"
+    );
+    let (bad_code, _, _) = uwe(
+        root,
+        &[
+            "tool",
+            "run",
+            "-executor",
+            "simulator",
+            "-tools",
+            "anchor-tools",
+            "anchored",
+            "--count",
+            "2",
+        ],
+    );
+    assert_ne!(bad_code, 0, "--count 2 must fail minimum: 5 behind #limit");
+}

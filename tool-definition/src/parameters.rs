@@ -9,7 +9,7 @@ use serde_json::{Map, Value as Json};
 
 use crate::finding::{Aspect, Finding, Fit};
 
-/// Follows local JSON-pointer `$ref` chains, respecting nested `$id` schema resource roots.
+/// Follows local `$ref` chains (JSON pointers and plain-name `$anchor`s) within schema resources.
 pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
     let mut base = root;
     let mut current = schema;
@@ -24,12 +24,63 @@ pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
         let Some(fragment) = pointer.strip_prefix('#') else {
             break;
         };
-        let Some(target) = base.pointer(fragment) else {
+        let Some(target) = resolve_fragment(base, fragment) else {
             break;
         };
         current = target;
     }
     current
+}
+
+/// Resolves a local fragment (`""`, JSON pointer `"/..."`, or plain-name `$anchor`) within `base`.
+fn resolve_fragment<'a>(base: &'a Json, fragment: &str) -> Option<&'a Json> {
+    if fragment.is_empty() || fragment.starts_with('/') {
+        return base.pointer(fragment);
+    }
+    find_anchor(base, fragment, true)
+}
+
+fn find_anchor<'a>(node: &'a Json, anchor: &str, is_root: bool) -> Option<&'a Json> {
+    match node {
+        Json::Array(items) => items
+            .iter()
+            .find_map(|item| find_anchor(item, anchor, false)),
+        Json::Object(map) => {
+            if !is_root && map.get("$id").and_then(Json::as_str).is_some() {
+                return None;
+            }
+            if map.get("$anchor").and_then(Json::as_str) == Some(anchor) {
+                return Some(node);
+            }
+            for (key, child) in map {
+                if matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
+                    continue;
+                }
+                if matches!(
+                    key.as_str(),
+                    "properties"
+                        | "patternProperties"
+                        | "$defs"
+                        | "definitions"
+                        | "dependentSchemas"
+                ) {
+                    if let Json::Object(entries) = child
+                        && let Some(found) = entries
+                            .values()
+                            .find_map(|entry| find_anchor(entry, anchor, false))
+                    {
+                        return Some(found);
+                    }
+                    continue;
+                }
+                if let Some(found) = find_anchor(child, anchor, false) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Collects declared `properties` from `schema`, including root `$ref` targets and `allOf` items.
@@ -70,7 +121,7 @@ fn collect_required(
     }
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
         && let Some(fragment) = pointer.strip_prefix('#')
-        && let Some(target) = base.pointer(fragment)
+        && let Some(target) = resolve_fragment(base, fragment)
     {
         let key = std::ptr::from_ref(target) as usize;
         if stack.insert(key) {
@@ -107,7 +158,7 @@ fn collect_properties(
     }
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
         && let Some(fragment) = pointer.strip_prefix('#')
-        && let Some(target) = base.pointer(fragment)
+        && let Some(target) = resolve_fragment(base, fragment)
     {
         let key = std::ptr::from_ref(target) as usize;
         if stack.insert(key) {
@@ -179,7 +230,7 @@ pub fn property_default<'a>(root: &'a Json, schema: &'a Json) -> Option<&'a Json
         let Some(fragment) = pointer.strip_prefix('#') else {
             break;
         };
-        let Some(target) = base.pointer(fragment) else {
+        let Some(target) = resolve_fragment(base, fragment) else {
             break;
         };
         current = target;
@@ -554,7 +605,7 @@ fn project_node(
     let mut branches = Vec::new();
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
         && let Some(fragment) = pointer.strip_prefix('#')
-        && let Some(target) = branch_root.pointer(fragment)
+        && let Some(target) = resolve_fragment(branch_root, fragment)
     {
         let key = std::ptr::from_ref(target) as usize;
         if stack.insert(key) {
@@ -847,6 +898,10 @@ mod tests {
         let bad_anchor = check_with_dynamic(&anchored_root, &json!({"count": 2}), &dynamic);
         assert_eq!(bad_anchor.len(), 1, "{bad_anchor:?}");
         assert_eq!(bad_anchor[0].fit, Fit::DoesNotFit);
+        assert_eq!(
+            resolve_ref(&anchored_root, &anchored_root["properties"]["count"])["type"],
+            json!("integer")
+        );
 
         // Property `$anchor` without a root `$id` also projects without duplicate anchor clashes.
         let bare_anchor = json!({

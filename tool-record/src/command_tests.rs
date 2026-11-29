@@ -178,6 +178,25 @@ fn hides_credential_options() {
     }
     assert!(inline_cwl.contains("separate: false"), "{inline_cwl}");
     assert!(inline_tool.contains("\"separate\":false"), "{inline_tool}");
+    let def = inline.to_definition();
+    assert_eq!(def.parameters["required"], json!(["api_key", "dsn"]));
+
+    // Empty attached value stays an empty string instead of probing the recording directory.
+    let empty_val = parsed("tool --suffix=");
+    assert_eq!(empty_val.inputs.len(), 1);
+    assert_eq!(empty_val.inputs[0].kind, Kind::String);
+    assert_eq!(empty_val.inputs[0].default, Some(json!("")));
+    assert_eq!(
+        empty_val.inputs[0].binding,
+        Binding::Attached("--suffix=".into())
+    );
+
+    // Subcommand before an attached option keeps monotonic CWL positions.
+    let ordered = parsed("git log --format=oneline").render();
+    assert!(
+        ordered.contains("log:\n    type: string\n    default: log\n    inputBinding:\n      position: 0\n  format:\n    type: string\n    default: oneline\n    inputBinding:\n      position: 1\n      prefix: \"--format=\"\n      separate: false\n"),
+        "{ordered}"
+    );
 }
 
 #[test]

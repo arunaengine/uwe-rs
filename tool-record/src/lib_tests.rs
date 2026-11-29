@@ -180,3 +180,20 @@ fn refuses_taken_names() {
         Err(Error::Empty)
     ));
 }
+
+#[test]
+fn refuses_piped_credentials() {
+    let folder = tempfile::tempdir().unwrap();
+    for line in [
+        "touch side.txt | cat --api-key=piped_secret_xyz",
+        "touch side.txt | cat --token piped_secret_abc",
+        "touch side.txt | cat postgres://u:piped_secret_pw@db/app",
+    ] {
+        let error = record(&request(folder.path(), line)).expect_err("piped credential refused");
+        assert!(matches!(error, Error::Credential), "{error}");
+        let shown = error.to_string();
+        assert!(!shown.contains("piped_secret"), "{shown}");
+        assert!(!folder.path().join("side.txt").exists());
+        assert!(!folder.path().join("touch.cwl").exists());
+    }
+}

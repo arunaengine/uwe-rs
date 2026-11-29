@@ -262,8 +262,49 @@ fn typed<'a>(word: &'a str, folder: &Path) -> (&'a str, Kind) {
     hinted.unwrap_or_else(|| (word, guess(word, folder)))
 }
 
+/// Whether words after the first `|` carry a recognized credential that cannot be parameterized.
+pub(crate) fn has_piped_credential(words: &[String]) -> bool {
+    let Some(at) = words.iter().position(|word| word == "|") else {
+        return false;
+    };
+    let piped: Vec<&str> = words[at + 1..].iter().map(String::as_str).collect();
+    let mut index = 0;
+    while index < piped.len() {
+        let word = piped[index];
+        if OPERATORS.contains(&word) {
+            index += 1;
+            continue;
+        }
+        if flag(word) {
+            if let Some((option, raw)) = split_attached(word) {
+                let (value, _) = typed(raw, Path::new("."));
+                if credential(option) || has_secret(value) {
+                    return true;
+                }
+            } else if let Some(next) = piped.get(index + 1)
+                && !OPERATORS.contains(next)
+            {
+                let (value, _) = typed(next, Path::new("."));
+                if credential(word) || (!flag(next) && has_secret(value)) {
+                    return true;
+                }
+                if !flag(next) {
+                    index += 1;
+                }
+            }
+        } else if has_secret(word) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 /// The type of a value: a file or folder that exists, an address, a number or text.
 fn guess(value: &str, folder: &Path) -> Kind {
+    if value.is_empty() {
+        return Kind::String;
+    }
     let path = folder.join(value);
     let address = ["http://", "https://", "ftp://", "s3://", "file://"];
     if path.is_file() || address.iter().any(|scheme| value.starts_with(scheme)) {

@@ -36,7 +36,7 @@ pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
 pub fn properties(schema: &Json) -> Map<String, Json> {
     let mut found = Map::new();
     let mut stack = BTreeSet::new();
-    collect_properties(schema, schema, &mut stack, &mut found);
+    collect_properties((schema, schema), schema, &mut stack, &mut found);
     found
 }
 
@@ -86,7 +86,7 @@ fn collect_required(
 }
 
 fn collect_properties(
-    root: &Json,
+    (doc_root, resource_root): (&Json, &Json),
     node: &Json,
     stack: &mut BTreeSet<usize>,
     found: &mut Map<String, Json>,
@@ -96,13 +96,13 @@ fn collect_properties(
     };
     let base = match source.get("$id").and_then(Json::as_str) {
         Some(_) => node,
-        None => root,
+        None => resource_root,
     };
     if let Some(map) = source.get("properties").and_then(Json::as_object) {
         for (key, value) in map {
             found
                 .entry(key.clone())
-                .or_insert_with(|| scoped_property(root, base, value));
+                .or_insert_with(|| scoped_property(doc_root, base, value));
         }
     }
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
@@ -111,13 +111,13 @@ fn collect_properties(
     {
         let key = std::ptr::from_ref(target) as usize;
         if stack.insert(key) {
-            collect_properties(base, target, stack, found);
+            collect_properties((doc_root, base), target, stack, found);
             stack.remove(&key);
         }
     }
     if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
         for branch in all_of {
-            collect_properties(base, branch, stack, found);
+            collect_properties((doc_root, base), branch, stack, found);
         }
     }
 }
@@ -130,7 +130,7 @@ fn scoped_property(root: &Json, base: &Json, property: &Json) -> Json {
         return property.clone();
     }
     let mut wrapped = property.clone();
-    embed_resource(base, &mut wrapped);
+    embed_resource(base, &mut wrapped, false);
     if let (Some(id), Some(map)) = (base.get("$id").cloned(), wrapped.as_object_mut()) {
         map.insert("$id".into(), id);
     }
@@ -266,16 +266,24 @@ fn errors_of(validator: &jsonschema::Validator, values: &Json) -> Vec<Finding> {
 fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json {
     let mut stack = BTreeSet::new();
     let mut counter = 0usize;
+    let root_id = schema.get("$id").and_then(Json::as_str);
     let mut out = project_node(
         (schema, schema, true),
-        (values, absent),
+        (root_id, values, absent),
         (&mut stack, &mut counter),
     );
-    embed_resource(schema, &mut out);
+    if let Some(id) = root_id {
+        embed_resource(schema, &mut out, true);
+        if let Some(map) = out.as_object_mut() {
+            map.insert("$id".into(), Json::String(projected_id(id, &mut counter)));
+        }
+    } else {
+        embed_resource(schema, &mut out, false);
+    }
     out
 }
 
-fn embed_resource(source: &Json, target: &mut Json) {
+fn embed_resource(source: &Json, target: &mut Json, keep_id: bool) {
     if !target.is_object() {
         return;
     }
@@ -291,28 +299,113 @@ fn embed_resource(source: &Json, target: &mut Json) {
     let prefix = format!("#/$defs/{root_key}");
     rewrite_refs(target, &prefix, true, true);
     let mut embedded = source.clone();
-    if let Some(map) = embedded.as_object_mut() {
-        map.remove("$id");
+    if !keep_id {
+        if let Some(map) = embedded.as_object_mut() {
+            map.remove("$id");
+        }
+        rewrite_refs(&mut embedded, &prefix, true, true);
     }
-    rewrite_refs(&mut embedded, &prefix, true, true);
     defs.insert(root_key, embedded);
     if let Some(object) = target.as_object_mut() {
         object.insert("$defs".into(), Json::Object(defs));
     }
 }
 
-fn projected_id(base: &str, counter: &mut usize) -> String {
+fn has_scheme(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn normalize_path(path: &str) -> String {
+    let leading = path.starts_with('/');
+    let trailing = path.ends_with('/') && path.len() > 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| *last != "..") {
+                    segments.pop();
+                } else if !leading {
+                    segments.push("..");
+                }
+            }
+            part => segments.push(part),
+        }
+    }
+    let mut out = String::new();
+    if leading {
+        out.push('/');
+    }
+    out.push_str(&segments.join("/"));
+    if trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn resolve_uri(parent: Option<&str>, reference: &str) -> String {
+    let clean = reference.split('#').next().unwrap_or(reference);
+    if has_scheme(clean) {
+        return clean.to_owned();
+    }
+    let Some(base) = parent.map(|uri| uri.split('#').next().unwrap_or(uri)) else {
+        return normalize_path(clean);
+    };
+    if let Some(rest) = clean.strip_prefix("//")
+        && let Some((scheme, _)) = base.split_once(':')
+    {
+        return format!("{scheme}://{rest}");
+    }
+    if let Some(after) = base.find("://") {
+        let start = after + 3;
+        let split = base[start..]
+            .find('/')
+            .map_or(base.len(), |offset| start + offset);
+        let origin = &base[..split];
+        let base_path = &base[split..];
+        if clean.starts_with('/') {
+            return format!("{origin}{}", normalize_path(clean));
+        }
+        let dir = match base_path.rfind('/') {
+            Some(at) => &base_path[..=at],
+            None => "/",
+        };
+        return format!("{origin}{}", normalize_path(&format!("{dir}{clean}")));
+    }
+    if clean.starts_with('/') {
+        return normalize_path(clean);
+    }
+    let dir = match base.rfind('/') {
+        Some(at) => &base[..=at],
+        None => "",
+    };
+    normalize_path(&format!("{dir}{clean}"))
+}
+
+fn projected_id(resolved: &str, counter: &mut usize) -> String {
     let index = *counter;
     *counter += 1;
     let suffix = format!("__uwe_projected_{index}");
-    let clean = base.split('#').next().unwrap_or(base);
-    if clean.contains("://")
-        && let Some((head, _)) = clean.rsplit_once('/')
-        && !head.ends_with('/')
-    {
-        return format!("{head}/{suffix}");
+    let clean = resolved.split('#').next().unwrap_or(resolved);
+    if let Some(after) = clean.find("://") {
+        let start = after + 3;
+        return match clean[start..].rfind('/') {
+            Some(offset) => format!("{}/{suffix}", &clean[..start + offset]),
+            None => format!("{clean}/{suffix}"),
+        };
     }
-    format!("urn:uwe:projected:{index}")
+    if has_scheme(clean) {
+        return format!("urn:uwe:projected:{index}");
+    }
+    match clean.rfind('/') {
+        Some(at) => format!("{}/{suffix}", &clean[..at]),
+        None => suffix,
+    }
 }
 
 fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) {
@@ -364,7 +457,7 @@ fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) 
 
 fn project_node(
     (root, node, is_root): (&Json, &Json, bool),
-    (values, absent): (&Json, &BTreeSet<&str>),
+    (parent_uri, values, absent): (Option<&str>, &Json, &BTreeSet<&str>),
     (stack, counter): (&mut BTreeSet<usize>, &mut usize),
 ) -> Json {
     if let Some(flag) = node.as_bool() {
@@ -376,6 +469,8 @@ fn project_node(
     let nested_id = (!is_root)
         .then(|| source.get("$id").and_then(Json::as_str))
         .flatten();
+    let resolved_id = nested_id.map(|id| resolve_uri(parent_uri, id));
+    let next_uri = resolved_id.as_deref().or(parent_uri);
     let branch_root = match nested_id {
         Some(_) => node,
         None => root,
@@ -435,7 +530,7 @@ fn project_node(
         if stack.insert(key) {
             branches.push(project_node(
                 (branch_root, target, false),
-                (values, absent),
+                (next_uri, values, absent),
                 (stack, counter),
             ));
             stack.remove(&key);
@@ -445,7 +540,7 @@ fn project_node(
         for branch in all_of {
             branches.push(project_node(
                 (branch_root, branch, false),
-                (values, absent),
+                (next_uri, values, absent),
                 (stack, counter),
             ));
         }
@@ -454,10 +549,10 @@ fn project_node(
         own.insert("allOf".into(), Json::Array(branches));
     }
     let mut projected = Json::Object(own);
-    if let Some(id) = nested_id {
-        embed_resource(node, &mut projected);
+    if let Some(id) = resolved_id {
+        embed_resource(node, &mut projected, false);
         if let Some(map) = projected.as_object_mut() {
-            map.insert("$id".into(), Json::String(projected_id(id, counter)));
+            map.insert("$id".into(), Json::String(projected_id(&id, counter)));
         }
     }
     projected
@@ -611,6 +706,66 @@ mod tests {
             property_default(&nested_branch, &declared["count"]),
             Some(&json!(5))
         );
+
+        // Nested `$id` containing a child `allOf`/`$ref` keeps its resource context for defaults.
+        let nested_child = json!({
+            "$id": "https://example.com/schemas/root.json",
+            "$defs": {
+                "limit": {"type": "integer", "minimum": 1, "default": 99},
+                "shared": {
+                    "$id": "shared",
+                    "type": "integer",
+                    "minimum": 5
+                }
+            },
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "allOf": [
+                {
+                    "$id": "parts/options",
+                    "$defs": {
+                        "limit": {"type": "integer", "minimum": 1, "default": 5},
+                        "inner": {"properties": {"nested_limit": {"$ref": "#/$defs/limit"}}}
+                    },
+                    "allOf": [{"$ref": "#/$defs/inner"}],
+                    "properties": {"shared_count": {"$ref": "../shared"}},
+                    "if": {"properties": {"mode": {"const": "fast"}}},
+                    "then": {"required": ["extra"]}
+                }
+            ]
+        });
+        let child_props = properties(&nested_child);
+        assert_eq!(
+            property_default(&nested_child, &child_props["nested_limit"]),
+            Some(&json!(5)),
+            "property declared below nested $id must resolve nested $defs default, not outer 99"
+        );
+        assert!(
+            check_with_dynamic(&nested_child, &json!({"shared_count": 6}), &dynamic).is_empty(),
+            "relative $id parts/options must keep ../shared base URI during static projection"
+        );
+        let bad_shared = check_with_dynamic(&nested_child, &json!({"shared_count": 2}), &dynamic);
+        assert_eq!(bad_shared.len(), 1, "{bad_shared:?}");
+        assert_eq!(bad_shared[0].fit, Fit::DoesNotFit);
+
+        // Relative `$id` without a root `$id` also preserves relative references when projected.
+        let bare_relative = json!({
+            "$defs": {
+                "shared": {"$id": "shared", "type": "integer", "minimum": 5}
+            },
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "allOf": [
+                {
+                    "$id": "parts/options",
+                    "properties": {"count": {"$ref": "../shared"}},
+                    "if": {"properties": {"mode": {"const": "fast"}}},
+                    "then": {"required": ["extra"]}
+                }
+            ]
+        });
+        assert!(check_with_dynamic(&bare_relative, &json!({"count": 6}), &dynamic).is_empty());
+        assert!(!check_with_dynamic(&bare_relative, &json!({"count": 2}), &dynamic).is_empty());
 
         // Deep `$ref` chains beyond 16 hops resolve defaults; cycles terminate cleanly.
         let mut defs = Map::new();

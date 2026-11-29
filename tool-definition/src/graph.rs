@@ -34,6 +34,9 @@ pub struct Node {
     /// Inputs fed from outside the graph, like workflow inputs, by input name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Supply>,
+    /// Parameter names fed by optional null-only inputs that may be omitted or `null`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub null_params: BTreeSet<String>,
     /// Extra command line arguments appended after the tool's bound options.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
@@ -158,6 +161,22 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
                     check_parameter_supply(name, supply, &definition.parameters, &schema)
                 {
                     findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, problem));
+                }
+                dynamic.insert(name.clone());
+                continue;
+            }
+            if nextflow && name == "meta" {
+                continue;
+            }
+            let reason = format!("the tool has no input {name}");
+            findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
+        }
+        for name in &node.null_params {
+            if let Some(schema) = parameter_property(&definition.parameters, name) {
+                let resolved = parameters::resolve_ref(&definition.parameters, &schema);
+                if !matches_schema_type("null", resolved) {
+                    let reason = format!("parameter {name} does not accept a value of type null");
+                    findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, reason));
                 }
                 dynamic.insert(name.clone());
                 continue;

@@ -186,6 +186,7 @@ fn follows_input_format() {
         version: tool.version.clone(),
         parameters: json!({"quality": 20}),
         given,
+        null_params: Default::default(),
         extra_args: Vec::new(),
     };
     let edge = |from: &str, output: &str, to: &str, input: &str| Edge {

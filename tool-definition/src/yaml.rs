@@ -53,7 +53,11 @@ fn value(node: &Yaml) -> Result<Json, String> {
         Yaml::Mapping(entries) => {
             let mut object = Map::new();
             for (key, item) in entries {
-                object.insert(key_text(key)?, value(item)?);
+                let name = key_text(key)?;
+                if object.contains_key(&name) {
+                    return Err(format!("duplicate YAML key {name:?}"));
+                }
+                object.insert(name, value(item)?);
             }
             Json::Object(object)
         }
@@ -300,5 +304,9 @@ mod tests {
         assert_eq!(quoted["n"], json!("9223372036854775809"));
         let float = read("n: 9223372036854775809.0\n").expect("explicit float stays float");
         assert!(float["n"].is_f64());
+        assert!(
+            read("align: 1\n\"align\": 2\n").is_err(),
+            "quoted and unquoted duplicate keys must fail"
+        );
     }
 }

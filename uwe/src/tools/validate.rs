@@ -395,6 +395,8 @@ pub(super) fn validate_parameters(
                 values
                     .entry(end.port.clone())
                     .or_insert_with(|| default.clone());
+            } else if input.kinds.is_empty() && input.nullable && input.required {
+                values.entry(end.port.clone()).or_insert(Json::Null);
             }
         }
     }

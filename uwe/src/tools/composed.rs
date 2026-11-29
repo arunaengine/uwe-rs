@@ -134,11 +134,15 @@ impl ComposedWorkflow {
                     let port = tool.and_then(|tool| tool.input(&end.port));
                     if port.is_none() && tool.is_some() && input.kinds.is_empty() && input.nullable
                     {
-                        if !node.parameters.is_object() {
-                            node.parameters = json!({});
-                        }
-                        if let Json::Object(values) = &mut node.parameters {
-                            values.entry(end.port.clone()).or_insert(Json::Null);
+                        if input.required || input.default.is_some() {
+                            if !node.parameters.is_object() {
+                                node.parameters = json!({});
+                            }
+                            if let Json::Object(values) = &mut node.parameters {
+                                values.entry(end.port.clone()).or_insert(Json::Null);
+                            }
+                        } else {
+                            node.null_params.insert(end.port.clone());
                         }
                         continue;
                     }
@@ -376,6 +380,7 @@ pub fn from_json(value: &Json) -> Result<ComposedWorkflow, String> {
             version,
             parameters: step.get("parameters").cloned().unwrap_or(Json::Null),
             given: Default::default(),
+            null_params: Default::default(),
             extra_args,
         });
         for (port, from) in step

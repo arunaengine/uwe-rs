@@ -2598,4 +2598,135 @@ outputs:
         bad_opt_run.is_err(),
         "string must fail optional null-only runtime"
     );
+
+    // Duplicate step keys differing only in quoting fail parsing instead of overwriting.
+    let dup_steps = "\
+uwe_version: \"1\"
+name: dup_steps
+steps:
+  align:
+    tool: objdef
+    version: \"1\"
+  \"align\":
+    tool: objdef
+    version: \"1\"
+";
+    assert!(
+        composed::parse(dup_steps).is_err(),
+        "quoted and unquoted duplicate step names must be rejected"
+    );
+
+    // Optional null-only parameter stays dynamic in graph check so dependentRequired checks run.
+    let dep_tool: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "depnull",
+        "version": "1",
+        "title": "Dependent null guard",
+        "source": {"kind": "container", "address": "oci://depnull", "revision": "1"},
+        "image": {"name": "alpine:3.20"},
+        "command": {
+            "base": ["run"],
+            "bindings": {
+                "marker": {"prefix": "--mark", "position": 1},
+                "reason": {"prefix": "--reason", "position": 2}
+            }
+        },
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "marker": {"type": ["string", "null"]},
+                "reason": {"type": "string"}
+            },
+            "dependentRequired": {"marker": ["reason"]}
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    }))
+    .expect("dep tool");
+    library.add(dep_tool, None);
+    let opt_dep_yaml = "\
+uwe_version: \"1\"
+name: opt_dep
+inputs:
+  marker:
+    type: \"null\"
+steps:
+  run:
+    tool: depnull
+    version: \"1\"
+    in:
+      marker: marker
+outputs:
+  out: run/out
+";
+    let mut opt_wf = composed::parse(opt_dep_yaml).expect("parses opt_dep");
+    opt_wf.resolve(&mut library, None).expect("resolves");
+    let used = opt_wf.used_tools(&library);
+    let opt_report = tool_definition::graph::check(&opt_wf.graph_with(&used), &used);
+    assert_eq!(
+        opt_report.fit,
+        tool_definition::Fit::Fits,
+        "optional null-only input must stay dynamic for dependentRequired: {opt_report:?}"
+    );
+    let opt_lowered = lower(&opt_wf, &library, (root, &root.join("gen-dep"))).expect("lowers");
+    let dep_wir = root.join("opt_dep.wir.json");
+    std::fs::write(
+        &dep_wir,
+        serde_json::to_string_pretty(&opt_lowered.document).expect("json"),
+    )
+    .expect("writes dep wir");
+    let run_dep = |label: &str, payload: serde_json::Value| {
+        let in_path = root.join(format!("{label}.json"));
+        std::fs::write(&in_path, payload.to_string()).expect("writes inputs");
+        let launch = Launch {
+            target: dep_wir.clone(),
+            inputs: Some(in_path),
+            scratch: root.join(format!("scratch-{label}")),
+            output_dir: Some(root.join(format!("out-{label}"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        )
+        .expect("driver");
+        let mut sim = Simulator::new(root.join(format!("sim-{label}")));
+        execute(label, &mut driver, &mut sim).into_result()
+    };
+    assert!(
+        run_dep("dep-omit", json!({})).is_ok(),
+        "omitting optional null-only marker skips dependentRequired"
+    );
+    assert!(
+        run_dep("dep-null", json!({"marker": null})).is_err(),
+        "explicit null marker triggers dependentRequired for missing reason"
+    );
+
+    let req_dep_yaml = "\
+uwe_version: \"1\"
+name: req_dep
+inputs:
+  marker:
+    type: \"null\"
+    required: true
+steps:
+  run:
+    tool: depnull
+    version: \"1\"
+    in:
+      marker: marker
+outputs:
+  out: run/out
+";
+    let mut req_wf = composed::parse(req_dep_yaml).expect("parses req_dep");
+    req_wf.resolve(&mut library, None).expect("resolves");
+    let req_used = req_wf.used_tools(&library);
+    let req_report = tool_definition::graph::check(&req_wf.graph_with(&req_used), &req_used);
+    assert_eq!(
+        req_report.fit,
+        tool_definition::Fit::DoesNotFit,
+        "required null-only marker without reason fails dependentRequired statically"
+    );
 }

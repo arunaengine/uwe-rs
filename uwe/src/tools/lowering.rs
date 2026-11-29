@@ -322,36 +322,12 @@ pub fn lower(
             }),
             values: Default::default(),
         };
-        let scatter = !over.is_empty();
-        if scatter {
-            let body = format!("{path}.round");
-            let items: Vec<Port> = (inputs.iter())
-                .map(|port| match over.contains(&port.name) {
-                    true => Port {
-                        r#type: item_of(&port.r#type),
-                        ..port.clone()
-                    },
-                    false => port.clone(),
-                })
-                .collect();
-            let inner = Op {
-                inputs: items.clone(),
-                ..op
-            };
-            graphs.push(body_graph(&body, inner, &items, &outputs));
-            ops.push(map_op(&path, &body, &inputs, &outputs, &over));
-        } else {
-            ops.push(op);
-        }
-        let outputs = (outputs.into_iter())
-            .map(|port| match scatter {
-                true => Port {
-                    r#type: array(port.r#type.clone()),
-                    ..port
-                },
-                false => port,
-            })
-            .collect();
+        let outputs = finish_node(
+            &path,
+            op,
+            (&inputs, outputs, &over),
+            (&mut ops, &mut graphs),
+        );
         planned.push(Planned { path, outputs });
     }
     let endpoint = |end: &tool_definition::End| Endpoint {
@@ -529,7 +505,46 @@ pub fn name(text: &str) -> String {
     }
 }
 
-fn array(item: Type) -> Type {
+/// Adds `op` directly or wrapped in a `Map` op when `over` is non-empty; returns entry outputs.
+fn finish_node(
+    path: &str,
+    op: Op,
+    (inputs, outputs, over): (&[Port], Vec<Port>, &[String]),
+    (ops, graphs): (&mut Vec<Op>, &mut Vec<Graph>),
+) -> Vec<Port> {
+    let scatter = !over.is_empty();
+    if scatter {
+        let body = format!("{path}.round");
+        let items: Vec<Port> = (inputs.iter())
+            .map(|port| match over.contains(&port.name) {
+                true => Port {
+                    r#type: item_of(&port.r#type),
+                    ..port.clone()
+                },
+                false => port.clone(),
+            })
+            .collect();
+        let inner = Op {
+            inputs: items.clone(),
+            ..op
+        };
+        graphs.push(body_graph(&body, inner, &items, &outputs));
+        ops.push(map_op(path, &body, inputs, &outputs, over));
+    } else {
+        ops.push(op);
+    }
+    (outputs.into_iter())
+        .map(|port| match scatter {
+            true => Port {
+                r#type: array(port.r#type.clone()),
+                ..port
+            },
+            false => port,
+        })
+        .collect()
+}
+
+pub(super) fn array(item: Type) -> Type {
     Type::Array(ArrayType {
         items: Box::new(item),
         nonempty: false,
@@ -544,7 +559,7 @@ fn item_of(r#type: &Type) -> Type {
 }
 
 /// The wir type of a port of a tool definition.
-fn port_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
+pub(super) fn port_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
     let item = match kind {
         PortKind::File => Type::File(FileType::default()),
         PortKind::Directory => Type::Directory,
@@ -611,7 +626,7 @@ fn set_format(r#type: &mut Type, iri: &str) {
 }
 
 /// The wir type of a parameter value, from the value itself.
-fn json_type(value: &Json) -> Type {
+pub(super) fn json_type(value: &Json) -> Type {
     match value {
         Json::Null => Type::Optional(Box::new(Type::String)),
         Json::Bool(_) => Type::Bool,

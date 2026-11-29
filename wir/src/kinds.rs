@@ -101,8 +101,23 @@ impl<'d> Checker<'d> {
                 FileName::Input { input } => used.push(input),
             }
         }
+        if let (Some(FileName::Text(stdout)), Some(FileName::Text(stderr))) =
+            (&task.stdout, &task.stderr)
+            && stdout == stderr
+        {
+            self.report(
+                at,
+                Problem::Shape(
+                    "task streams".into(),
+                    "distinct stdout and stderr files".into(),
+                ),
+            );
+        }
         for capture in &task.captures {
             match &capture.from {
+                CaptureRule::Glob(pattern) if !inside(pattern) => {
+                    self.report(at, Problem::Outside(pattern.clone()));
+                }
                 CaptureRule::Patterns(input) => used.push(input),
                 CaptureRule::Results if task.results.is_none() => {
                     let why = "the results file of the task".into();
@@ -110,6 +125,9 @@ impl<'d> Checker<'d> {
                 }
                 _ => {}
             }
+        }
+        if let Some(check) = &task.parameter_schema {
+            used.extend(check.inputs.values());
         }
         if let Some(name) = task.results.as_ref().filter(|name| !inside(name)) {
             self.report(at, Problem::Outside(name.clone()));
@@ -593,9 +611,79 @@ fn absolute(path: &str) -> bool {
     path.starts_with('/') && !path.split('/').any(|part| part == "..")
 }
 
+/// Maximum brace-expanded branches checked for one output pattern.
+const MAX_BRACE_BRANCHES: usize = 256;
+
+/// Expands `{a,b}` brace groups up to `limit` branches; `None` if expansion exceeds `limit`.
+pub fn expand_braces(pattern: &str, limit: usize) -> Option<Vec<String>> {
+    let mut start = 0;
+    while let Some(offset) = pattern[start..].find('{') {
+        let open = start + offset;
+        if let Some((close, choices)) = brace_group(pattern, open) {
+            let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
+            let mut results = Vec::new();
+            for choice in choices {
+                let remaining = limit.checked_sub(results.len())?;
+                if remaining == 0 {
+                    return None;
+                }
+                let expanded = expand_braces(&format!("{head}{choice}{tail}"), remaining)?;
+                results.extend(expanded);
+            }
+            return Some(results);
+        }
+        start = open + 1;
+    }
+    (limit > 0).then(|| vec![pattern.to_owned()])
+}
+
+fn brace_group(pattern: &str, open: usize) -> Option<(usize, Vec<&str>)> {
+    let mut depth = 0;
+    let mut choices = Vec::new();
+    let mut from = open + 1;
+    for (offset, character) in pattern[open..].char_indices() {
+        let index = open + offset;
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    choices.push(&pattern[from..index]);
+                    return (choices.len() > 1).then_some((index, choices));
+                }
+            }
+            ',' if depth == 1 => {
+                choices.push(&pattern[from..index]);
+                from = index + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a path or brace-expanded glob pattern stays strictly inside the working folder.
+pub fn inside_workdir(path: &str) -> bool {
+    let safe_branch = |branch: &str| {
+        !branch.is_empty()
+            && !branch.starts_with('/')
+            && !branch.contains(['\\', '\0', '\n', '\r'])
+            && !branch.split('/').any(|part| part == "..")
+    };
+    if !safe_branch(path) {
+        return false;
+    }
+    let Some(branches) = expand_braces(path.trim_end_matches('/'), MAX_BRACE_BRANCHES) else {
+        return false;
+    };
+    branches
+        .iter()
+        .all(|branch| safe_branch(branch.trim_end_matches('/')))
+}
+
 /// Whether a path is relative and stays inside the working folder.
 fn inside(path: &str) -> bool {
-    !path.is_empty() && !path.starts_with('/') && !path.split('/').any(|part| part == "..")
+    inside_workdir(path)
 }
 
 /// Whether a type is a File, also inside an optional or an array, so contents can be loaded.

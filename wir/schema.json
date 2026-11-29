@@ -1106,6 +1106,19 @@
         "success_codes": { "type": "array", "items": { "type": "integer" } },
         "network": { "type": "boolean" },
         "shell": { "type": "boolean" },
+        "replaces_entrypoint": { "type": "boolean" },
+        "parameter_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema"],
+          "properties": {
+            "schema": {},
+            "inputs": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/name" }
+            }
+          }
+        },
         "stdout": { "$ref": "#/$defs/file_name" },
         "stderr": { "$ref": "#/$defs/file_name" },
         "workdir": { "type": "string" },

@@ -649,6 +649,7 @@ mod hooks;
 mod keyed;
 #[path = "kinds.rs"]
 mod kinds;
+pub use kinds::{expand_braces, inside_workdir};
 #[path = "operators.rs"]
 mod operators;
 #[path = "reductions.rs"]

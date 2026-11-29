@@ -135,6 +135,12 @@ pub struct Task {
     /// and input values that are not quoted, like CWL `ShellCommandRequirement`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell: bool,
+    /// Whether `command` replaces the image entrypoint instead of passing arguments to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaces_entrypoint: bool,
+    /// Parameter JSON Schema validated against bound task inputs before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_schema: Option<ParameterSchema>,
     /// How each output is read once the command has ended. Every output has one capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<Capture>,
@@ -193,6 +199,15 @@ pub struct Task {
     pub accept: Option<Closure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<Retry>,
+}
+
+/// Parameter JSON Schema and the task input port holding each raw parameter name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterSchema {
+    pub schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
 }
 
 /// When an attempt that is not accepted runs again, and how each attempt changes the task.

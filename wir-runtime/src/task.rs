@@ -34,6 +34,21 @@ pub fn build(
     bound: &Map<String, Json>,
     (settings, simulated): (&JavaScriptSettings, bool),
 ) -> Result<Task, String> {
+    if let Some(check) = &spec.parameter_schema {
+        let mut values = Map::new();
+        for (raw, port) in &check.inputs {
+            if let Some(value) = bound.get(port).filter(|value| !value.is_null()) {
+                values.insert(raw.clone(), value.clone());
+            }
+        }
+        let findings = tool_definition::parameters::check(&check.schema, &Json::Object(values));
+        if let Some(problem) = findings
+            .into_iter()
+            .find(|finding| finding.fit != tool_definition::Fit::Fits)
+        {
+            return Err(format!("invalid task parameters: {}", problem.reason));
+        }
+    }
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
     let mut staging = Staging::default();
     if let Some(folder) = &spec.staging {
@@ -115,17 +130,27 @@ pub fn build(
             }
         }
     }
-    let names = streams(spec, bound);
-    let stream = |rule: CaptureRule| {
-        let named = match rule {
-            CaptureRule::Stderr => &names.1,
-            _ => &names.0,
-        };
-        let captured = (spec.captures.iter()).find(|capture| capture.from == rule);
-        (named.clone())
-            .or_else(|| captured.map(|capture| stream_name(&names, &capture.output, &rule)))
-    };
-    let (stdout, stderr) = (stream(CaptureRule::Stdout), stream(CaptureRule::Stderr));
+    if words.iter().any(|(word, _)| word.contains('\0')) {
+        return Err("command arguments cannot contain NUL bytes".into());
+    }
+    if spec.replaces_entrypoint && words.is_empty() {
+        return Err("the command is empty".into());
+    }
+    let (stdout, stderr) = resolved_streams(spec, bound);
+    for (label, path) in [("stdout", &stdout), ("stderr", &stderr)] {
+        if let Some(name) = path
+            && !inside(name)
+        {
+            return Err(format!("{label} path {name:?} leaves the working folder"));
+        }
+    }
+    if let (Some(out), Some(err)) = (&stdout, &stderr)
+        && out == err
+    {
+        return Err(format!(
+            "stdout and stderr cannot write to the same file {out:?}"
+        ));
+    }
     let mut outputs: Vec<String> = stdout.iter().chain(&stderr).cloned().collect();
     for capture in &spec.captures {
         // A pattern of a Directory output ends with `/`, so executors know what to make.
@@ -138,7 +163,18 @@ pub fn build(
         let read = match &capture.from {
             CaptureRule::Stdout => stdout.iter().cloned().collect(),
             CaptureRule::Stderr => stderr.iter().cloned().collect(),
-            rule => patterns(rule, bound, workdir),
+            rule => {
+                let items = patterns(rule, bound, workdir);
+                for pattern in &items {
+                    if !inside(pattern) {
+                        return Err(format!(
+                            "output {}: the pattern {pattern:?}",
+                            capture.output
+                        ));
+                    }
+                }
+                items
+            }
         };
         for pattern in read {
             let names: Vec<String> = (extra.iter())
@@ -272,6 +308,7 @@ pub fn build(
             true => Network::Allowed,
             false => Network::Denied,
         },
+        replaces_entrypoint: spec.replaces_entrypoint,
         ..Task::default()
     })
 }
@@ -305,7 +342,7 @@ pub fn capture(
         simulated,
         ..
     } = ended;
-    let names = streams(spec, bound);
+    let (stdout, stderr) = resolved_streams(spec, bound);
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
     let codes: &[i32] = match spec.success_codes.is_empty() {
         true => &[0],
@@ -363,14 +400,16 @@ pub fn capture(
                 found
             }
             CaptureRule::Results | CaptureRule::Empty => Vec::new(),
-            rule => {
-                let name = stream_name(&names, &port.name, rule);
-                outcome
-                    .files
-                    .iter()
-                    .filter(|file| file.path == name)
-                    .collect()
-            }
+            CaptureRule::Stdout => outcome
+                .files
+                .iter()
+                .filter(|file| stdout.as_deref() == Some(file.path.as_str()))
+                .collect(),
+            CaptureRule::Stderr => outcome
+                .files
+                .iter()
+                .filter(|file| stderr.as_deref() == Some(file.path.as_str()))
+                .collect(),
         };
         // Arity counts the matched paths before they become the output value.
         if let Some(arity) = &capture.arity {
@@ -829,6 +868,10 @@ fn bind(
         (Json::Bool(true), Some(prefix), _) => vec![prefix.to_owned()],
         (Json::Array(items), _, _) if items.is_empty() => Vec::new(),
         (Json::Array(_), _, Some(separator)) => prefixed(texts.join(separator)),
+        (Json::Array(_), Some(prefix), None) if !separate => texts
+            .into_iter()
+            .map(|text| format!("{prefix}{text}"))
+            .collect(),
         (Json::Array(_), Some(prefix), None) => {
             [prefix.to_owned()].into_iter().chain(texts).collect()
         }
@@ -1265,7 +1308,25 @@ fn holds_files(r#type: &Type) -> bool {
 
 /// Whether a pattern is relative and stays inside the working folder.
 fn inside(pattern: &str) -> bool {
-    !pattern.is_empty() && !pattern.starts_with('/') && !pattern.split('/').any(|part| part == "..")
+    wir::inside_workdir(pattern)
+}
+
+/// Resolves the single physical filename for stdout and stderr across all stream captures.
+fn resolved_streams(
+    spec: &wir::Task,
+    bound: &Map<String, Json>,
+) -> (Option<String>, Option<String>) {
+    let names = streams(spec, bound);
+    let resolve = |rule: CaptureRule| {
+        let named = match rule {
+            CaptureRule::Stderr => &names.1,
+            _ => &names.0,
+        };
+        let captured = (spec.captures.iter()).find(|capture| capture.from == rule);
+        (named.clone())
+            .or_else(|| captured.map(|capture| stream_name(&names, &capture.output, &rule)))
+    };
+    (resolve(CaptureRule::Stdout), resolve(CaptureRule::Stderr))
 }
 
 /// The file that a stream capture of an output reads: the one the task names, else one

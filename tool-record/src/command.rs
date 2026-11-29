@@ -39,11 +39,9 @@ const CREDENTIALS: &[&str] = &[
 /// words that name a file or folder there become `File` and `Directory` inputs.
 pub fn parse(words: &[String], folder: &Path) -> Tool {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let base_command = base(&words);
-    let rest = &words[base_command.len()..];
-    let (own, piped) = match rest.iter().position(|word| *word == "|") {
-        Some(at) => (&rest[..at], &rest[at + 1..]),
-        None => (rest, &[][..]),
+    let (own, piped) = match words.iter().position(|word| *word == "|") {
+        Some(at) => (&words[..at], &words[at + 1..]),
+        None => (words.as_slice(), &[][..]),
     };
     let mut command_words = Vec::new();
     let mut stdout = None;
@@ -53,26 +51,28 @@ pub fn parse(words: &[String], folder: &Path) -> Tool {
     while at < own.len() {
         match own[at] {
             ">" => {
-                if stdout.is_some() || at + 1 >= own.len() {
+                let target = own.get(at + 1).filter(|word| !OPERATORS.contains(word));
+                if stdout.is_some() || target.is_none() {
                     lossy = true;
                 }
                 if stdout.is_none()
-                    && let Some(target) = own.get(at + 1)
+                    && let Some(target) = target
                 {
                     stdout = Some((*target).to_owned());
                 }
-                at += 2;
+                at += if target.is_some() { 2 } else { 1 };
             }
             "2>" => {
-                if stderr.is_some() || at + 1 >= own.len() {
+                let target = own.get(at + 1).filter(|word| !OPERATORS.contains(word));
+                if stderr.is_some() || target.is_none() {
                     lossy = true;
                 }
                 if stderr.is_none()
-                    && let Some(target) = own.get(at + 1)
+                    && let Some(target) = target
                 {
                     stderr = Some((*target).to_owned());
                 }
-                at += 2;
+                at += if target.is_some() { 2 } else { 1 };
             }
             word => {
                 command_words.push(word);
@@ -80,7 +80,9 @@ pub fn parse(words: &[String], folder: &Path) -> Tool {
             }
         }
     }
-    let inputs = inputs(&command_words, folder);
+    let base_command = base(&command_words);
+    let arg_words = &command_words[base_command.len()..];
+    let inputs = inputs(arg_words, folder);
     let arguments = arguments(piped, inputs.len());
     let staged = script(&base_command)
         .filter(|script| folder.join(script).is_file())

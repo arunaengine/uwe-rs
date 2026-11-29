@@ -154,7 +154,9 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
                 continue;
             }
             if let Some(schema) = parameter_property(&definition.parameters, name) {
-                if let Some(problem) = check_parameter_supply(name, supply, schema) {
+                if let Some(problem) =
+                    check_parameter_supply(name, supply, &definition.parameters, &schema)
+                {
                     findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, problem));
                 }
                 dynamic.insert(name.clone());
@@ -221,14 +223,17 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
     Report { fit, nodes, edges }
 }
 
-fn parameter_property<'a>(schema: &'a Json, name: &str) -> Option<&'a Json> {
-    schema
-        .get("properties")
-        .and_then(Json::as_object)
-        .and_then(|properties| properties.get(name))
+fn parameter_property(schema: &Json, name: &str) -> Option<Json> {
+    parameters::properties(schema).remove(name)
 }
 
-fn check_parameter_supply(name: &str, supply: &Supply, schema: &Json) -> Option<String> {
+fn check_parameter_supply(
+    name: &str,
+    supply: &Supply,
+    root: &Json,
+    schema: &Json,
+) -> Option<String> {
+    let schema = parameters::resolve_ref(root, schema);
     let given = match supply.shape.cardinality {
         Cardinality::List | Cardinality::Pair => "array",
         Cardinality::One => match supply.kind {
@@ -256,6 +261,7 @@ fn check_parameter_supply(name: &str, supply: &Supply, schema: &Json) -> Option<
         )
         && let Some(items) = schema.get("items")
     {
+        let items = parameters::resolve_ref(root, items);
         let item = match supply.kind {
             PortKind::Value(ValueType::Integer) => "integer",
             PortKind::Value(ValueType::Number) => "number",

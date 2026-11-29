@@ -5,24 +5,77 @@
 use std::collections::BTreeSet;
 
 use jsonschema::Draft;
-use serde_json::Value as Json;
+use serde_json::{Map, Value as Json};
 
 use crate::finding::{Aspect, Finding, Fit};
 
-/// Fills schema property `default` values into `values` for keys neither present nor dynamic.
-pub fn apply_defaults(schema: &Json, values: &mut Json, dynamic: &BTreeSet<String>) {
-    let Some(properties) = schema.get("properties").and_then(Json::as_object) else {
+/// Follows local JSON-pointer `$ref` chains within `root`, returning the target schema.
+pub fn resolve_ref<'a>(root: &'a Json, mut schema: &'a Json) -> &'a Json {
+    for _ in 0..16 {
+        let Some(pointer) = schema.get("$ref").and_then(Json::as_str) else {
+            break;
+        };
+        let Some(fragment) = pointer.strip_prefix('#') else {
+            break;
+        };
+        let Some(target) = root.pointer(fragment) else {
+            break;
+        };
+        schema = target;
+    }
+    schema
+}
+
+/// Collects declared `properties` from `schema`, including root `$ref` targets and `allOf` items.
+pub fn properties(schema: &Json) -> Map<String, Json> {
+    let mut found = Map::new();
+    let mut stack = BTreeSet::new();
+    collect_properties(schema, schema, &mut stack, &mut found);
+    found
+}
+
+fn collect_properties(
+    root: &Json,
+    node: &Json,
+    stack: &mut BTreeSet<String>,
+    found: &mut Map<String, Json>,
+) {
+    let Some(source) = node.as_object() else {
         return;
     };
+    if let Some(map) = source.get("properties").and_then(Json::as_object) {
+        for (key, value) in map {
+            found.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
+        && let Some(fragment) = pointer.strip_prefix('#')
+        && stack.insert(pointer.to_owned())
+    {
+        if let Some(target) = root.pointer(fragment) {
+            collect_properties(root, target, stack, found);
+        }
+        stack.remove(pointer);
+    }
+    if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
+        for branch in all_of {
+            collect_properties(root, branch, stack, found);
+        }
+    }
+}
+
+/// Fills schema property `default` values into `values` for keys neither present nor dynamic.
+pub fn apply_defaults(schema: &Json, values: &mut Json, dynamic: &BTreeSet<String>) {
     let Some(target) = values.as_object_mut() else {
         return;
     };
-    for (key, property) in properties {
-        if target.contains_key(key) || dynamic.contains(key) {
+    for (key, property) in properties(schema) {
+        if target.contains_key(&key) || dynamic.contains(&key) {
             continue;
         }
-        if let Some(default) = property.get("default") {
-            target.insert(key.clone(), default.clone());
+        let resolved = resolve_ref(schema, &property);
+        if let Some(default) = property.get("default").or_else(|| resolved.get("default")) {
+            target.insert(key, default.clone());
         }
     }
 }
@@ -62,9 +115,7 @@ pub fn check_with_dynamic(
     if absent.is_empty() {
         return errors_of(&full, values);
     }
-    let Some(projected) = project_static(schema, values, &absent) else {
-        return Vec::new();
-    };
+    let projected = project_static(schema, values, &absent);
     match jsonschema::options()
         .with_draft(Draft::Draft202012)
         .build(&projected)
@@ -90,20 +141,42 @@ fn errors_of(validator: &jsonschema::Validator, values: &Json) -> Vec<Finding> {
         .collect()
 }
 
-fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Option<Json> {
-    let source = schema.as_object()?;
-    let mut projected = serde_json::Map::new();
+fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json {
+    let mut stack = BTreeSet::new();
+    let mut out = project_node(schema, schema, values, absent, &mut stack);
+    if let (Some(root), Some(object)) = (schema.as_object(), out.as_object_mut()) {
+        for key in ["$defs", "definitions"] {
+            if let Some(defs) = root.get(key) {
+                object.entry(key).or_insert_with(|| defs.clone());
+            }
+        }
+    }
+    out
+}
+
+fn project_node(
+    root: &Json,
+    node: &Json,
+    values: &Json,
+    absent: &BTreeSet<&str>,
+    stack: &mut BTreeSet<String>,
+) -> Json {
+    if let Some(flag) = node.as_bool() {
+        return Json::Bool(flag);
+    }
+    let Some(source) = node.as_object() else {
+        return Json::Object(Map::new());
+    };
+    let mut own = Map::new();
     for key in [
         "type",
         "properties",
         "patternProperties",
         "additionalProperties",
         "propertyNames",
-        "$defs",
-        "definitions",
     ] {
         if let Some(value) = source.get(key) {
-            projected.insert(key.to_owned(), value.clone());
+            own.insert(key.to_owned(), value.clone());
         }
     }
     if let Some(required) = source.get("required").and_then(Json::as_array) {
@@ -113,11 +186,11 @@ fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Opti
             .cloned()
             .collect();
         if !kept.is_empty() {
-            projected.insert("required".into(), Json::Array(kept));
+            own.insert("required".into(), Json::Array(kept));
         }
     }
     if let Some(dependencies) = source.get("dependentRequired").and_then(Json::as_object) {
-        let mut kept_map = serde_json::Map::new();
+        let mut kept_map = Map::new();
         for (trigger, required) in dependencies {
             if values
                 .as_object()
@@ -137,10 +210,33 @@ fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Opti
             }
         }
         if !kept_map.is_empty() {
-            projected.insert("dependentRequired".into(), Json::Object(kept_map));
+            own.insert("dependentRequired".into(), Json::Object(kept_map));
         }
     }
-    Some(Json::Object(projected))
+    let mut branches = Vec::new();
+    if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
+        && let Some(fragment) = pointer.strip_prefix('#')
+        && stack.insert(pointer.to_owned())
+    {
+        if let Some(target) = root.pointer(fragment) {
+            branches.push(project_node(root, target, values, absent, stack));
+        }
+        stack.remove(pointer);
+    }
+    if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
+        for branch in all_of {
+            branches.push(project_node(root, branch, values, absent, stack));
+        }
+    }
+    if branches.is_empty() {
+        return Json::Object(own);
+    }
+    if !own.is_empty() {
+        branches.insert(0, Json::Object(own));
+    }
+    let mut combined = Map::new();
+    combined.insert("allOf".into(), Json::Array(branches));
+    Json::Object(combined)
 }
 
 #[cfg(test)]
@@ -172,6 +268,31 @@ mod tests {
         assert!(
             check_with_dynamic(&schema, &json!({}), &dynamic).is_empty(),
             "dynamic mode defers conditional if/then to runtime"
+        );
+        // Root $ref preserves constraints on present static keys while deferring conditionals.
+        let referenced = json!({
+            "$defs": {
+                "base": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer", "minimum": 2},
+                        "mode": {"type": "string"}
+                    },
+                    "required": ["count"],
+                    "if": {"properties": {"mode": {"const": "fast"}}},
+                    "then": {"required": ["extra"]}
+                }
+            },
+            "$ref": "#/$defs/base",
+            "properties": {"extra": {"type": "string"}}
+        });
+        let bad = check_with_dynamic(&referenced, &json!({"count": 1}), &dynamic);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].fit, Fit::DoesNotFit);
+        assert!(check_with_dynamic(&referenced, &json!({"count": 3}), &dynamic).is_empty());
+        assert!(
+            !check_with_dynamic(&json!(false), &json!({}), &dynamic).is_empty(),
+            "boolean false schema still rejects with dynamic keys"
         );
     }
 

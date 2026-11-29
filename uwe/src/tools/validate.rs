@@ -173,23 +173,24 @@ fn validate_reference(reference: &str) -> Result<(), String> {
 }
 
 fn valid_registry(authority: &str) -> bool {
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((addr, "")) => (addr, None),
-            Some((addr, tail)) => match tail.strip_prefix(':') {
-                Some(port) => (addr, Some(port)),
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match tail {
+            "" => None,
+            _ => match tail.strip_prefix(':') {
+                Some(port) => Some(port),
                 None => return false,
             },
-            None => return false,
-        },
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
+        };
+        return address.parse::<std::net::Ipv6Addr>().is_ok() && valid_port(port);
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     };
-    if let Some(port) = port
-        && !port.parse::<u16>().is_ok_and(|number| number > 0)
-    {
+    if !valid_port(port) {
         return false;
     }
     !host.is_empty()
@@ -199,8 +200,19 @@ fn valid_registry(authority: &str) -> bool {
                 && !label.ends_with('-')
                 && label
                     .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == ':')
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
         })
+}
+
+fn valid_port(port: Option<&str>) -> bool {
+    match port {
+        None => true,
+        Some(text) => {
+            !text.is_empty()
+                && text.bytes().all(|byte| byte.is_ascii_digit())
+                && text.parse::<u16>().is_ok_and(|number| number > 0)
+        }
+    }
 }
 
 /// OCI repository path component: `[a-z0-9]+(([._]|__|[-]*)[a-z0-9]+)*`.
@@ -390,10 +402,7 @@ pub(super) fn validate_parameters(
     tool_definition::parameters::apply_defaults(&definition.parameters, &mut checked, &dynamic);
     let findings =
         tool_definition::parameters::check_with_dynamic(&definition.parameters, &checked, &dynamic);
-    if let Some(problem) = findings
-        .into_iter()
-        .find(|item| item.fit == Fit::DoesNotFit)
-    {
+    if let Some(problem) = findings.into_iter().find(|item| item.fit != Fit::Fits) {
         return Err(problem.reason);
     }
     Ok(())

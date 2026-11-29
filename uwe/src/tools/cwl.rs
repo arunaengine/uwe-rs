@@ -364,7 +364,7 @@ fn extract_command(
     bindings: BTreeMap<String, InputBinding>,
 ) -> Option<Command> {
     let mut arguments = Vec::new();
-    if !tool.arguments.is_empty() {
+    if !tool.arguments.is_empty() || !bound_order.is_empty() {
         // Group 0 = CWL arguments (by index); Group 1 = inputs (by name, matching native CWL).
         let mut items: Vec<(i32, u8, usize, String, Vec<CommandPart>)> = Vec::new();
         for (index, argument) in tool.arguments.iter().enumerate() {

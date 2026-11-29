@@ -104,6 +104,26 @@ fn collect_properties(
     }
 }
 
+/// Returns the first `default` along `schema` and any local JSON-pointer `$ref` chain in `root`.
+pub fn property_default<'a>(root: &'a Json, mut schema: &'a Json) -> Option<&'a Json> {
+    for _ in 0..16 {
+        if let Some(default) = schema.get("default") {
+            return Some(default);
+        }
+        let Some(pointer) = schema.get("$ref").and_then(Json::as_str) else {
+            break;
+        };
+        let Some(fragment) = pointer.strip_prefix('#') else {
+            break;
+        };
+        let Some(target) = root.pointer(fragment) else {
+            break;
+        };
+        schema = target;
+    }
+    None
+}
+
 /// Fills schema property `default` values into `values` for keys neither present nor dynamic.
 pub fn apply_defaults(schema: &Json, values: &mut Json, dynamic: &BTreeSet<String>) {
     let Some(target) = values.as_object_mut() else {
@@ -113,8 +133,7 @@ pub fn apply_defaults(schema: &Json, values: &mut Json, dynamic: &BTreeSet<Strin
         if target.contains_key(&key) || dynamic.contains(&key) {
             continue;
         }
-        let resolved = resolve_ref(schema, &property);
-        if let Some(default) = property.get("default").or_else(|| resolved.get("default")) {
+        if let Some(default) = property_default(schema, &property) {
             target.insert(key, default.clone());
         }
     }
@@ -197,15 +216,15 @@ fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json
         root_key.push('_');
     }
     let prefix = format!("#/$defs/{root_key}");
-    rewrite_refs(&mut out, &prefix, true);
+    rewrite_refs(&mut out, &prefix, true, true);
     for entry in defs.values_mut() {
-        rewrite_refs(entry, &prefix, true);
+        rewrite_refs(entry, &prefix, true, false);
     }
     let mut embedded = schema.clone();
     if let Some(map) = embedded.as_object_mut() {
         map.remove("$id");
     }
-    rewrite_refs(&mut embedded, &prefix, true);
+    rewrite_refs(&mut embedded, &prefix, true, true);
     defs.insert(root_key, embedded);
     if let Some(object) = out.as_object_mut() {
         object.insert("$defs".into(), Json::Object(defs));
@@ -213,7 +232,7 @@ fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json
             let mut copy = definitions.clone();
             if let Json::Object(entries) = &mut copy {
                 for entry in entries.values_mut() {
-                    rewrite_refs(entry, &prefix, true);
+                    rewrite_refs(entry, &prefix, true, false);
                 }
             }
             object.entry("definitions").or_insert(copy);
@@ -222,14 +241,18 @@ fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json
     out
 }
 
-fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool) {
+fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) {
     match value {
         Json::Array(items) => {
             for item in items {
-                rewrite_refs(item, prefix, in_schema);
+                rewrite_refs(item, prefix, in_schema, false);
             }
         }
         Json::Object(map) => {
+            // Preserve nested `$id` schema resource boundaries so their local pointers stay valid.
+            if !is_root && in_schema && map.get("$id").and_then(Json::as_str).is_some() {
+                return;
+            }
             if in_schema && let Some(Json::String(target)) = map.get_mut("$ref") {
                 if target == "#" {
                     *target = prefix.to_owned();
@@ -253,12 +276,12 @@ fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool) {
                 {
                     if let Json::Object(entries) = child {
                         for entry in entries.values_mut() {
-                            rewrite_refs(entry, prefix, true);
+                            rewrite_refs(entry, prefix, true, false);
                         }
                     }
                     continue;
                 }
-                rewrite_refs(child, prefix, true);
+                rewrite_refs(child, prefix, true, false);
             }
         }
         _ => {}
@@ -422,6 +445,37 @@ mod tests {
         let bad_limit = check_with_dynamic(&local_ref, &json!({"count": 3, "limit": 1}), &dynamic);
         assert_eq!(bad_limit.len(), 1, "{bad_limit:?}");
         assert_eq!(bad_limit[0].fit, Fit::DoesNotFit);
+        // Nested `$id` keeps its own local pointers and chained `$ref` defaults stay visible.
+        let nested_id = json!({
+            "$defs": {
+                "base_int": {"type": "integer", "minimum": 1},
+                "defaulted_int": {"$ref": "#/$defs/base_int", "default": 4}
+            },
+            "type": "object",
+            "properties": {
+                "threads": {"$ref": "#/$defs/defaulted_int"},
+                "boxed": {
+                    "$id": "https://example.com/boxed",
+                    "$defs": {"min_five": {"type": "integer", "minimum": 5}},
+                    "$ref": "#/$defs/min_five"
+                },
+                "mode": {"type": "string"}
+            },
+            "allOf": [
+                {
+                    "if": {"properties": {"mode": {"const": "fast"}}},
+                    "then": {"required": ["boxed"]}
+                }
+            ]
+        });
+        assert_eq!(
+            property_default(&nested_id, &nested_id["properties"]["threads"]),
+            Some(&json!(4))
+        );
+        assert!(check_with_dynamic(&nested_id, &json!({"boxed": 6}), &dynamic).is_empty());
+        let bad_box = check_with_dynamic(&nested_id, &json!({"boxed": 2}), &dynamic);
+        assert_eq!(bad_box.len(), 1, "{bad_box:?}");
+        assert_eq!(bad_box[0].fit, Fit::DoesNotFit);
     }
 
     #[test]

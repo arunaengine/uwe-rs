@@ -401,8 +401,7 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
         .map(|port| port.name.as_str())
         .chain(required.iter().map(String::as_str).filter(|name| {
             properties.get(*name).is_none_or(|schema| {
-                let resolved = tool_definition::parameters::resolve_ref(&tool.parameters, schema);
-                schema.get("default").is_none() && resolved.get("default").is_none()
+                tool_definition::parameters::property_default(&tool.parameters, schema).is_none()
             })
         }))
         .filter(|name| !given(name))
@@ -744,7 +743,8 @@ mod tests {
             ],
             "parameters": {
                 "$defs": {
-                    "threads_def": {"type": "integer", "default": 4}
+                    "base_int": {"type": "integer", "minimum": 1},
+                    "threads_def": {"$ref": "#/$defs/base_int", "default": 4}
                 },
                 "type": "object",
                 "properties": {

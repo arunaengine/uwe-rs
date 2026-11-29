@@ -281,9 +281,7 @@ fn collect_inputs(
             let schema_default = properties
                 .and_then(|map| map.get(&end.port))
                 .and_then(|schema| {
-                    let resolved =
-                        tool_definition::parameters::resolve_ref(&definition.parameters, schema);
-                    schema.get("default").or_else(|| resolved.get("default"))
+                    tool_definition::parameters::property_default(&definition.parameters, schema)
                 })
                 .cloned();
             // Store parameter fallbacks in `constants` so task build applies them only on omission.
@@ -309,7 +307,7 @@ fn collect_inputs(
         if definition.input(key).is_some() {
             return Err(format!("parameter {key} collides with an input port"));
         }
-        collected.register(key, json_type(value), Some(value.clone()), true)?;
+        collected.register(key, json_type(value)?, Some(value.clone()), true)?;
     }
     // Apply schema defaults for parameters not explicitly set; bound defaults also emit argv.
     for (key, schema) in properties.into_iter().flatten() {
@@ -321,12 +319,13 @@ fn collect_inputs(
                 .arguments
                 .iter()
                 .any(|part| matches!(part, CommandPart::Input { input, .. } if input == key));
-        let resolved = tool_definition::parameters::resolve_ref(&definition.parameters, schema);
-        if let Some(default) = schema.get("default").or_else(|| resolved.get("default")) {
+        if let Some(default) =
+            tool_definition::parameters::property_default(&definition.parameters, schema)
+        {
             if default.is_null() {
                 collected.constants.insert(key.clone(), Json::Null);
             } else if used {
-                collected.register(key, json_type(default), Some(default.clone()), true)?;
+                collected.register(key, json_type(default)?, Some(default.clone()), true)?;
             } else {
                 collected.constants.insert(key.clone(), default.clone());
             }

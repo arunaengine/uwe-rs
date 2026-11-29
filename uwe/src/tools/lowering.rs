@@ -209,7 +209,7 @@ pub fn lower(
         for (key, value) in &values {
             inputs.push(Port {
                 name: name(key),
-                r#type: json_type(value),
+                r#type: json_type(value).map_err(refuse)?,
                 flow: Default::default(),
                 default: Some(value.clone()),
             });
@@ -656,7 +656,7 @@ pub(super) fn input_accepts_null(input: &ComposedInput) -> bool {
 pub(super) fn input_wir_type(input: &ComposedInput, required: bool) -> Type {
     let shape = input.supply.shape.cardinality;
     if input.kinds.is_empty() && input.nullable {
-        return Type::Optional(Box::new(Type::String));
+        return Type::Null;
     }
     if input.kinds.len() > 1 {
         let members: Vec<Type> = input
@@ -773,18 +773,23 @@ pub(super) fn set_format(r#type: &mut Type, iri: &str) {
     }
 }
 
-/// The wir type of a parameter value, from the value itself.
-pub(super) fn json_type(value: &Json) -> Type {
-    match value {
-        Json::Null => Type::Optional(Box::new(Type::String)),
+/// The wir type of a parameter value, from the value itself; rejects integers above `i64::MAX`.
+pub(super) fn json_type(value: &Json) -> Result<Type, String> {
+    Ok(match value {
+        Json::Null => Type::Null,
         Json::Bool(_) => Type::Bool,
         Json::Number(number) if number.is_i64() => Type::Int,
+        Json::Number(number) if number.is_u64() => {
+            return Err(format!(
+                "integer {number} exceeds the signed 64-bit range of wir"
+            ));
+        }
         Json::Number(_) => Type::Float,
         Json::String(_) => Type::String,
         Json::Array(items) => {
             let mut types: Vec<Type> = Vec::new();
             for item in items {
-                let kind = json_type(item);
+                let kind = json_type(item)?;
                 if !types.contains(&kind) {
                     types.push(kind);
                 }
@@ -797,14 +802,17 @@ pub(super) fn json_type(value: &Json) -> Type {
             array(item_type)
         }
         Json::Object(fields) => Type::Record(
-            (fields.iter())
-                .map(|(key, item)| Field {
-                    name: key.clone(),
-                    r#type: json_type(item),
+            fields
+                .iter()
+                .map(|(key, item)| {
+                    Ok(Field {
+                        name: key.clone(),
+                        r#type: json_type(item)?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, String>>()?,
         ),
-    }
+    })
 }
 
 /// The body graph of a map: one op with the ports of the graph, wired through.
@@ -1043,7 +1051,8 @@ mod tests {
             "an object stays an object"
         );
         assert_eq!(schema_type(&json!({})), None, "any value has no wir type");
-        let record = json_type(&json!({"mode": "single", "count": 2, "keep": [0.5]}));
+        let record =
+            json_type(&json!({"mode": "single", "count": 2, "keep": [0.5]})).expect("types");
         assert_eq!(
             serde_json::to_value(&record).expect("JSON"),
             json!({"record": [{"name": "mode", "type": "string"}, {"name": "count", "type": "int"},

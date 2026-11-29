@@ -9,7 +9,7 @@ use serde_json::{Value as Json, json};
 use tool_definition::{Fit, PortKind, SourceKind};
 use uwe::tools::{ToolLibrary, composed, lower};
 use wir_runtime::{Settings, WirDriver};
-use workflow_graph::{Launch, Simulator, execute};
+use workflow_graph::{Driver as _, Launch, Simulator, execute};
 
 use super::common;
 
@@ -2135,9 +2135,11 @@ fn guards_null_staging() {
             "bindings": {
                 "threads": {"prefix": "-t", "position": 1},
                 "seed": {"prefix": "-s", "position": 2},
-                "cfg": {"prefix": "--cfg", "position": 3},
-                "mix": {"prefix": "--mix", "position": 4},
-                "marker": {"prefix": "--mark", "position": 5}
+                "choice": {"prefix": "-c", "position": 3},
+                "cfg": {"prefix": "--cfg", "position": 4},
+                "dyn_cfg": {"prefix": "--dyn", "position": 5},
+                "mix": {"prefix": "--mix", "position": 6},
+                "marker": {"prefix": "--mark", "position": 7}
             }
         },
         "parameters": {
@@ -2145,9 +2147,11 @@ fn guards_null_staging() {
             "properties": {
                 "threads": {"type": "integer", "default": 4},
                 "seed": {"type": ["integer", "null"], "default": 9},
+                "choice": {"type": ["integer", "string", "null"], "default": 9},
                 "cfg": {"type": "object"},
+                "dyn_cfg": {"type": "object"},
                 "mix": {"type": "array", "default": [1, "auto"]},
-                "marker": {"type": "null"}
+                "marker": {"type": ["string", "null"]}
             },
             "required": ["threads"]
         },
@@ -2161,6 +2165,7 @@ inputs:
   threads: {type: integer, required: false}
   seed: {type: [integer, "null"], required: false}
   choice: {type: [integer, string, "null"], default: null}
+  dyn_cfg: {type: object, required: false}
   marker: {type: "null", required: false}
 steps:
   run:
@@ -2169,6 +2174,8 @@ steps:
     in:
       threads: threads
       seed: seed
+      choice: choice
+      dyn_cfg: dyn_cfg
       marker: marker
     parameters:
       cfg:
@@ -2179,7 +2186,7 @@ outputs:
   out: run/out
 "#;
     let mut library = ToolLibrary::new();
-    library.add(definition, None);
+    library.add(definition.clone(), None);
     let mut workflow = composed::parse(yaml).expect("parses");
     workflow.resolve(&mut library, None).expect("resolves");
     let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
@@ -2190,7 +2197,7 @@ outputs:
     )
     .expect("writes wir");
 
-    let run_case = |label: &str, inputs: Json| {
+    let run_case = |label: &str, inputs: Json, secrets: wir_runtime::SecretInputs| {
         let inputs_path = root.join(format!("{label}.json"));
         std::fs::write(&inputs_path, inputs.to_string()).expect("writes inputs");
         let launch = Launch {
@@ -2205,16 +2212,42 @@ outputs:
             &launch,
             Settings {
                 print: false,
+                secret_inputs: secrets,
                 ..Settings::default()
             },
         )
         .expect("driver");
+        let preflight = driver
+            .inputs()
+            .expect("preflight reads")
+            .expect("has inputs");
+        let validation = input_schema::validate(&preflight, true);
+        let preflight_errors: Vec<_> = validation
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == input_schema::Severity::Error)
+            .collect();
+        if !preflight_errors.is_empty() {
+            return Err(format!("preflight: {preflight_errors:?}"));
+        }
+        driver
+            .use_inputs(validation.values)
+            .map_err(|error| error.to_string())?;
         let mut simulator = Simulator::new(root.join(format!("sim-{label}")));
-        execute("guard_run", &mut driver, &mut simulator).into_result()
+        execute("guard_run", &mut driver, &mut simulator)
+            .into_result()
+            .map_err(|error| format!("{error:?}"))
     };
 
-    // Omitting threads & seed applies schema defaults; cfg JSON never stages or probes `/etc/passwd`.
-    let omitted = run_case("omitted", json!({"marker": null})).expect("omitted succeeds");
+    // Omitting threads & seed applies schema defaults; choice's workflow `default: null` survives
+    // WIR round-trip and suppresses `-c 9`; file-shaped dyn_cfg passes CLI preflight unmodified.
+    let file_like = json!({"class": "File", "location": "/etc/passwd"});
+    let omitted = run_case(
+        "omitted",
+        json!({"marker": null, "dyn_cfg": file_like}),
+        wir_runtime::SecretInputs::default(),
+    )
+    .expect("omitted + file-shaped dyn_cfg succeeds");
     let task = &omitted.nodes[0].task;
     let line = task.command.join(" ");
     assert!(
@@ -2223,24 +2256,49 @@ outputs:
         task.inputs
     );
     assert!(
-        line.contains("run -t 4 -s 9"),
-        "omitted defaults should render: {line}"
+        line.contains("run -t 4 -s 9") && !line.contains("-c 9"),
+        "defaults apply on omission while workflow default:null suppresses -c 9: {line}"
     );
     assert!(
-        line.contains("{\"class\":\"File\",\"location\":\"/etc/passwd\"}")
+        line.contains("--dyn '{\"class\":\"File\",\"location\":\"/etc/passwd\"}'")
             && !line.contains("\"size\""),
-        "cfg renders as unmodified JSON data, not staged/probed file: {line}"
+        "cfg and dyn_cfg stay unmodified JSON data without host size probe: {line}"
+    );
+
+    // File-shaped secret object parameter does not get host-probed `size`.
+    let mut secret_map = serde_json::Map::new();
+    secret_map.insert("dyn_cfg".into(), file_like);
+    let secret_run = run_case(
+        "secret-cfg",
+        json!({"marker": null}),
+        wir_runtime::SecretInputs(secret_map),
+    )
+    .expect("secret file-shaped object succeeds");
+    let secret_line = secret_run.nodes[0].task.command.join(" ");
+    assert!(
+        secret_line.contains("--dyn '{\"class\":\"File\",\"location\":\"/etc/passwd\"}'")
+            && !secret_line.contains("\"size\""),
+        "secret object parameter must not probe host metadata: {secret_line}"
     );
 
     // Explicit `null` for non-nullable defaulted `threads` fails instead of becoming `4`.
     assert!(
-        run_case("null-threads", json!({"threads": null, "marker": null})).is_err(),
+        run_case(
+            "null-threads",
+            json!({"threads": null, "marker": null}),
+            wir_runtime::SecretInputs::default(),
+        )
+        .is_err(),
         "explicit null must not be overwritten by default"
     );
 
     // Explicit `null` for nullable defaulted `seed` passes and suppresses `-s 9`.
-    let explicit_null = run_case("null-seed", json!({"seed": null, "marker": null}))
-        .expect("explicit null on nullable defaulted parameter passes");
+    let explicit_null = run_case(
+        "null-seed",
+        json!({"seed": null, "marker": null}),
+        wir_runtime::SecretInputs::default(),
+    )
+    .expect("explicit null on nullable defaulted parameter passes");
     let line = explicit_null.nodes[0].task.command.join(" ");
     assert!(
         !line.contains(" -s "),
@@ -2251,9 +2309,78 @@ outputs:
         "omitted threads still uses default: {line}"
     );
 
-    // Invalid string for `type: "null"` parameter fails schema check.
+    // String for workflow `type: "null"` fails entry validation even when tool allows string|null.
     assert!(
-        run_case("bad-marker", json!({"marker": "nope"})).is_err(),
-        "string must fail type: null parameter"
+        run_case(
+            "bad-marker",
+            json!({"marker": "nope"}),
+            wir_runtime::SecretInputs::default(),
+        )
+        .is_err(),
+        "string must fail workflow type: null even when tool allows string|null"
     );
+
+    // Static JSON integer above i64::MAX fails lowering cleanly instead of rounding through f64.
+    let overflow_json = json!({
+        "uwe_version": "1",
+        "name": "big_int",
+        "steps": {
+            "run": {
+                "tool": "guard",
+                "version": "1",
+                "parameters": {"threads": 9_223_372_036_854_775_809_u64}
+            }
+        },
+        "outputs": {"out": "run/out"}
+    });
+    let mut big_wf = composed::from_json(&overflow_json).expect("parses");
+    big_wf.resolve(&mut library, None).expect("resolves");
+    let overflow = lower(&big_wf, &library, (root, &root.join("generated")));
+    assert!(
+        overflow.is_err(),
+        "integer above i64::MAX must fail lowering: {overflow:?}"
+    );
+
+    // Map<String, File> keeps relative path normalization (`path` -> `location`).
+    let map_doc = json!({
+        "wir_version": "0.1",
+        "entry": "main",
+        "graphs": [{
+            "name": "main",
+            "inputs": [{"name": "files", "type": {"map": {"key": "string", "value": {"file": {}}}}}],
+            "outputs": [],
+            "ops": [{
+                "path": "echo",
+                "kind": {"task": {"command": ["echo", {"input": "files"}]}},
+                "inputs": [{"name": "files", "type": {"map": {"key": "string", "value": {"file": {}}}}}],
+                "outputs": []
+            }],
+            "edges": [{"from": {"port": "files"}, "to": {"op": "echo", "port": "files"}}]
+        }]
+    });
+    let map_wir = root.join("map.wir.json");
+    std::fs::write(&map_wir, map_doc.to_string()).expect("writes map wir");
+    std::fs::write(root.join("a.txt"), "hi").expect("writes a.txt");
+    let map_in = root.join("map.in.json");
+    std::fs::write(&map_in, json!({"files": {"one": "a.txt"}}).to_string()).expect("writes in");
+    let map_launch = Launch {
+        target: map_wir,
+        inputs: Some(map_in),
+        scratch: root.join("scratch-map"),
+        output_dir: Some(root.join("out-map")),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut map_driver = WirDriver::new(
+        &map_launch,
+        Settings {
+            print: false,
+            ..Settings::default()
+        },
+    )
+    .expect("map driver");
+    let mut map_sim = Simulator::new(root.join("sim-map"));
+    execute("map_run", &mut map_driver, &mut map_sim)
+        .into_result()
+        .expect("Map<String, File> relative path normalizes and runs");
 }

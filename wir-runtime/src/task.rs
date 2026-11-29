@@ -260,6 +260,19 @@ pub fn build(
         true => {
             let mut script = String::new();
             if !redirections.is_empty() {
+                let mut parents = Vec::new();
+                for name in stdout.iter().chain(&stderr) {
+                    if let Some((parent, _)) = name.rsplit_once('/')
+                        && !parent.is_empty()
+                        && !parents.contains(&parent)
+                    {
+                        parents.push(parent);
+                    }
+                }
+                if !parents.is_empty() {
+                    let quoted: Vec<String> = parents.into_iter().map(quote).collect();
+                    script.push_str(&format!("mkdir -p -- {} || exit 1\n", quoted.join(" ")));
+                }
                 script.push_str(&format!("exec {}\n", redirections.join(" ")));
             }
             let quoted: Vec<String> = (words.iter())
@@ -2639,5 +2652,120 @@ mod tests {
                 .unwrap();
         let missing = attach(&mut value, &required, &outcome, &[]).unwrap_err();
         assert!(missing.contains("a.bam.csi"), "{missing}");
+    }
+
+    #[test]
+    fn makes_stream_parents() {
+        let settings = JavaScriptSettings::default();
+        let none = HashSet::new();
+        let file_port = |name: &str| Port {
+            name: name.to_owned(),
+            r#type: Type::File(wir::FileType::default()),
+            flow: Default::default(),
+            default: None,
+        };
+        let capture_rule = |output: &str, from: CaptureRule| wir::Capture {
+            output: output.to_owned(),
+            from,
+            load_contents: false,
+            optional: false,
+            arity: None,
+            listing: None,
+            code: None,
+            format: None,
+        };
+        let nested_task = wir::Task {
+            command: vec![Argument::Raw {
+                raw: "printf ok; printf oops >&2".into(),
+            }],
+            shell: true,
+            stdout: Some(FileName::Text("results/out.txt".into())),
+            stderr: Some(FileName::Text("logs/sub/err.txt".into())),
+            captures: vec![
+                capture_rule("out_file", CaptureRule::Stdout),
+                capture_rule("err_file", CaptureRule::Stderr),
+            ],
+            ..wir::Task::default()
+        };
+        let nested_op = Op {
+            path: "step".into(),
+            kind: wir::Kind::Task(nested_task.clone()),
+            inputs: Vec::new(),
+            outputs: vec![file_port("out_file"), file_port("err_file")],
+            after: Vec::new(),
+            depends: None,
+            handles: Vec::new(),
+            effects: Vec::new(),
+            attributes: Default::default(),
+            origin: None,
+            values: Default::default(),
+        };
+        let built = build(
+            TaskId(1),
+            ("step", "step"),
+            (&nested_op, &nested_task, &[]),
+            (&Map::new(), &none),
+            (&settings, false),
+        )
+        .expect("builds nested stream task");
+        let script = built.script.as_deref().expect("shell script");
+        assert!(
+            script.starts_with(
+                "mkdir -p -- results logs/sub || exit 1\nexec > results/out.txt 2> logs/sub/err.txt\n"
+            ),
+            "unexpected script: {script}"
+        );
+        #[cfg(unix)]
+        {
+            let folder = tempfile::tempdir().expect("tempdir");
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .current_dir(folder.path())
+                .status()
+                .expect("runs shell script");
+            assert!(status.success(), "script failed: {status}");
+            assert_eq!(
+                std::fs::read_to_string(folder.path().join("results/out.txt")).unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                std::fs::read_to_string(folder.path().join("logs/sub/err.txt")).unwrap(),
+                "oops"
+            );
+        }
+
+        let flat_task = wir::Task {
+            command: vec![Argument::Text("echo".into()), Argument::Text("hi".into())],
+            stdout: Some(FileName::Text("out.txt".into())),
+            captures: vec![capture_rule("out_file", CaptureRule::Stdout)],
+            ..wir::Task::default()
+        };
+        let flat_op = Op {
+            path: "flat".into(),
+            kind: wir::Kind::Task(flat_task.clone()),
+            inputs: Vec::new(),
+            outputs: vec![file_port("out_file")],
+            after: Vec::new(),
+            depends: None,
+            handles: Vec::new(),
+            effects: Vec::new(),
+            attributes: Default::default(),
+            origin: None,
+            values: Default::default(),
+        };
+        let flat_built = build(
+            TaskId(2),
+            ("flat", "flat"),
+            (&flat_op, &flat_task, &[]),
+            (&Map::new(), &none),
+            (&settings, false),
+        )
+        .expect("builds flat stream task");
+        let flat_script = flat_built.script.as_deref().expect("flat shell script");
+        assert!(
+            !flat_script.contains("mkdir -p"),
+            "flat stream should not emit mkdir: {flat_script}"
+        );
     }
 }

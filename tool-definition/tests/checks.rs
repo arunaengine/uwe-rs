@@ -688,4 +688,62 @@ fn checks_extra_args() {
         Fit::DoesNotFit,
         "{dynamic_report:?}"
     );
+
+    // Array `items` inside a nested `$id` resolves `#limit` against the nested resource, not outer.
+    let scoped_array = tool(json!({
+        "id": "scoped_arr",
+        "version": "1",
+        "title": "Scoped Array",
+        "command": {"base": ["run"]},
+        "parameters": {
+            "$id": "https://example.com/outer.json",
+            "$defs": {"outer_lim": {"$anchor": "limit", "type": "string"}},
+            "type": "object",
+            "properties": {
+                "counts": {
+                    "$id": "https://example.com/counts.json",
+                    "$defs": {"inner_lim": {"$anchor": "limit", "type": "integer"}},
+                    "type": "array",
+                    "items": {"$ref": "#limit"}
+                }
+            }
+        },
+        "inputs": [],
+        "outputs": []
+    }));
+    let int_list = serde_json::to_value(Supply {
+        kind: PortKind::Value(tool_definition::ValueType::Integer),
+        shape: Shape {
+            cardinality: Cardinality::List,
+            per_sample: false,
+        },
+        formats: Vec::new(),
+        facts: Vec::new(),
+    })
+    .expect("json");
+    let str_list = serde_json::to_value(Supply {
+        kind: PortKind::Value(tool_definition::ValueType::String),
+        shape: Shape {
+            cardinality: Cardinality::List,
+            per_sample: false,
+        },
+        formats: Vec::new(),
+        facts: Vec::new(),
+    })
+    .expect("json");
+    let scoped_graph: Graph = serde_json::from_value(json!({
+        "nodes": [
+            {"id": "ok", "tool": "scoped_arr", "version": "1", "given": {"counts": int_list}},
+            {"id": "bad", "tool": "scoped_arr", "version": "1", "given": {"counts": str_list}}
+        ],
+        "edges": []
+    }))
+    .expect("graph");
+    let scoped_report = graph::check(&scoped_graph, &[scoped_array]);
+    assert_eq!(scoped_report.nodes[0].fit, Fit::Fits, "{scoped_report:?}");
+    assert_eq!(
+        scoped_report.nodes[1].fit,
+        Fit::DoesNotFit,
+        "{scoped_report:?}"
+    );
 }

@@ -2966,6 +2966,63 @@ fn replays_recorded_tools() {
         ["echo", "--api-key=fresh_tok", "ok"]
     );
 
+    // Leading-zero numeric value (`--sample-id=0017`) replays verbatim without schema mismatch.
+    let zero_dir = root.join("rec-zero");
+    std::fs::create_dir_all(&zero_dir).expect("zero dir");
+    let zero_rec = tool_record::record(&tool_record::Request {
+        command: vec!["echo".into(), "--sample-id=0017".into()],
+        name: Some("sampleid".into()),
+        image: None,
+        folder: zero_dir.clone(),
+        format: tool_record::Format::Tool,
+    })
+    .expect("records leading zero sample id");
+    let zero_def: tool_definition::Definition =
+        serde_json::from_str(&std::fs::read_to_string(&zero_rec.path).expect("reads"))
+            .expect("parses zero def");
+    assert_eq!(
+        replay_tool("sampleid", zero_def, json!({})).expect("replays 0017 verbatim"),
+        ["echo", "--sample-id=0017"]
+    );
+
+    // Numeric password redacts to opaque string so rotating to an alphanumeric secret succeeds.
+    let num_dir = root.join("rec-numpw");
+    std::fs::create_dir_all(&num_dir).expect("numpw dir");
+    let num_rec = tool_record::record(&tool_record::Request {
+        command: vec![
+            "echo".into(),
+            "--password=123456".into(),
+            "--token".into(),
+            "987654".into(),
+        ],
+        name: Some("numpw".into()),
+        image: None,
+        folder: num_dir.clone(),
+        format: tool_record::Format::Tool,
+    })
+    .expect("records numeric password");
+    let num_text = std::fs::read_to_string(&num_rec.path).expect("reads numpw");
+    assert!(
+        !num_text.contains("123456") && !num_text.contains("987654"),
+        "{num_text}"
+    );
+    let num_def: tool_definition::Definition =
+        serde_json::from_str(&num_text).expect("parses numpw def");
+    assert_eq!(
+        replay_tool(
+            "numpw-rotated",
+            num_def,
+            json!({"password": "alpha-password", "token": "alpha-token"})
+        )
+        .expect("rotates numeric password to alphanumeric"),
+        [
+            "echo",
+            "--password=alpha-password",
+            "--token",
+            "alpha-token"
+        ]
+    );
+
     // `uwe tool run` resolves plain-name `$anchor` references (`#limit`) to integer CLI flags.
     let anchor_dir = root.join("anchor-tools");
     std::fs::create_dir_all(&anchor_dir).expect("anchor dir");
@@ -2977,15 +3034,33 @@ fn replays_recorded_tools() {
         "image": {"name": "alpine:3.20"},
         "command": {
             "base": ["echo"],
-            "bindings": {"count": {"prefix": "--count", "position": 1}}
+            "bindings": {
+                "count": {"prefix": "--count", "position": 1},
+                "counts": {"prefix": "--item", "position": 2},
+                "choice": {"prefix": "--choice", "position": 3}
+            }
         },
         "parameters": {
             "$id": "https://example.com/schemas/root.json",
             "$defs": {
-                "min_five": {"$anchor": "limit", "type": "integer", "minimum": 5}
+                "min_five": {"$anchor": "limit", "type": "integer", "minimum": 5},
+                "outer_str": {"$anchor": "reused", "type": "string"}
             },
             "type": "object",
-            "properties": {"count": {"$ref": "#limit"}},
+            "properties": {
+                "count": {"$ref": "#limit"},
+                "counts": {
+                    "$id": "https://example.com/schemas/counts.json",
+                    "$defs": {"inner_int": {"$anchor": "reused", "type": "integer", "minimum": 5}},
+                    "type": "array",
+                    "items": {"$ref": "#reused"}
+                },
+                "choice": {
+                    "$id": "https://example.com/schemas/choice.json",
+                    "$defs": {"inner_int": {"$anchor": "reused", "type": "integer", "minimum": 5}},
+                    "anyOf": [{"$ref": "#reused"}, {"type": "null"}]
+                }
+            },
             "required": ["count"]
         },
         "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
@@ -3007,11 +3082,15 @@ fn replays_recorded_tools() {
             "anchored",
             "--count",
             "6",
+            "--counts",
+            "7",
+            "--choice",
+            "8",
         ],
     );
     assert_eq!(
         ok_code, 0,
-        "anchored integer #limit must run:\n{ok_out}\n{ok_err}"
+        "anchored integer #limit and nested #reused must run:\n{ok_out}\n{ok_err}"
     );
     let (bad_code, _, _) = uwe(
         root,

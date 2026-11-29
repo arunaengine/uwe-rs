@@ -197,6 +197,18 @@ fn hides_credential_options() {
         ordered.contains("log:\n    type: string\n    default: log\n    inputBinding:\n      position: 0\n  format:\n    type: string\n    default: oneline\n    inputBinding:\n      position: 1\n      prefix: \"--format=\"\n      separate: false\n"),
         "{ordered}"
     );
+
+    // Leading-zero numeric spelling preserves string type so replay stays exact.
+    let leading_zero = parsed("tool --sample-id=0017");
+    assert_eq!(leading_zero.inputs[0].kind, Kind::String);
+    assert_eq!(leading_zero.inputs[0].default, Some(json!("0017")));
+
+    // Unhinted numeric credentials stay opaque strings so rotation to alphanumeric passes.
+    let numeric_cred = parsed("tool --password=123456 --token 987654");
+    assert_eq!(numeric_cred.inputs[0].kind, Kind::String);
+    assert_eq!(numeric_cred.inputs[0].default, None);
+    assert_eq!(numeric_cred.inputs[1].kind, Kind::String);
+    assert_eq!(numeric_cred.inputs[1].default, None);
 }
 
 #[test]

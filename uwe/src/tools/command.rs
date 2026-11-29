@@ -599,10 +599,10 @@ pub fn suggest(arguments: &Arguments) -> Result<(), Failure> {
 /// Builds a composed workflow input declaration for a tool parameter schema, preserving all
 /// allowed non-null JSON types and marking nullable schemas optional.
 fn schema_input(root: &Value, schema: &Value) -> Value {
-    let resolved = tool_definition::parameters::resolve_ref(root, schema);
+    let (scope, resolved) = tool_definition::parameters::resolve_ref_in(root, schema);
     let mut kinds: Vec<&'static str> = Vec::new();
     let mut nullable = false;
-    collect_schema_types(root, resolved, &mut kinds, &mut nullable, 0);
+    collect_schema_types(scope, resolved, &mut kinds, &mut nullable, 0);
     if kinds.is_empty() && nullable {
         return json!({"type": "null", "required": false});
     }
@@ -615,7 +615,7 @@ fn schema_input(root: &Value, schema: &Value) -> Value {
         ["array"] => {
             let items = resolved
                 .get("items")
-                .map(|item| tool_definition::parameters::resolve_ref(root, item));
+                .map(|item| tool_definition::parameters::resolve_ref(scope, item));
             match items
                 .and_then(|item| item.get("type"))
                 .and_then(Value::as_str)
@@ -651,7 +651,7 @@ fn collect_schema_types(
     if depth > 8 {
         return;
     }
-    let resolved = tool_definition::parameters::resolve_ref(root, schema);
+    let (scope, resolved) = tool_definition::parameters::resolve_ref_in(root, schema);
     let push_kind = |name: &str, kinds: &mut Vec<&'static str>, nullable: &mut bool| {
         let canonical = match name {
             "null" => {
@@ -688,7 +688,7 @@ fn collect_schema_types(
             && !branches.is_empty()
         {
             for branch in branches {
-                collect_schema_types(root, branch, kinds, nullable, depth + 1);
+                collect_schema_types(scope, branch, kinds, nullable, depth + 1);
             }
             return;
         }

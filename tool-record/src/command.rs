@@ -17,8 +17,6 @@ pub(crate) const OPERATORS: &[&str] = &["|", ">", "2>"];
 const INTERPRETERS: &[&str] = &["python", "python3", "R", "Rscript", "node", "java"];
 /// Interpreter options that move the script one word to the right, as in `python -m module`.
 const MODIFIERS: &[&str] = &["-e", "-m"];
-/// A positional value with one of these words may be a secret: it gets no default.
-const SECRETS: &[&str] = &["sql", "postgres", "mysql", "password"];
 /// Words of option names whose values are credentials: a recorded tool keeps no default of them.
 const CREDENTIALS: &[&str] = &[
     "password",
@@ -159,8 +157,12 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
         let word = words[index];
         let input = match words.get(index + 1) {
             _ if !flag(word) => {
-                let (value, kind) = typed(word, folder);
+                let (value, kind, hinted) = typed(word, folder);
                 let secret = has_secret(value);
+                let kind = match secret && !hinted {
+                    true => Kind::String,
+                    false => kind,
+                };
                 secrets += usize::from(secret);
                 Input {
                     id: match secret {
@@ -173,12 +175,12 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
                 }
             }
             _ if let Some((option, raw)) = split_attached(word) => {
-                let (value, kind) = typed(raw, folder);
-                let kind = match kind {
-                    Kind::Boolean => Kind::String,
-                    other => other,
-                };
+                let (value, kind, hinted) = typed(raw, folder);
                 let secret = credential(option) || has_secret(value);
+                let kind = match (secret && !hinted, kind) {
+                    (true, _) | (false, Kind::Boolean) => Kind::String,
+                    (false, other) => other,
+                };
                 Input {
                     id: slug(option),
                     kind,
@@ -188,13 +190,13 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
             }
             Some(next) if !flag(next) => {
                 index += 1;
-                let (value, kind) = typed(next, folder);
-                // An option followed by `true` or `false` takes a literal value, not a bare flag.
-                let kind = match kind {
-                    Kind::Boolean => Kind::String,
-                    other => other,
-                };
+                let (value, kind, hinted) = typed(next, folder);
                 let secret = credential(word) || has_secret(value);
+                // An option followed by `true` or `false` takes a literal value, not a bare flag.
+                let kind = match (secret && !hinted, kind) {
+                    (true, _) | (false, Kind::Boolean) => Kind::String,
+                    (false, other) => other,
+                };
                 Input {
                     id: slug(word),
                     kind,
@@ -215,9 +217,66 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
     inputs
 }
 
+/// Whether a value structurally carries credentials (URI userinfo/DB scheme, auth header, or
+/// credential key-value assignment).
 fn has_secret(value: &str) -> bool {
-    let lower = value.to_lowercase();
-    SECRETS.iter().any(|part| lower.contains(part))
+    if credential_assignment(value) || auth_header(value) || secret_uri(value) {
+        return true;
+    }
+    value
+        .split([';', '&', ' '])
+        .any(|part| !part.is_empty() && credential_assignment(part))
+}
+
+fn credential_assignment(word: &str) -> bool {
+    let Some((name, val)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !val.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && credential(name)
+}
+
+fn env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn auth_header(value: &str) -> bool {
+    let Some((header, rest)) = value.split_once(':') else {
+        return false;
+    };
+    if rest.trim().is_empty() || header.is_empty() || header.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = header.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || credential(&lower)
+}
+
+fn secret_uri(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let lower = scheme.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "postgres" | "postgresql" | "mysql" | "mariadb" | "mssql" | "sqlserver"
+    ) {
+        return true;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
 }
 
 /// Splits an attached `--option=value` argument before credential checks and slug generation.
@@ -244,8 +303,8 @@ fn flag(word: &str) -> bool {
     word.starts_with('-') && word.parse::<f64>().is_err()
 }
 
-/// The value and type of a word. A one-letter hint sets the type, as in `f:data.csv`.
-fn typed<'a>(word: &'a str, folder: &Path) -> (&'a str, Kind) {
+/// The value, type, and whether a one-letter hint set the type (as in `f:data.csv`).
+fn typed<'a>(word: &'a str, folder: &Path) -> (&'a str, Kind, bool) {
     let hinted = word.split_once(':').and_then(|(hint, value)| {
         let kind = match hint {
             "f" => Kind::File,
@@ -257,9 +316,9 @@ fn typed<'a>(word: &'a str, folder: &Path) -> (&'a str, Kind) {
             "b" => Kind::Boolean,
             _ => return None,
         };
-        Some((value, kind))
+        Some((value, kind, true))
     });
-    hinted.unwrap_or_else(|| (word, guess(word, folder)))
+    hinted.unwrap_or_else(|| (word, guess(word, folder), false))
 }
 
 /// Whether words after the first `|` carry a recognized credential that cannot be parameterized.
@@ -269,22 +328,41 @@ pub(crate) fn has_piped_credential(words: &[String]) -> bool {
     };
     let piped: Vec<&str> = words[at + 1..].iter().map(String::as_str).collect();
     let mut index = 0;
+    let mut at_command = true;
     while index < piped.len() {
         let word = piped[index];
+        if word == "|" {
+            at_command = true;
+            index += 1;
+            continue;
+        }
         if OPERATORS.contains(&word) {
+            at_command = false;
+            index += 1;
+            continue;
+        }
+        if at_command {
+            if env_assignment(word) {
+                if credential_assignment(word) {
+                    return true;
+                }
+                index += 1;
+                continue;
+            }
+            at_command = false;
             index += 1;
             continue;
         }
         if flag(word) {
             if let Some((option, raw)) = split_attached(word) {
-                let (value, _) = typed(raw, Path::new("."));
+                let (value, _, _) = typed(raw, Path::new("."));
                 if credential(option) || has_secret(value) {
                     return true;
                 }
             } else if let Some(next) = piped.get(index + 1)
                 && !OPERATORS.contains(next)
             {
-                let (value, _) = typed(next, Path::new("."));
+                let (value, _, _) = typed(next, Path::new("."));
                 if credential(word) || (!flag(next) && has_secret(value)) {
                     return true;
                 }
@@ -300,7 +378,7 @@ pub(crate) fn has_piped_credential(words: &[String]) -> bool {
     false
 }
 
-/// The type of a value: a file or folder that exists, an address, a number or text.
+/// The type of a value: a file or folder that exists, an address, an exact number, or text.
 fn guess(value: &str, folder: &Path) -> Kind {
     if value.is_empty() {
         return Kind::String;
@@ -313,9 +391,17 @@ fn guess(value: &str, folder: &Path) -> Kind {
         Kind::Directory
     } else if value == "true" || value == "false" {
         Kind::Boolean
-    } else if value.parse::<i64>().is_ok() {
+    } else if value
+        .parse::<i64>()
+        .ok()
+        .is_some_and(|number| number.to_string() == value)
+    {
         Kind::Int
-    } else if value.parse::<f64>().is_ok_and(f64::is_finite) {
+    } else if serde_json::from_str::<serde_json::Number>(value)
+        .ok()
+        .and_then(|number| number.as_f64())
+        .is_some_and(|number| number.is_finite() && number.to_string() == value)
+    {
         Kind::Float
     } else {
         Kind::String
@@ -323,11 +409,17 @@ fn guess(value: &str, folder: &Path) -> Kind {
 }
 
 fn default(value: &str, kind: Kind) -> Json {
-    let number = |text: &str| serde_json::from_str(text).unwrap_or(json!(text));
     match kind {
         Kind::File => json!({ "class": "File", "location": value }),
         Kind::Directory => json!({ "class": "Directory", "location": value }),
-        Kind::Int | Kind::Long | Kind::Float => number(value),
+        Kind::Int | Kind::Long => value
+            .parse::<i64>()
+            .map_or_else(|_| json!(value), Json::from),
+        Kind::Float => value
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| json!(value), Json::Number),
         Kind::Boolean => json!(value == "true"),
         Kind::String => json!(value),
     }

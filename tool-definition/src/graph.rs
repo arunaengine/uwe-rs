@@ -252,7 +252,7 @@ fn check_parameter_supply(
     root: &Json,
     schema: &Json,
 ) -> Option<String> {
-    let schema = parameters::resolve_ref(root, schema);
+    let (scope, schema) = parameters::resolve_ref_in(root, schema);
     let given = match supply.shape.cardinality {
         Cardinality::List | Cardinality::Pair => "array",
         Cardinality::One => match supply.kind {
@@ -280,7 +280,7 @@ fn check_parameter_supply(
         )
         && let Some(items) = schema.get("items")
     {
-        let items = parameters::resolve_ref(root, items);
+        let items = parameters::resolve_ref(scope, items);
         let item = match supply.kind {
             PortKind::Value(ValueType::Integer) => "integer",
             PortKind::Value(ValueType::Number) => "number",

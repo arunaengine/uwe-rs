@@ -9,8 +9,9 @@ use serde_json::{Map, Value as Json};
 
 use crate::finding::{Aspect, Finding, Fit};
 
-/// Follows local `$ref` chains (JSON pointers and plain-name `$anchor`s) within schema resources.
-pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
+/// Follows local `$ref` chains (JSON pointers and plain-name `$anchor`s), returning the active
+/// `$id` resource root along with the target schema.
+pub fn resolve_ref_in<'a>(root: &'a Json, schema: &'a Json) -> (&'a Json, &'a Json) {
     let mut base = root;
     let mut current = schema;
     let mut seen = BTreeSet::new();
@@ -29,7 +30,12 @@ pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
         };
         current = target;
     }
-    current
+    (base, current)
+}
+
+/// Follows local `$ref` chains (JSON pointers and plain-name `$anchor`s) within schema resources.
+pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
+    resolve_ref_in(root, schema).1
 }
 
 /// Resolves a local fragment (`""`, JSON pointer `"/..."`, or plain-name `$anchor`) within `base`.

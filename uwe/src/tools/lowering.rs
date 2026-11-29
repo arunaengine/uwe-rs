@@ -119,6 +119,26 @@ pub fn lower(
         })?;
         let definition = &entry.definition;
         let path = name(&node.id);
+        let empty = BTreeSet::new();
+        let ports = fed.get(node.id.as_str()).unwrap_or(&empty);
+        if definition.runs_command() {
+            let lowered = super::container::lower_task(workflow, node, verdict, definition, ports)
+                .map_err(refuse)?;
+            let outputs = finish_node(
+                &path,
+                lowered.op,
+                (&lowered.inputs, lowered.outputs, &lowered.over),
+                (&mut ops, &mut graphs),
+            );
+            planned.push(Planned { path, outputs });
+            continue;
+        }
+        if !node.extra_args.is_empty() {
+            return Err(refuse(format!(
+                "extra_args requires a container tool with a command, which {} is not",
+                definition.id
+            )));
+        }
         let source = (definition.source.as_ref())
             .ok_or_else(|| refuse(format!("the tool {} names no source to run", definition.id)))?;
         // A tool of a packed CWL document names its process after the `#` of its address.
@@ -134,13 +154,15 @@ pub fn lower(
             SourceKind::Snakemake => (Language::Snakemake, Some(definition.id.clone())),
             SourceKind::Argo => (Language::Argo, None),
             SourceKind::NfCore | SourceKind::Nextflow => (Language::Nextflow, Some("node".into())),
-            SourceKind::Container | SourceKind::Other => {
+            SourceKind::Container => {
+                let reason = format!("the container tool {} has no command to run", definition.id);
+                return Err(refuse(reason));
+            }
+            SourceKind::Other => {
                 let reason = format!("the tool {} has no source that uwe runs", definition.id);
                 return Err(refuse(reason));
             }
         };
-        let empty = BTreeSet::new();
-        let ports = fed.get(node.id.as_str()).unwrap_or(&empty);
         let mut inputs = Vec::new();
         let mut over = Vec::new();
         // Inputs that nothing feeds stay out, so the block of the tool takes its defaults.

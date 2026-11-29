@@ -6,6 +6,7 @@
 mod argo;
 pub(crate) mod command;
 pub mod composed;
+mod container;
 mod cwl;
 pub mod galaxy;
 pub mod library;

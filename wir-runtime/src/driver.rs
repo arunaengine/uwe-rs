@@ -161,6 +161,77 @@ impl Settings {
     }
 }
 
+/// Entry graph inputs whose edges all target container parameter ports, never file inputs.
+fn parameter_only_inputs(document: &Document) -> HashSet<String> {
+    let Some(entry) = document
+        .graphs
+        .iter()
+        .find(|graph| graph.name == document.entry)
+    else {
+        return HashSet::new();
+    };
+    let is_param_target = |op_name: &str, port: &str| -> bool {
+        let Some(op) = entry.ops.iter().find(|op| op.path == op_name) else {
+            return false;
+        };
+        match &op.kind {
+            Kind::Task(task) => task
+                .parameter_schema
+                .as_ref()
+                .is_some_and(|schema| schema.inputs.values().any(|name| name == port)),
+            Kind::Map(map) => document
+                .graphs
+                .iter()
+                .find(|graph| graph.name == map.body)
+                .is_some_and(|body| {
+                    let body_edges: Vec<_> = body
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.from.op.is_none() && edge.from.port == port)
+                        .collect();
+                    !body_edges.is_empty()
+                        && body_edges.iter().all(|edge| {
+                            edge.to.op.as_deref().is_some_and(|inner| {
+                                body.ops.iter().find(|op| op.path == inner).is_some_and(
+                                    |inner_op| match &inner_op.kind {
+                                        Kind::Task(task) => {
+                                            task.parameter_schema.as_ref().is_some_and(|schema| {
+                                                schema
+                                                    .inputs
+                                                    .values()
+                                                    .any(|name| name == &edge.to.port)
+                                            })
+                                        }
+                                        _ => false,
+                                    },
+                                )
+                            })
+                        })
+                }),
+            _ => false,
+        }
+    };
+    let mut found = HashSet::new();
+    for input in &entry.inputs {
+        let outgoing: Vec<_> = entry
+            .edges
+            .iter()
+            .filter(|edge| edge.from.op.is_none() && edge.from.port == input.name)
+            .collect();
+        if !outgoing.is_empty()
+            && outgoing.iter().all(|edge| {
+                edge.to
+                    .op
+                    .as_deref()
+                    .is_some_and(|op| is_param_target(op, &edge.to.port))
+            })
+        {
+            found.insert(input.name.clone());
+        }
+    }
+    found
+}
+
 /// The driver of a wir launch: parses the document, verifies it, then runs it.
 pub fn driver(launch: &Launch, settings: Settings) -> Result<Box<dyn Driver>, DriverError> {
     Ok(Box::new(WirDriver::new(launch, settings)?))
@@ -260,12 +331,40 @@ impl WirDriver {
         let folder = target.parent().unwrap_or(Path::new("/")).to_owned();
         let base = settings.base.clone().unwrap_or(folder);
         let mut document = document;
-        let ports = (document.graphs.iter_mut()).flat_map(|graph| {
-            let inner = graph.ops.iter_mut().flat_map(|op| op.inputs.iter_mut());
-            graph.inputs.iter_mut().chain(inner)
-        });
-        let held = settings.secret_inputs.0.values_mut();
-        for default in ports.filter_map(|port| port.default.as_mut()).chain(held) {
+        let types = document.types.clone();
+        let data_only = parameter_only_inputs(&document);
+        for graph in &mut document.graphs {
+            let is_entry = graph.name == document.entry;
+            for port in &mut graph.inputs {
+                if (!is_entry || !data_only.contains(&port.name))
+                    && inputs::holds_files(&port.r#type, &types)
+                    && let Some(default) = port.default.as_mut()
+                {
+                    inputs::absolute(default, &base);
+                    inputs::filled(default, launch.simulated);
+                }
+            }
+            for op in &mut graph.ops {
+                let param_ports: HashSet<String> = match &op.kind {
+                    Kind::Task(task) => task
+                        .parameter_schema
+                        .as_ref()
+                        .map(|schema| schema.inputs.values().cloned().collect())
+                        .unwrap_or_default(),
+                    _ => HashSet::new(),
+                };
+                for port in &mut op.inputs {
+                    if !param_ports.contains(&port.name)
+                        && inputs::holds_files(&port.r#type, &types)
+                        && let Some(default) = port.default.as_mut()
+                    {
+                        inputs::absolute(default, &base);
+                        inputs::filled(default, launch.simulated);
+                    }
+                }
+            }
+        }
+        for default in settings.secret_inputs.0.values_mut() {
             inputs::absolute(default, &base);
             inputs::filled(default, launch.simulated);
         }
@@ -1423,10 +1522,11 @@ impl Driver for WirDriver {
             None => inputs::file(&self.launch)?,
         };
         let (secret, types) = (&self.settings.secret_inputs, &self.document.types);
+        let data_only = parameter_only_inputs(&self.document);
         let (mut values, omitted) = inputs::read(
             (&self.launch, file),
             secret,
-            &given,
+            (&given, &data_only),
             types,
             remote,
             formats.as_deref(),

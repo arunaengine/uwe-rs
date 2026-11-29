@@ -34,16 +34,21 @@ pub fn build(
     (bound, omitted): (&Map<String, Json>, &HashSet<String>),
     (settings, simulated): (&JavaScriptSettings, bool),
 ) -> Result<Task, String> {
+    let mut param_fallbacks: HashMap<&str, &Json> = HashMap::new();
+    let mut param_ports: HashSet<&str> = HashSet::new();
     if let Some(check) = &spec.parameter_schema {
         let mut values = Map::new();
         for (raw, value) in &check.constants {
             values.insert(raw.clone(), value.clone());
         }
         for (raw, port) in &check.inputs {
+            param_ports.insert(port.as_str());
             if !omitted.contains(port)
                 && let Some(value) = bound.get(port)
             {
                 values.insert(raw.clone(), value.clone());
+            } else if let Some(fallback) = check.constants.get(raw) {
+                param_fallbacks.insert(port.as_str(), fallback);
             }
         }
         let findings = tool_definition::parameters::check(&check.schema, &Json::Object(values));
@@ -87,8 +92,21 @@ pub fn build(
                 quote,
                 each,
             } => {
-                let value = bound.get(input).unwrap_or(&Json::Null);
-                let texts = staging.texts(value, &format!("inputs/{input}"));
+                let value = param_fallbacks
+                    .get(input.as_str())
+                    .copied()
+                    .or_else(|| bound.get(input))
+                    .unwrap_or(&Json::Null);
+                let stage = !param_ports.contains(input.as_str())
+                    && match op.inputs.iter().find(|port| port.name == *input) {
+                        Some(port) if spec.replaces_entrypoint => has_file_type(&port.r#type),
+                        Some(port) => holds_files(&port.r#type),
+                        None => true,
+                    };
+                let texts = match stage {
+                    true => staging.texts(value, &format!("inputs/{input}")),
+                    false => plain_texts(value),
+                };
                 let mode = ArrayMode::Input { each: *each };
                 let binding = (prefix.as_deref(), *separate, separator.as_deref(), mode);
                 let raw = spec.shell && !quote;
@@ -1324,6 +1342,33 @@ fn directories(r#type: &Type) -> bool {
         Type::Directory => true,
         Type::Optional(inner) => directories(inner),
         Type::Array(array) => directories(&array.items),
+        _ => false,
+    }
+}
+
+/// Renders a non-file parameter value into command words without filesystem staging.
+fn plain_texts(value: &Json) -> Vec<String> {
+    match value {
+        Json::Null => Vec::new(),
+        Json::Bool(flag) => vec![flag.to_string()],
+        Json::Number(number) => match number.as_f64().filter(|_| number.is_f64()) {
+            Some(float) => vec![cwl_runtime::value::plain_float(float)],
+            None => vec![number.to_string()],
+        },
+        Json::String(text) => vec![text.clone()],
+        Json::Array(items) => items.iter().flat_map(plain_texts).collect(),
+        Json::Object(_) => vec![value.to_string()],
+    }
+}
+
+/// Whether a type explicitly declares a File or Directory (excluding generic `dynamic`).
+fn has_file_type(r#type: &Type) -> bool {
+    match r#type {
+        Type::File(_) | Type::Directory => true,
+        Type::Optional(inner) => has_file_type(inner),
+        Type::Array(array) => has_file_type(&array.items),
+        Type::Union(members) | Type::Tuple(members) => members.iter().any(has_file_type),
+        Type::Record(fields) => fields.iter().any(|field| has_file_type(&field.r#type)),
         _ => false,
     }
 }

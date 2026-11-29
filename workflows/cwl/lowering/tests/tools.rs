@@ -374,3 +374,30 @@ fn compiles_ontology_formats() {
     let lowering = lowered("narrow.cwl");
     assert_eq!(lowering.document.formats.ontologies, ["narrow.ttl"]);
 }
+
+#[test]
+fn prefixes_empty_array() {
+    let folder = tempfile::tempdir().expect("folder");
+    let path = folder.path().join("empty.cwl");
+    std::fs::write(
+        &path,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nrequirements:\n  InlineJavascriptRequirement: {}\n\
+         baseCommand: [echo]\ninputs:\n  tag:\n    type: string\n    inputBinding:\n      \
+         prefix: -f\n      valueFrom: $([])\noutputs: []\n",
+    )
+    .expect("writes cwl");
+    let doc = cwl_parser::load_file(&path, Default::default()).expect("loads");
+    let lowering = cwl_lowering::lower(&doc, folder.path()).expect("lowers");
+    assert!(lowering.full(), "{:?}", lowering.kept);
+    let wir::Kind::Task(task) = &lowering.document.graphs[0].ops[0].kind else {
+        panic!("expected task op");
+    };
+    assert!(
+        matches!(
+            &task.command[1],
+            wir::Argument::Code { prefix: Some(prefix), .. } if prefix == "-f"
+        ),
+        "prefixed valueFrom must lower to Argument::Code: {:?}",
+        task.command
+    );
+}

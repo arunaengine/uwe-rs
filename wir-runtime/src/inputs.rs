@@ -14,6 +14,20 @@ use cwl_runtime::files::Access;
 
 use crate::state::widen;
 
+/// Whether a port type can carry File or Directory values that need path normalization.
+pub(crate) fn holds_files(r#type: &Type, defs: &[TypeDef]) -> bool {
+    match resolve(r#type, defs) {
+        Some(Type::File(_) | Type::Directory | Type::Dynamic) => true,
+        Some(Type::Optional(inner)) => holds_files(inner, defs),
+        Some(Type::Array(array)) => holds_files(&array.items, defs),
+        Some(Type::Union(members) | Type::Tuple(members)) => {
+            members.iter().any(|member| holds_files(member, defs))
+        }
+        Some(Type::Record(fields)) => fields.iter().any(|field| holds_files(&field.r#type, defs)),
+        _ => false,
+    }
+}
+
 /// Values of entry graph inputs that hold secrets, which the host keeps in memory, as no file
 /// may hold them. Debug shows their names only.
 #[derive(Clone, Default, PartialEq)]
@@ -83,7 +97,7 @@ pub fn file(launch: &Launch) -> Result<Option<Json>, DriverError> {
 pub fn read(
     (launch, file): (&Launch, Option<Json>),
     secret: &SecretInputs,
-    ports: &[Port],
+    (ports, data_only): (&[Port], &HashSet<String>),
     defs: &[TypeDef],
     remote: &cwl_parser::source::Remote,
     formats: Option<&crate::formats::FormatCheck>,
@@ -97,14 +111,22 @@ pub fn read(
         let shown = path.display();
         named(&mut json, ports, defs);
         let base = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-        absolute(&mut json, base.parent().unwrap_or(Path::new("/")));
-        filled(&mut json, launch.simulated);
-        if let Some(check) = formats {
-            check.expand(&mut json);
-        }
-        let Json::Object(object) = json else {
+        let folder = base.parent().unwrap_or(Path::new("/"));
+        let Json::Object(mut object) = json else {
             return Err(DriverError::new(format!("{shown} must hold an object")));
         };
+        for port in ports {
+            if !data_only.contains(&port.name)
+                && holds_files(&port.r#type, defs)
+                && let Some(value) = object.get_mut(&port.name)
+            {
+                absolute(value, folder);
+                filled(value, launch.simulated);
+                if let Some(check) = formats {
+                    check.expand(value);
+                }
+            }
+        }
         values = object;
     }
     values.extend(secret.0.clone());

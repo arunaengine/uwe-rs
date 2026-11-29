@@ -381,17 +381,7 @@ fn supplied(arguments: &Arguments) -> Result<Vec<String>, Failure> {
 fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<String, Failure> {
     let given = |name: &str| supplied.iter().any(|known| known == name);
     let properties = tool_definition::parameters::properties(&tool.parameters);
-    let root_schema = tool_definition::parameters::resolve_ref(&tool.parameters, &tool.parameters);
-    let mut required: Vec<&str> = (tool.parameters.get("required").and_then(Value::as_array))
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    if let Some(names) = root_schema.get("required").and_then(Value::as_array) {
-        for item in names.iter().filter_map(Value::as_str) {
-            if !required.contains(&item) {
-                required.push(item);
-            }
-        }
-    }
+    let required = tool_definition::parameters::required(&tool.parameters);
     let nextflow = (tool.source.as_ref())
         .is_some_and(|source| matches!(source.kind, SourceKind::Nextflow | SourceKind::NfCore));
     let known = |name: &str| {
@@ -409,10 +399,11 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
     let missing: Vec<&str> = (tool.inputs.iter())
         .filter(|port| port.required && port.default.is_none())
         .map(|port| port.name.as_str())
-        .chain(required.iter().copied().filter(|name| {
-            properties
-                .get(*name)
-                .is_none_or(|schema| schema.get("default").is_none())
+        .chain(required.iter().map(String::as_str).filter(|name| {
+            properties.get(*name).is_none_or(|schema| {
+                let resolved = tool_definition::parameters::resolve_ref(&tool.parameters, schema);
+                schema.get("default").is_none() && resolved.get("default").is_none()
+            })
         }))
         .filter(|name| !given(name))
         .collect();
@@ -613,6 +604,9 @@ fn schema_input(root: &Value, schema: &Value) -> Value {
     let mut kinds: Vec<&'static str> = Vec::new();
     let mut nullable = false;
     collect_schema_types(root, resolved, &mut kinds, &mut nullable, 0);
+    if kinds.is_empty() && nullable {
+        return json!({"type": "null", "required": false});
+    }
     let mut input = match kinds.as_slice() {
         ["boolean"] => json!({"type": "boolean"}),
         ["integer"] => json!({"type": "integer"}),
@@ -633,7 +627,13 @@ fn schema_input(root: &Value, schema: &Value) -> Value {
                 _ => json!({"type": "array"}),
             }
         }
-        many if many.len() > 1 => json!({"type": many}),
+        many if many.len() > 1 => {
+            let mut list: Vec<&str> = many.to_vec();
+            if nullable {
+                list.push("null");
+            }
+            json!({"type": list})
+        }
         _ => json!({"type": "string"}),
     };
     if nullable {
@@ -743,13 +743,17 @@ mod tests {
                 }
             ],
             "parameters": {
+                "$defs": {
+                    "threads_def": {"type": "integer", "default": 4}
+                },
                 "type": "object",
                 "properties": {
                     "tags": {"type": "array", "items": {"type": "integer"}},
                     "extra": {"type": "object"},
                     "seed": {"type": ["integer", "null"]},
                     "choice": {"type": ["integer", "string", "null"]},
-                    "threads": {"type": "integer", "default": 4}
+                    "marker": {"type": "null"},
+                    "threads": {"$ref": "#/$defs/threads_def"}
                 },
                 "required": ["threads"]
             },
@@ -762,6 +766,7 @@ mod tests {
             "extra".into(),
             "seed".into(),
             "choice".into(),
+            "marker".into(),
         ];
         let text = workflow(&definition, Path::new("/tmp/demo.tool.json"), &supplied)
             .expect("generates workflow");
@@ -803,6 +808,9 @@ mod tests {
             ]
         );
         assert!(!by_name("choice").required);
+        assert!(by_name("choice").nullable);
+        assert!(by_name("marker").kinds.is_empty());
+        assert!(by_name("marker").nullable);
         let report = tool_definition::graph::check(
             &parsed.graph_with(std::slice::from_ref(&definition)),
             std::slice::from_ref(&definition),

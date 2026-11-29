@@ -18,7 +18,8 @@ use wir::{
 
 use super::composed::ComposedWorkflow;
 use super::lowering::{
-    EDAM, array, input_wir_type, json_type, name, port_type, set_format, task_value_type,
+    EDAM, array, input_accepts_null, input_wir_type, json_type, name, port_type, set_format,
+    task_value_type,
 };
 use super::validate::{
     inside_glob, resolve_image, validate_bindings, validate_parameters, validate_streams,
@@ -107,7 +108,10 @@ pub(crate) fn lower_task(
     arguments.extend(node.extra_args.iter().cloned().map(Argument::Text));
 
     let (outputs, captures, (stdout, stderr)) = build_outputs(definition, command, supplies)?;
-    let parameter_schema = (!definition.parameters.is_null()).then(|| ParameterSchema {
+    let parameter_schema = (!definition.parameters.is_null()
+        || !parameters.is_empty()
+        || !constants.is_empty())
+    .then(|| ParameterSchema {
         schema: definition.parameters.clone(),
         inputs: parameters,
         constants,
@@ -282,14 +286,13 @@ fn collect_inputs(
                     schema.get("default").or_else(|| resolved.get("default"))
                 })
                 .cloned();
-            let raw_fallback = values.get(&end.port).cloned().or(schema_default);
-            if raw_fallback.as_ref().is_some_and(Json::is_null) {
-                collected.constants.insert(end.port.clone(), Json::Null);
+            // Store parameter fallbacks in `constants` so task build applies them only on omission.
+            if let Some(fallback) = values.get(&end.port).cloned().or(schema_default) {
+                collected.constants.insert(end.port.clone(), fallback);
             }
-            let fallback = raw_fallback.filter(|value| !value.is_null());
-            let required = input.required || input.default.is_some();
-            let r#type = input_wir_type(input, required && fallback.is_none());
-            collected.register(&end.port, r#type, fallback, true)?;
+            let required = !input_accepts_null(input);
+            let r#type = input_wir_type(input, required);
+            collected.register(&end.port, r#type, None, true)?;
         }
     }
     for (key, value) in &values {

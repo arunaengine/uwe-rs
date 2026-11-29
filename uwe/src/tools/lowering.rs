@@ -219,7 +219,7 @@ pub fn lower(
             for end in input.to.iter().filter(|end| end.node == node.id) {
                 let parameter = definition.input(&end.port).is_none();
                 if parameter && !values.contains_key(&end.port) {
-                    let required = input.required || input.default.is_some();
+                    let required = !input_accepts_null(input);
                     inputs.push(Port {
                         name: name(&end.port),
                         r#type: input_wir_type(input, required),
@@ -379,8 +379,8 @@ pub fn lower(
         .collect();
     let mut entry_inputs = Vec::new();
     for input in &workflow.inputs {
-        // An input with a default always has a value, so the ports it feeds may require one.
-        let required = input.required || input.default.is_some();
+        // Non-null defaults always give a value; nullable or null-default inputs stay optional.
+        let required = !input_accepts_null(input);
         let mut r#type = input_wir_type(input, required);
         // A file without a format of its own takes the one format that the input declares.
         if let [format] = input.supply.formats.as_slice() {
@@ -644,9 +644,20 @@ fn schema_type(schema: &Json) -> Option<Type> {
     })
 }
 
-/// Maps a composed workflow input (single- or multi-type) to its wir port type.
+/// Whether a composed input's wir port must permit JSON `null`.
+pub(super) fn input_accepts_null(input: &ComposedInput) -> bool {
+    let non_null_default = input.default.as_ref().is_some_and(|value| !value.is_null());
+    input.nullable
+        || input.default.as_ref().is_some_and(Json::is_null)
+        || (!input.required && !non_null_default)
+}
+
+/// Maps a composed workflow input (single-, multi-, or null-type) to its wir port type.
 pub(super) fn input_wir_type(input: &ComposedInput, required: bool) -> Type {
     let shape = input.supply.shape.cardinality;
+    if input.kinds.is_empty() && input.nullable {
+        return Type::Optional(Box::new(Type::String));
+    }
     if input.kinds.len() > 1 {
         let members: Vec<Type> = input
             .kinds
@@ -767,10 +778,24 @@ pub(super) fn json_type(value: &Json) -> Type {
     match value {
         Json::Null => Type::Optional(Box::new(Type::String)),
         Json::Bool(_) => Type::Bool,
-        Json::Number(number) if number.is_i64() || number.is_u64() => Type::Int,
+        Json::Number(number) if number.is_i64() => Type::Int,
         Json::Number(_) => Type::Float,
         Json::String(_) => Type::String,
-        Json::Array(items) => array(items.first().map_or(Type::String, json_type)),
+        Json::Array(items) => {
+            let mut types: Vec<Type> = Vec::new();
+            for item in items {
+                let kind = json_type(item);
+                if !types.contains(&kind) {
+                    types.push(kind);
+                }
+            }
+            let item_type = match types.as_slice() {
+                [] => Type::String,
+                [single] => single.clone(),
+                _ => Type::Union(types),
+            };
+            array(item_type)
+        }
         Json::Object(fields) => Type::Record(
             (fields.iter())
                 .map(|(key, item)| Field {

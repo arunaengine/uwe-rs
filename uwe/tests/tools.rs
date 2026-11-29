@@ -2119,3 +2119,141 @@ outputs:
         lower(&rec_wf, &rec_lib, (root, &root.join("generated"))).expect("lowers record->object");
     wir::verify(&rec_lowered.document).expect("verifies record->object");
 }
+
+#[test]
+fn guards_null_staging() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "guard",
+        "version": "1",
+        "title": "Guard",
+        "source": {"kind": "container", "address": "oci://guard", "revision": "1"},
+        "image": {"name": "debian:stable-slim"},
+        "command": {
+            "base": ["run"],
+            "bindings": {
+                "threads": {"prefix": "-t", "position": 1},
+                "seed": {"prefix": "-s", "position": 2},
+                "cfg": {"prefix": "--cfg", "position": 3},
+                "mix": {"prefix": "--mix", "position": 4},
+                "marker": {"prefix": "--mark", "position": 5}
+            }
+        },
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "threads": {"type": "integer", "default": 4},
+                "seed": {"type": ["integer", "null"], "default": 9},
+                "cfg": {"type": "object"},
+                "mix": {"type": "array", "default": [1, "auto"]},
+                "marker": {"type": "null"}
+            },
+            "required": ["threads"]
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    }))
+    .expect("definition");
+    let yaml = r#"
+uwe_version: "1"
+name: guard_run
+inputs:
+  threads: {type: integer, required: false}
+  seed: {type: [integer, "null"], required: false}
+  choice: {type: [integer, string, "null"], default: null}
+  marker: {type: "null", required: false}
+steps:
+  run:
+    tool: guard
+    version: "1"
+    in:
+      threads: threads
+      seed: seed
+      marker: marker
+    parameters:
+      cfg:
+        class: File
+        location: /etc/passwd
+      mix: [1, "auto"]
+outputs:
+  out: run/out
+"#;
+    let mut library = ToolLibrary::new();
+    library.add(definition, None);
+    let mut workflow = composed::parse(yaml).expect("parses");
+    workflow.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
+    wir::verify(&lowered.document).expect("verifies heterogeneous array and null default");
+    std::fs::write(
+        root.join("guard.wir.json"),
+        serde_json::to_string_pretty(&lowered.document).expect("json"),
+    )
+    .expect("writes wir");
+
+    let run_case = |label: &str, inputs: Json| {
+        let inputs_path = root.join(format!("{label}.json"));
+        std::fs::write(&inputs_path, inputs.to_string()).expect("writes inputs");
+        let launch = Launch {
+            target: root.join("guard.wir.json"),
+            inputs: Some(inputs_path),
+            scratch: root.join(format!("scratch-{label}")),
+            output_dir: Some(root.join(format!("out-{label}"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        )
+        .expect("driver");
+        let mut simulator = Simulator::new(root.join(format!("sim-{label}")));
+        execute("guard_run", &mut driver, &mut simulator).into_result()
+    };
+
+    // Omitting threads & seed applies schema defaults; cfg JSON never stages or probes `/etc/passwd`.
+    let omitted = run_case("omitted", json!({"marker": null})).expect("omitted succeeds");
+    let task = &omitted.nodes[0].task;
+    let line = task.command.join(" ");
+    assert!(
+        task.inputs.is_empty(),
+        "JSON object parameter must not stage files: {:?}",
+        task.inputs
+    );
+    assert!(
+        line.contains("run -t 4 -s 9"),
+        "omitted defaults should render: {line}"
+    );
+    assert!(
+        line.contains("{\"class\":\"File\",\"location\":\"/etc/passwd\"}")
+            && !line.contains("\"size\""),
+        "cfg renders as unmodified JSON data, not staged/probed file: {line}"
+    );
+
+    // Explicit `null` for non-nullable defaulted `threads` fails instead of becoming `4`.
+    assert!(
+        run_case("null-threads", json!({"threads": null, "marker": null})).is_err(),
+        "explicit null must not be overwritten by default"
+    );
+
+    // Explicit `null` for nullable defaulted `seed` passes and suppresses `-s 9`.
+    let explicit_null = run_case("null-seed", json!({"seed": null, "marker": null}))
+        .expect("explicit null on nullable defaulted parameter passes");
+    let line = explicit_null.nodes[0].task.command.join(" ");
+    assert!(
+        !line.contains(" -s "),
+        "explicit null must suppress default seed flag: {line}"
+    );
+    assert!(
+        line.contains("run -t 4"),
+        "omitted threads still uses default: {line}"
+    );
+
+    // Invalid string for `type: "null"` parameter fails schema check.
+    assert!(
+        run_case("bad-marker", json!({"marker": "nope"})).is_err(),
+        "string must fail type: null parameter"
+    );
+}

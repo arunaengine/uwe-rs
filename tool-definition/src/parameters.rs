@@ -34,6 +34,46 @@ pub fn properties(schema: &Json) -> Map<String, Json> {
     found
 }
 
+/// Collects `required` property names from `schema`, including root `$ref` targets and `allOf`.
+pub fn required(schema: &Json) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = BTreeSet::new();
+    collect_required(schema, schema, &mut stack, &mut found);
+    found
+}
+
+fn collect_required(
+    root: &Json,
+    node: &Json,
+    stack: &mut BTreeSet<String>,
+    found: &mut Vec<String>,
+) {
+    let Some(source) = node.as_object() else {
+        return;
+    };
+    if let Some(names) = source.get("required").and_then(Json::as_array) {
+        for name in names.iter().filter_map(Json::as_str) {
+            if !found.iter().any(|known| known == name) {
+                found.push(name.to_owned());
+            }
+        }
+    }
+    if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
+        && let Some(fragment) = pointer.strip_prefix('#')
+        && stack.insert(pointer.to_owned())
+    {
+        if let Some(target) = root.pointer(fragment) {
+            collect_required(root, target, stack, found);
+        }
+        stack.remove(pointer);
+    }
+    if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
+        for branch in all_of {
+            collect_required(root, branch, stack, found);
+        }
+    }
+}
+
 fn collect_properties(
     root: &Json,
     node: &Json,
@@ -144,14 +184,85 @@ fn errors_of(validator: &jsonschema::Validator, values: &Json) -> Vec<Finding> {
 fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json {
     let mut stack = BTreeSet::new();
     let mut out = project_node(schema, schema, values, absent, &mut stack);
-    if let (Some(root), Some(object)) = (schema.as_object(), out.as_object_mut()) {
-        for key in ["$defs", "definitions"] {
-            if let Some(defs) = root.get(key) {
-                object.entry(key).or_insert_with(|| defs.clone());
+    if !out.is_object() {
+        return out;
+    }
+    let mut defs = schema
+        .get("$defs")
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut root_key = "__uwe_root".to_owned();
+    while defs.contains_key(&root_key) {
+        root_key.push('_');
+    }
+    let prefix = format!("#/$defs/{root_key}");
+    rewrite_refs(&mut out, &prefix, true);
+    for entry in defs.values_mut() {
+        rewrite_refs(entry, &prefix, true);
+    }
+    let mut embedded = schema.clone();
+    if let Some(map) = embedded.as_object_mut() {
+        map.remove("$id");
+    }
+    rewrite_refs(&mut embedded, &prefix, true);
+    defs.insert(root_key, embedded);
+    if let Some(object) = out.as_object_mut() {
+        object.insert("$defs".into(), Json::Object(defs));
+        if let Some(definitions) = schema.get("definitions") {
+            let mut copy = definitions.clone();
+            if let Json::Object(entries) = &mut copy {
+                for entry in entries.values_mut() {
+                    rewrite_refs(entry, &prefix, true);
+                }
             }
+            object.entry("definitions").or_insert(copy);
         }
     }
     out
+}
+
+fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool) {
+    match value {
+        Json::Array(items) => {
+            for item in items {
+                rewrite_refs(item, prefix, in_schema);
+            }
+        }
+        Json::Object(map) => {
+            if in_schema && let Some(Json::String(target)) = map.get_mut("$ref") {
+                if target == "#" {
+                    *target = prefix.to_owned();
+                } else if let Some(rest) = target.strip_prefix("#/") {
+                    *target = format!("{prefix}/{rest}");
+                }
+            }
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
+                    continue;
+                }
+                if in_schema
+                    && matches!(
+                        key.as_str(),
+                        "properties"
+                            | "patternProperties"
+                            | "$defs"
+                            | "definitions"
+                            | "dependentSchemas"
+                    )
+                {
+                    if let Json::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            rewrite_refs(entry, prefix, true);
+                        }
+                    }
+                    continue;
+                }
+                rewrite_refs(child, prefix, true);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn project_node(
@@ -228,15 +339,10 @@ fn project_node(
             branches.push(project_node(root, branch, values, absent, stack));
         }
     }
-    if branches.is_empty() {
-        return Json::Object(own);
+    if !branches.is_empty() {
+        own.insert("allOf".into(), Json::Array(branches));
     }
-    if !own.is_empty() {
-        branches.insert(0, Json::Object(own));
-    }
-    let mut combined = Map::new();
-    combined.insert("allOf".into(), Json::Array(branches));
-    Json::Object(combined)
+    Json::Object(own)
 }
 
 #[cfg(test)]
@@ -294,6 +400,28 @@ mod tests {
             !check_with_dynamic(&json!(false), &json!({}), &dynamic).is_empty(),
             "boolean false schema still rejects with dynamic keys"
         );
+        // Root `allOf` keeps local `#/properties/...` references working during projection.
+        let local_ref = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "minimum": 2},
+                "limit": {"$ref": "#/properties/count"},
+                "mode": {"type": "string"}
+            },
+            "allOf": [
+                {
+                    "if": {"properties": {"mode": {"const": "fast"}}},
+                    "then": {"required": ["limit"]}
+                }
+            ]
+        });
+        assert!(
+            check_with_dynamic(&local_ref, &json!({"count": 3, "limit": 4}), &dynamic).is_empty(),
+            "valid #/properties/count reference must pass"
+        );
+        let bad_limit = check_with_dynamic(&local_ref, &json!({"count": 3, "limit": 1}), &dynamic);
+        assert_eq!(bad_limit.len(), 1, "{bad_limit:?}");
+        assert_eq!(bad_limit[0].fit, Fit::DoesNotFit);
     }
 
     #[test]

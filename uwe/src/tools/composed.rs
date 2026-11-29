@@ -40,8 +40,10 @@ pub struct ComposedInput {
     pub name: String,
     pub description: Option<String>,
     pub supply: Supply,
-    /// Allowed port kinds when `type` lists multiple types (e.g. `["integer", "string"]`).
+    /// Allowed non-null port kinds; empty when `type` is `"null"`.
     pub kinds: Vec<PortKind>,
+    /// Whether `null` is explicitly permitted by `type` or `default: null`.
+    pub nullable: bool,
     pub required: bool,
     pub default: Option<Json>,
     /// The inputs or parameters of nodes it feeds.
@@ -129,8 +131,18 @@ impl ComposedWorkflow {
                 (tools.iter()).find(|tool| tool.id == node.tool && tool.version == node.version);
             for input in &self.inputs {
                 for end in input.to.iter().filter(|end| end.node == node.id) {
-                    node.given.insert(end.port.clone(), input.supply.clone());
                     let port = tool.and_then(|tool| tool.input(&end.port));
+                    if port.is_none() && tool.is_some() && input.kinds.is_empty() && input.nullable
+                    {
+                        if !node.parameters.is_object() {
+                            node.parameters = json!({});
+                        }
+                        if let Json::Object(values) = &mut node.parameters {
+                            values.entry(end.port.clone()).or_insert(Json::Null);
+                        }
+                        continue;
+                    }
+                    node.given.insert(end.port.clone(), input.supply.clone());
                     if port.is_some() || tool.is_none() {
                         continue;
                     }
@@ -482,8 +494,15 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
     let mut nullable = false;
     let kinds: Vec<PortKind> = match fields.get("type") {
         None => vec![PortKind::File],
+        Some(Json::String(text)) if text == "null" => {
+            nullable = true;
+            Vec::new()
+        }
         Some(Json::String(text)) => vec![parse_kind(name, text)?],
         Some(Json::Array(items)) => {
+            if items.is_empty() {
+                return Err(format!("input {name}: type list cannot be empty"));
+            }
             let mut list = Vec::new();
             for item in items {
                 let text = item
@@ -498,9 +517,6 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
                     list.push(kind);
                 }
             }
-            if list.is_empty() {
-                return Err(format!("input {name}: type list cannot be empty"));
-            }
             list
         }
         Some(_) => {
@@ -509,7 +525,10 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
             ));
         }
     };
-    let kind = kinds[0];
+    let kind = kinds
+        .first()
+        .copied()
+        .unwrap_or(PortKind::Value(ValueType::String));
     let flag = |key: &str| fields.get(key).and_then(Json::as_bool).unwrap_or(false);
     let cardinality = match (flag("list"), flag("pair")) {
         (true, _) => Cardinality::List,
@@ -531,6 +550,9 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
             .map(str::to_owned),
     );
     let default = fields.get("default").cloned();
+    if default.as_ref().is_some_and(Json::is_null) {
+        nullable = true;
+    }
     Ok(ComposedInput {
         name: name.to_owned(),
         description: fields
@@ -547,6 +569,7 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
             facts: Vec::new(),
         },
         kinds,
+        nullable,
         required: fields
             .get("required")
             .and_then(Json::as_bool)
@@ -585,8 +608,13 @@ fn kind_name(kind: PortKind) -> &'static str {
 
 fn input_json(input: &ComposedInput) -> Json {
     let mut fields = Map::new();
-    if input.kinds.len() > 1 {
-        let names: Vec<&str> = input.kinds.iter().copied().map(kind_name).collect();
+    if input.kinds.is_empty() && input.nullable {
+        fields.insert("type".into(), json!("null"));
+    } else if input.kinds.len() > 1 || input.nullable {
+        let mut names: Vec<&str> = input.kinds.iter().copied().map(kind_name).collect();
+        if input.nullable {
+            names.push("null");
+        }
         fields.insert("type".into(), json!(names));
     } else {
         fields.insert("type".into(), json!(kind_name(input.supply.kind)));
@@ -609,7 +637,8 @@ fn input_json(input: &ComposedInput) -> Json {
             fields.insert("formats".into(), json!(many));
         }
     }
-    if input.required == input.default.is_some() {
+    let default_required = input.default.is_none() && !input.nullable;
+    if input.required != default_required {
         fields.insert("required".into(), json!(input.required));
     }
     if let Some(default) = &input.default {

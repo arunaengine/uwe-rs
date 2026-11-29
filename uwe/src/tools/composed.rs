@@ -40,6 +40,8 @@ pub struct ComposedInput {
     pub name: String,
     pub description: Option<String>,
     pub supply: Supply,
+    /// Allowed port kinds when `type` lists multiple types (e.g. `["integer", "string"]`).
+    pub kinds: Vec<PortKind>,
     pub required: bool,
     pub default: Option<Json>,
     /// The inputs or parameters of nodes it feeds.
@@ -477,17 +479,37 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
     if let Some(key) = fields.keys().find(|key| !known.contains(&key.as_str())) {
         return Err(format!("input {name}: unknown key {key}"));
     }
-    let kind = match fields.get("type").and_then(Json::as_str).unwrap_or("file") {
-        "file" => PortKind::File,
-        "directory" => PortKind::Directory,
-        "string" => PortKind::Value(ValueType::String),
-        "integer" => PortKind::Value(ValueType::Integer),
-        "number" => PortKind::Value(ValueType::Number),
-        "boolean" => PortKind::Value(ValueType::Boolean),
-        "array" => PortKind::Value(ValueType::Array),
-        "object" => PortKind::Value(ValueType::Object),
-        other => return Err(format!("input {name}: type {other} is not known")),
+    let mut nullable = false;
+    let kinds: Vec<PortKind> = match fields.get("type") {
+        None => vec![PortKind::File],
+        Some(Json::String(text)) => vec![parse_kind(name, text)?],
+        Some(Json::Array(items)) => {
+            let mut list = Vec::new();
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| format!("input {name}: type entries must be strings"))?;
+                if text == "null" {
+                    nullable = true;
+                    continue;
+                }
+                let kind = parse_kind(name, text)?;
+                if !list.contains(&kind) {
+                    list.push(kind);
+                }
+            }
+            if list.is_empty() {
+                return Err(format!("input {name}: type list cannot be empty"));
+            }
+            list
+        }
+        Some(_) => {
+            return Err(format!(
+                "input {name}: type must be a string or list of strings"
+            ));
+        }
     };
+    let kind = kinds[0];
     let flag = |key: &str| fields.get(key).and_then(Json::as_bool).unwrap_or(false);
     let cardinality = match (flag("list"), flag("pair")) {
         (true, _) => Cardinality::List,
@@ -524,17 +546,32 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
             formats,
             facts: Vec::new(),
         },
+        kinds,
         required: fields
             .get("required")
             .and_then(Json::as_bool)
-            .unwrap_or(default.is_none()),
+            .unwrap_or(default.is_none() && !nullable),
         default,
         to: Vec::new(),
     })
 }
 
-fn input_json(input: &ComposedInput) -> Json {
-    let kind = match input.supply.kind {
+fn parse_kind(name: &str, text: &str) -> Result<PortKind, String> {
+    match text {
+        "file" => Ok(PortKind::File),
+        "directory" => Ok(PortKind::Directory),
+        "string" => Ok(PortKind::Value(ValueType::String)),
+        "integer" => Ok(PortKind::Value(ValueType::Integer)),
+        "number" => Ok(PortKind::Value(ValueType::Number)),
+        "boolean" => Ok(PortKind::Value(ValueType::Boolean)),
+        "array" => Ok(PortKind::Value(ValueType::Array)),
+        "object" => Ok(PortKind::Value(ValueType::Object)),
+        other => Err(format!("input {name}: type {other} is not known")),
+    }
+}
+
+fn kind_name(kind: PortKind) -> &'static str {
+    match kind {
         PortKind::File => "file",
         PortKind::Directory => "directory",
         PortKind::Value(ValueType::Integer) => "integer",
@@ -543,9 +580,17 @@ fn input_json(input: &ComposedInput) -> Json {
         PortKind::Value(ValueType::Array) => "array",
         PortKind::Value(ValueType::Object) => "object",
         PortKind::Value(ValueType::String) => "string",
-    };
+    }
+}
+
+fn input_json(input: &ComposedInput) -> Json {
     let mut fields = Map::new();
-    fields.insert("type".into(), json!(kind));
+    if input.kinds.len() > 1 {
+        let names: Vec<&str> = input.kinds.iter().copied().map(kind_name).collect();
+        fields.insert("type".into(), json!(names));
+    } else {
+        fields.insert("type".into(), json!(kind_name(input.supply.kind)));
+    }
     match input.supply.shape.cardinality {
         Cardinality::List => {
             fields.insert("list".into(), json!(true));

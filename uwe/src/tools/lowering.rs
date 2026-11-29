@@ -17,7 +17,7 @@ use wir::{
     Native, Op, Origin, Port, Source, Type,
 };
 
-use super::composed::ComposedWorkflow;
+use super::composed::{ComposedInput, ComposedWorkflow};
 use super::library::ToolLibrary;
 
 /// The EDAM namespace, for the formats that the schema of the inputs names.
@@ -219,10 +219,10 @@ pub fn lower(
             for end in input.to.iter().filter(|end| end.node == node.id) {
                 let parameter = definition.input(&end.port).is_none();
                 if parameter && !values.contains_key(&end.port) {
-                    let shape = input.supply.shape.cardinality;
+                    let required = input.required || input.default.is_some();
                     inputs.push(Port {
                         name: name(&end.port),
-                        r#type: port_type(input.supply.kind, shape, true),
+                        r#type: input_wir_type(input, required),
                         flow: Default::default(),
                         default: None,
                     });
@@ -379,15 +379,9 @@ pub fn lower(
         .collect();
     let mut entry_inputs = Vec::new();
     for input in &workflow.inputs {
-        let shape = input.supply.shape.cardinality;
         // An input with a default always has a value, so the ports it feeds may require one.
         let required = input.required || input.default.is_some();
-        let mut r#type = match input.supply.kind {
-            PortKind::Value(ValueType::Array | ValueType::Object) => {
-                task_value_type(input.supply.kind, shape, required)
-            }
-            _ => port_type(input.supply.kind, shape, required),
-        };
+        let mut r#type = input_wir_type(input, required);
         // A file without a format of its own takes the one format that the input declares.
         if let [format] = input.supply.formats.as_slice() {
             let iri = format!("{EDAM}{}", tool_definition::edam::term_id(format));
@@ -648,6 +642,29 @@ fn schema_type(schema: &Json) -> Option<Type> {
         }
         _ => return None,
     })
+}
+
+/// Maps a composed workflow input (single- or multi-type) to its wir port type.
+pub(super) fn input_wir_type(input: &ComposedInput, required: bool) -> Type {
+    let shape = input.supply.shape.cardinality;
+    if input.kinds.len() > 1 {
+        let members: Vec<Type> = input
+            .kinds
+            .iter()
+            .map(|kind| task_value_type(*kind, shape, true))
+            .collect();
+        let union = Type::Union(members);
+        return match required {
+            true => union,
+            false => Type::Optional(Box::new(union)),
+        };
+    }
+    match input.supply.kind {
+        PortKind::Value(ValueType::Array | ValueType::Object) => {
+            task_value_type(input.supply.kind, shape, required)
+        }
+        _ => port_type(input.supply.kind, shape, required),
+    }
 }
 
 /// The wir type of a value port on entry graphs and container tasks, keeping arrays dynamic and

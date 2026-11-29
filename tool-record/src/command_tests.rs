@@ -206,9 +206,46 @@ fn records_command_bindings() {
             .and_then(|binding| binding.prefix.as_deref()),
         Some("--parallel")
     );
-    assert!(definition.inputs[0].binding.is_some());
+    assert_eq!(
+        command
+            .bindings
+            .get("parallel")
+            .and_then(|binding| binding.position),
+        Some(0)
+    );
+    assert_eq!(
+        definition.inputs[0]
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.position),
+        Some(1)
+    );
     assert_eq!(
         definition.outputs[0].capture,
         Some(tool_definition::OutputCapture::Stdout)
     );
+
+    // Piped commands, staged scripts, and dynamic captures omit standalone command metadata.
+    let piped = parsed("df | grep --line-buffered tmpfs > df.log").to_definition();
+    assert!(piped.command.is_none());
+    assert!(!piped.runs_command());
+
+    std::fs::write(folder.path().join("run.py"), "").unwrap();
+    let staged_words: Vec<String> = ["python", "run.py", "reads.txt"]
+        .map(str::to_owned)
+        .to_vec();
+    let staged = parse(&staged_words, folder.path()).to_definition();
+    assert!(staged.command.is_none());
+    assert!(!staged.runs_command());
+
+    let mut dynamic = parsed("touch out.txt");
+    dynamic.outputs.push(crate::tool::Output {
+        id: "out".into(),
+        kind: Kind::File,
+        glob: "$(inputs.out_txt)".into(),
+        format: None,
+    });
+    let dynamic_def = dynamic.to_definition();
+    assert!(dynamic_def.command.is_none());
+    assert!(!dynamic_def.runs_command());
 }

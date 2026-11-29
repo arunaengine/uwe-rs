@@ -1368,6 +1368,10 @@ mod tests {
         assert_eq!(words(json!(3), (Some("-n"), false, None)), ["-n3"]);
         assert_eq!(words(json!(["a", "b"]), flag), ["-v", "a", "b"]);
         assert_eq!(
+            words(json!(["a", "b"]), (Some("--in="), false, None)),
+            ["--in=a", "--in=b"]
+        );
+        assert_eq!(
             words(json!([1, 2]), (Some("-l"), true, Some(","))),
             ["-l", "1,2"]
         );
@@ -1376,6 +1380,195 @@ mod tests {
             "an empty array gives nothing"
         );
         assert_eq!(words(json!(true), (None, true, None)), ["true"]);
+    }
+
+    #[test]
+    fn enforces_task_guards() {
+        let settings = JavaScriptSettings::default();
+        let make_op = |spec: wir::Task, inputs: Vec<Port>, outputs: Vec<Port>| {
+            let op = Op {
+                path: "step".into(),
+                kind: wir::Kind::Task(spec.clone()),
+                inputs,
+                outputs,
+                after: Vec::new(),
+                depends: None,
+                handles: Vec::new(),
+                effects: Vec::new(),
+                attributes: Default::default(),
+                origin: None,
+                values: Default::default(),
+            };
+            (op, spec)
+        };
+        let file_port = |name: &str| Port {
+            name: name.into(),
+            r#type: Type::File(Default::default()),
+            flow: Default::default(),
+            default: None,
+        };
+        // Brace-escaped glob, newline, NUL argument and colliding streams fail before dispatch.
+        for bad_glob in ["{a,/etc/passwd}", "{a,../secret}", "out\n/etc/passwd"] {
+            let (op, spec) = make_op(
+                wir::Task {
+                    command: vec![Argument::Text("echo".into())],
+                    captures: vec![wir::Capture {
+                        output: "out".into(),
+                        from: CaptureRule::Glob(bad_glob.into()),
+                        load_contents: false,
+                        optional: false,
+                        arity: None,
+                        listing: None,
+                        code: None,
+                        format: None,
+                    }],
+                    ..wir::Task::default()
+                },
+                Vec::new(),
+                vec![file_port("out")],
+            );
+            assert!(
+                build(
+                    TaskId(1),
+                    ("step", "step"),
+                    &op,
+                    &spec,
+                    &Map::new(),
+                    (&settings, true)
+                )
+                .is_err(),
+                "{bad_glob}"
+            );
+        }
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("a\0b".into())],
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            build(
+                TaskId(1),
+                ("step", "step"),
+                &op,
+                &spec,
+                &Map::new(),
+                (&settings, true)
+            )
+            .is_err()
+        );
+        // Entrypoint replacement and parameter schema validation before dispatch.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("sort".into())],
+                replaces_entrypoint: true,
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({
+                        "type": "object",
+                        "properties": {"threads": {"type": "integer", "minimum": 1}},
+                        "required": ["threads"]
+                    }),
+                    inputs: std::collections::BTreeMap::from([(
+                        "threads".into(),
+                        "threads".into(),
+                    )]),
+                }),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "threads".into(),
+                r#type: Type::Int,
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let ok = build(
+            TaskId(1),
+            ("step", "step"),
+            &op,
+            &spec,
+            &Map::from_iter([("threads".into(), json!(4))]),
+            (&settings, true),
+        )
+        .expect("valid threads");
+        assert!(ok.replaces_entrypoint);
+        let rejected = build(
+            TaskId(2),
+            ("step", "step"),
+            &op,
+            &spec,
+            &Map::from_iter([("threads".into(), json!(0))]),
+            (&settings, true),
+        )
+        .expect_err("threads=0 violates minimum: 1");
+        assert!(rejected.contains("invalid task parameters"), "{rejected}");
+        // Two stdout captures without an explicit filename share one redirected file.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into()), Argument::Text("hi".into())],
+                captures: vec![
+                    wir::Capture {
+                        output: "first".into(),
+                        from: CaptureRule::Stdout,
+                        load_contents: false,
+                        optional: false,
+                        arity: None,
+                        listing: None,
+                        code: None,
+                        format: None,
+                    },
+                    wir::Capture {
+                        output: "second".into(),
+                        from: CaptureRule::Stdout,
+                        load_contents: false,
+                        optional: false,
+                        arity: None,
+                        listing: None,
+                        code: None,
+                        format: None,
+                    },
+                ],
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            vec![file_port("first"), file_port("second")],
+        );
+        let built = build(
+            TaskId(3),
+            ("step", "step"),
+            &op,
+            &spec,
+            &Map::new(),
+            (&settings, true),
+        )
+        .expect("builds");
+        assert_eq!(built.outputs, ["first.stdout"]);
+        let outcome = Outcome {
+            files: vec![OutputFile {
+                path: "first.stdout".into(),
+                location: "/tmp/first.stdout".into(),
+                directory: false,
+                size: Some(3),
+                digest: None,
+            }],
+            ..Outcome::default()
+        };
+        let ended = Ended {
+            outcome: &outcome,
+            files: None,
+            bound: &Map::new(),
+            inputs: &[],
+            simulated: true,
+            settings: &settings,
+            access: &Access::default(),
+        };
+        let (values, empty) = capture(&spec, &op.outputs, ended, &[]).expect("captures both");
+        assert!(empty.is_empty());
+        assert_eq!(values["first"]["location"], "/tmp/first.stdout");
+        assert_eq!(values["second"]["location"], "/tmp/first.stdout");
     }
 
     #[test]

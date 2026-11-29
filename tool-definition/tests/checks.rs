@@ -626,4 +626,65 @@ fn checks_extra_args() {
     );
     assert_eq!(report.nodes[1].findings[0].aspect, Aspect::Parameter);
     assert!(report.nodes[1].findings[0].reason.contains("extra_args"));
+
+    // An empty command without a base executable does not run as a command tool.
+    let empty_cmd = tool(json!({
+        "id": "empty_cmd",
+        "version": "1",
+        "title": "Empty",
+        "command": {},
+        "inputs": [],
+        "outputs": []
+    }));
+    assert!(!empty_cmd.runs_command());
+
+    // A dynamically supplied integer parameter with minimum: 1 passes graph::check without 0.
+    let bounded = tool(json!({
+        "id": "bounded",
+        "version": "1",
+        "title": "Bounded",
+        "command": {"base": ["run"]},
+        "parameters": {
+            "type": "object",
+            "properties": {"threads": {"type": "integer", "minimum": 1}},
+            "required": ["threads"]
+        },
+        "inputs": [],
+        "outputs": []
+    }));
+    let int_supply = serde_json::to_value(Supply {
+        kind: PortKind::Value(tool_definition::ValueType::Integer),
+        shape: Shape {
+            cardinality: Cardinality::One,
+            per_sample: false,
+        },
+        formats: Vec::new(),
+        facts: Vec::new(),
+    })
+    .expect("json");
+    let str_supply = serde_json::to_value(Supply {
+        kind: PortKind::Value(tool_definition::ValueType::String),
+        shape: Shape {
+            cardinality: Cardinality::One,
+            per_sample: false,
+        },
+        formats: Vec::new(),
+        facts: Vec::new(),
+    })
+    .expect("json");
+    let dynamic_graph: Graph = serde_json::from_value(json!({
+        "nodes": [
+            {"id": "ok", "tool": "bounded", "version": "1", "given": {"threads": int_supply}},
+            {"id": "bad", "tool": "bounded", "version": "1", "given": {"threads": str_supply}}
+        ],
+        "edges": []
+    }))
+    .expect("graph");
+    let dynamic_report = graph::check(&dynamic_graph, &[bounded]);
+    assert_eq!(dynamic_report.nodes[0].fit, Fit::Fits, "{dynamic_report:?}");
+    assert_eq!(
+        dynamic_report.nodes[1].fit,
+        Fit::DoesNotFit,
+        "{dynamic_report:?}"
+    );
 }

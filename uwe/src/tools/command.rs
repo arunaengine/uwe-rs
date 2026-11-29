@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 use tool_definition::{
     Cardinality, Definition, Fit, OutputFormat, PortKind, Ranking, SourceKind, Suggestion, Supply,
+    ValueType,
 };
 
 use super::lowering::{fragment, located, name};
@@ -421,11 +422,17 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
     for port in tool
         .inputs
         .iter()
-        .filter(|port| port.required || given(&port.name))
+        .filter(|port| (port.required && port.default.is_none()) || given(&port.name))
     {
         let kind = match port.kind {
+            PortKind::File => "file",
             PortKind::Directory => "directory",
-            _ => "file",
+            PortKind::Value(ValueType::Boolean) => "boolean",
+            PortKind::Value(ValueType::Integer) => "integer",
+            PortKind::Value(ValueType::Number) => "number",
+            PortKind::Value(ValueType::Array) => "array",
+            PortKind::Value(ValueType::Object) => "object",
+            PortKind::Value(ValueType::String) => "string",
         };
         let mut input = json!({"type": kind});
         match port.cardinality {
@@ -443,13 +450,20 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
         wired.insert(port.name.clone(), json!(port.name));
     }
     for (key, schema) in properties.iter().filter(|(key, _)| given(key)) {
-        let kind = match schema.get("type").and_then(Value::as_str) {
-            Some("boolean") => "boolean",
-            Some("integer") => "integer",
-            Some("number") => "number",
-            _ => "string",
+        let input = match schema.get("type").and_then(Value::as_str) {
+            Some("boolean") => json!({"type": "boolean"}),
+            Some("integer") => json!({"type": "integer"}),
+            Some("number") => json!({"type": "number"}),
+            Some("object") => json!({"type": "object"}),
+            Some("array") => match schema.pointer("/items/type").and_then(Value::as_str) {
+                Some(item @ ("boolean" | "integer" | "number" | "string")) => {
+                    json!({"type": item, "list": true})
+                }
+                _ => json!({"type": "array"}),
+            },
+            _ => json!({"type": "string"}),
         };
-        inputs.insert(key.clone(), json!({"type": kind}));
+        inputs.insert(key.clone(), input);
         wired.insert(key.clone(), json!(key));
     }
     if nextflow && given("meta") {

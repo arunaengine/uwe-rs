@@ -15,24 +15,46 @@ use crate::command::name;
 use crate::tool::{Binding, Kind, Tool};
 
 impl Tool {
+    /// Whether this recorded tool can be represented faithfully as a standalone `Command`
+    /// without a CWL source (no shell pipeline, staged local scripts, or dynamic expressions).
+    pub fn can_represent_command(&self) -> bool {
+        !self.base_command.is_empty()
+            && self.arguments.is_empty()
+            && self.staged.is_empty()
+            && !self
+                .stdout
+                .as_deref()
+                .is_some_and(|path| path.contains("$("))
+            && !self
+                .stderr
+                .as_deref()
+                .is_some_and(|path| path.contains("$("))
+            && !self.outputs.iter().any(|output| output.glob.contains("$("))
+    }
+
     /// The definition of the tool, named like the file `record` writes. It names no source;
     /// `record` names the CWL file it writes beside it.
     pub fn to_definition(&self) -> Definition {
         let id = name(&self.base_command);
+        let representable = self.can_represent_command();
         let mut inputs = Vec::new();
         let mut properties = Map::new();
         let mut bindings = BTreeMap::new();
-        for input in &self.inputs {
-            let binding = match &input.binding {
-                Binding::Position(position) => InputBinding {
-                    position: i32::try_from(*position).ok(),
-                    ..InputBinding::default()
-                },
-                Binding::Prefix(flag) => InputBinding {
-                    prefix: Some(flag.clone()),
-                    ..InputBinding::default()
-                },
-            };
+        for (order, input) in self.inputs.iter().enumerate() {
+            let binding = representable.then(|| {
+                let position = i32::try_from(order).ok();
+                match &input.binding {
+                    Binding::Position(_) => InputBinding {
+                        position,
+                        ..InputBinding::default()
+                    },
+                    Binding::Prefix(flag) => InputBinding {
+                        position,
+                        prefix: Some(flag.clone()),
+                        ..InputBinding::default()
+                    },
+                }
+            });
             match port_kind(input.kind) {
                 Some(kind) => inputs.push(InputPort {
                     name: input.id.clone(),
@@ -52,7 +74,7 @@ impl Tool {
                     examples: Vec::new(),
                     conditions: Vec::new(),
                     active_when: None,
-                    binding: Some(binding),
+                    binding,
                 }),
                 None => {
                     let mut schema = json!({"type": json_type(input.kind)});
@@ -60,7 +82,9 @@ impl Tool {
                         schema["default"] = default.clone();
                     }
                     properties.insert(input.id.clone(), schema);
-                    bindings.insert(input.id.clone(), binding);
+                    if let Some(binding) = binding {
+                        bindings.insert(input.id.clone(), binding);
+                    }
                 }
             }
         }
@@ -76,15 +100,18 @@ impl Tool {
                 let format = (output.format.as_deref())
                     .map(|format| format.trim_start_matches("edam:").to_owned())
                     .or_else(|| tool_definition::formats::ending(glob).map(str::to_owned));
-                let capture = if self.stdout.as_deref() == Some(output.glob.as_str()) {
-                    Some(OutputCapture::Stdout)
-                } else if self.stderr.as_deref() == Some(output.glob.as_str()) {
-                    Some(OutputCapture::Stderr)
-                } else if !output.glob.is_empty() && !output.glob.contains("$(") {
-                    Some(OutputCapture::Glob(output.glob.clone()))
-                } else {
-                    None
-                };
+                let capture = representable.then(|| {
+                    if self.stdout.as_deref() == Some(output.glob.as_str()) {
+                        Some(OutputCapture::Stdout)
+                    } else if self.stderr.as_deref() == Some(output.glob.as_str()) {
+                        Some(OutputCapture::Stderr)
+                    } else if !output.glob.is_empty() {
+                        Some(OutputCapture::Glob(output.glob.clone()))
+                    } else {
+                        None
+                    }
+                });
+                let capture = capture.flatten();
                 Some(OutputPort {
                     name: output.id.clone(),
                     title: None,
@@ -104,13 +131,13 @@ impl Tool {
             true => Json::Null,
             false => json!({"type": "object", "properties": properties}),
         };
-        let command = Command {
+        let command = representable.then(|| Command {
             base: self.base_command.clone(),
             arguments: Vec::new(),
             bindings,
             stdout: self.stdout.clone(),
             stderr: self.stderr.clone(),
-        };
+        });
         Definition {
             title: id.clone(),
             id,
@@ -118,7 +145,7 @@ impl Tool {
             description: Some(format!("Recorded from `{}`", self.base_command.join(" "))),
             source: None,
             image: (self.image.clone()).map(|name| Image { name, digest: None }),
-            command: (!command.is_empty()).then_some(command),
+            command,
             license: None,
             authors: Vec::new(),
             citations: Vec::new(),

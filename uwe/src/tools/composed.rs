@@ -127,21 +127,21 @@ impl ComposedWorkflow {
                 (tools.iter()).find(|tool| tool.id == node.tool && tool.version == node.version);
             for input in &self.inputs {
                 for end in input.to.iter().filter(|end| end.node == node.id) {
+                    node.given.insert(end.port.clone(), input.supply.clone());
                     let port = tool.and_then(|tool| tool.input(&end.port));
                     if port.is_some() || tool.is_none() {
-                        node.given.insert(end.port.clone(), input.supply.clone());
                         continue;
                     }
-                    // A parameter that an input feeds gets a value of its kind for the check.
-                    let value = input
-                        .default
-                        .clone()
-                        .unwrap_or_else(|| placeholder(input.supply.kind));
-                    if !node.parameters.is_object() {
-                        node.parameters = json!({});
-                    }
-                    if let Json::Object(values) = &mut node.parameters {
-                        values.entry(end.port.clone()).or_insert(value);
+                    // Validate workflow defaults against the parameter schema without placeholders.
+                    if let Some(default) = &input.default {
+                        if !node.parameters.is_object() {
+                            node.parameters = json!({});
+                        }
+                        if let Json::Object(values) = &mut node.parameters {
+                            values
+                                .entry(end.port.clone())
+                                .or_insert_with(|| default.clone());
+                        }
                     }
                 }
             }
@@ -484,6 +484,8 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
         "integer" => PortKind::Value(ValueType::Integer),
         "number" => PortKind::Value(ValueType::Number),
         "boolean" => PortKind::Value(ValueType::Boolean),
+        "array" => PortKind::Value(ValueType::Array),
+        "object" => PortKind::Value(ValueType::Object),
         other => return Err(format!("input {name}: type {other} is not known")),
     };
     let flag = |key: &str| fields.get(key).and_then(Json::as_bool).unwrap_or(false);
@@ -538,7 +540,9 @@ fn input_json(input: &ComposedInput) -> Json {
         PortKind::Value(ValueType::Integer) => "integer",
         PortKind::Value(ValueType::Number) => "number",
         PortKind::Value(ValueType::Boolean) => "boolean",
-        PortKind::Value(_) => "string",
+        PortKind::Value(ValueType::Array) => "array",
+        PortKind::Value(ValueType::Object) => "object",
+        PortKind::Value(ValueType::String) => "string",
     };
     let mut fields = Map::new();
     fields.insert("type".into(), json!(kind));
@@ -570,17 +574,6 @@ fn input_json(input: &ComposedInput) -> Json {
         fields.insert("description".into(), json!(text));
     }
     Json::Object(fields)
-}
-
-/// A value of a kind, for the check of a parameter that a workflow input feeds.
-fn placeholder(kind: PortKind) -> Json {
-    match kind {
-        PortKind::Value(ValueType::Integer | ValueType::Number) => json!(0),
-        PortKind::Value(ValueType::Boolean) => json!(false),
-        PortKind::Value(ValueType::Array) => json!([]),
-        PortKind::Value(ValueType::Object) => json!({}),
-        _ => json!(""),
-    }
 }
 
 /// The wir document of a YAML file with a `wir_version`, as a JSON wir document reads.

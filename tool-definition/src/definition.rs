@@ -130,9 +130,12 @@ pub struct InputBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     /// Whether `prefix` is its own argument (`true`) or joined directly onto the value (`false`).
+    /// For list values without `separator`, `true` emits `[prefix, a, b]` and `false` joins
+    /// `prefix` onto each item (`["prefixa", "prefixb"]`).
     #[serde(default = "required", skip_serializing_if = "Clone::clone")]
     pub separate: bool,
-    /// Joins list items into one argument instead of emitting one argument per item.
+    /// Joins list items into one argument instead of emitting one argument per item; `prefix` and
+    /// `separate` then apply once to the joined text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separator: Option<String>,
 }
@@ -409,7 +412,7 @@ impl Definition {
 
     /// Whether this tool runs directly from its `command` template instead of a workflow runtime.
     pub fn runs_command(&self) -> bool {
-        self.command.is_some()
+        self.command.as_ref().is_some_and(Command::has_executable)
             && matches!(
                 self.source.as_ref().map(|source| source.kind),
                 None | Some(SourceKind::Container)
@@ -420,6 +423,13 @@ impl Definition {
 impl Command {
     pub fn is_empty(&self) -> bool {
         *self == Command::default()
+    }
+
+    /// Whether the command names a non-empty program in `base`.
+    pub fn has_executable(&self) -> bool {
+        self.base
+            .first()
+            .is_some_and(|program| !program.trim().is_empty())
     }
 }
 

@@ -2,14 +2,14 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::conditions::Fact;
 use crate::connection::{self, Check, FormatMatch, Supply};
-use crate::definition::{Definition, InputPort};
+use crate::definition::{Cardinality, Definition, InputPort, PortKind, SourceKind, ValueType};
 use crate::finding::{Aspect, Finding, Fit, worst};
 use crate::parameters;
 
@@ -129,7 +129,6 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
             Json::Null => Json::Object(Default::default()),
             values => values.clone(),
         };
-        findings.extend(parameters::check(&definition.parameters, &values));
         if !node.extra_args.is_empty() && !definition.runs_command() {
             let reason = format!(
                 "extra_args requires a container tool with a command, which {} is not",
@@ -138,20 +137,40 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
             findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, reason));
         }
         let mut inputs = BTreeMap::new();
+        let mut dynamic = BTreeSet::new();
         let mut over = Vec::new();
+        let nextflow = definition
+            .source
+            .as_ref()
+            .is_some_and(|source| matches!(source.kind, SourceKind::Nextflow | SourceKind::NfCore));
         for (name, supply) in &node.given {
-            let Some(port) = declared(definition, name, &values) else {
-                let reason = format!("the tool has no input {name}");
-                findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
+            if let Some(port) = declared(definition, name, &values) {
+                let given = connection::check(supply, port);
+                if given.scatter {
+                    over.push(name.clone());
+                }
+                findings.extend(given.findings);
+                inputs.insert(name.clone(), supply.clone());
                 continue;
-            };
-            let given = connection::check(supply, port);
-            if given.scatter {
-                over.push(name.clone());
             }
-            findings.extend(given.findings);
-            inputs.insert(name.clone(), supply.clone());
+            if let Some(schema) = parameter_property(&definition.parameters, name) {
+                if let Some(problem) = check_parameter_supply(name, supply, schema) {
+                    findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, problem));
+                }
+                dynamic.insert(name.clone());
+                continue;
+            }
+            if nextflow && name == "meta" {
+                continue;
+            }
+            let reason = format!("the tool has no input {name}");
+            findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
         }
+        findings.extend(parameters::check_with_dynamic(
+            &definition.parameters,
+            &values,
+            &dynamic,
+        ));
         for (number, edge) in graph.edges.iter().enumerate() {
             if edge.to.node != node.id {
                 continue;
@@ -198,6 +217,72 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
         .max()
         .unwrap_or(Fit::Fits);
     Report { fit, nodes, edges }
+}
+
+fn parameter_property<'a>(schema: &'a Json, name: &str) -> Option<&'a Json> {
+    schema
+        .get("properties")
+        .and_then(Json::as_object)
+        .and_then(|properties| properties.get(name))
+}
+
+fn check_parameter_supply(name: &str, supply: &Supply, schema: &Json) -> Option<String> {
+    let given = match supply.shape.cardinality {
+        Cardinality::List | Cardinality::Pair => "array",
+        Cardinality::One => match supply.kind {
+            PortKind::Value(ValueType::Integer) => "integer",
+            PortKind::Value(ValueType::Number) => "number",
+            PortKind::Value(ValueType::Boolean) => "boolean",
+            PortKind::Value(ValueType::String) => "string",
+            PortKind::Value(ValueType::Array) => "array",
+            PortKind::Value(ValueType::Object) => "object",
+            PortKind::File => return Some(format!("parameter {name} cannot take a file")),
+            PortKind::Directory => {
+                return Some(format!("parameter {name} cannot take a directory"));
+            }
+        },
+    };
+    if !matches_schema_type(given, schema) {
+        return Some(format!(
+            "parameter {name} does not accept a value of type {given}"
+        ));
+    }
+    if given == "array"
+        && matches!(
+            supply.shape.cardinality,
+            Cardinality::List | Cardinality::Pair
+        )
+        && let Some(items) = schema.get("items")
+    {
+        let item = match supply.kind {
+            PortKind::Value(ValueType::Integer) => "integer",
+            PortKind::Value(ValueType::Number) => "number",
+            PortKind::Value(ValueType::Boolean) => "boolean",
+            PortKind::Value(ValueType::String) => "string",
+            PortKind::Value(ValueType::Array) => "array",
+            PortKind::Value(ValueType::Object) => "object",
+            PortKind::File | PortKind::Directory => {
+                return Some(format!(
+                    "parameter {name} cannot take file or directory items"
+                ));
+            }
+        };
+        if !matches_schema_type(item, items) {
+            return Some(format!(
+                "parameter {name} items do not accept values of type {item}"
+            ));
+        }
+    }
+    None
+}
+
+fn matches_schema_type(given: &str, schema: &Json) -> bool {
+    let allows = |wanted: &str| wanted == given || (given == "integer" && wanted == "number");
+    match schema.get("type") {
+        Some(Json::String(wanted)) => allows(wanted),
+        Some(Json::Array(wanted)) => wanted.iter().filter_map(Json::as_str).any(allows),
+        _ => true,
+    }
 }
 
 /// The node indexes with producers before consumers, then the nodes of cycles in graph order,

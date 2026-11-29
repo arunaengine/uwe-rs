@@ -9,21 +9,27 @@ use serde_json::{Map, Value as Json};
 
 use crate::finding::{Aspect, Finding, Fit};
 
-/// Follows local JSON-pointer `$ref` chains within `root`, returning the target schema.
-pub fn resolve_ref<'a>(root: &'a Json, mut schema: &'a Json) -> &'a Json {
-    for _ in 0..16 {
-        let Some(pointer) = schema.get("$ref").and_then(Json::as_str) else {
+/// Follows local JSON-pointer `$ref` chains, respecting nested `$id` schema resource roots.
+pub fn resolve_ref<'a>(root: &'a Json, schema: &'a Json) -> &'a Json {
+    let mut base = root;
+    let mut current = schema;
+    let mut seen = BTreeSet::new();
+    while seen.insert(std::ptr::from_ref(current) as usize) {
+        if current.get("$id").and_then(Json::as_str).is_some() {
+            base = current;
+        }
+        let Some(pointer) = current.get("$ref").and_then(Json::as_str) else {
             break;
         };
         let Some(fragment) = pointer.strip_prefix('#') else {
             break;
         };
-        let Some(target) = root.pointer(fragment) else {
+        let Some(target) = base.pointer(fragment) else {
             break;
         };
-        schema = target;
+        current = target;
     }
-    schema
+    current
 }
 
 /// Collects declared `properties` from `schema`, including root `$ref` targets and `allOf` items.
@@ -45,11 +51,15 @@ pub fn required(schema: &Json) -> Vec<String> {
 fn collect_required(
     root: &Json,
     node: &Json,
-    stack: &mut BTreeSet<String>,
+    stack: &mut BTreeSet<usize>,
     found: &mut Vec<String>,
 ) {
     let Some(source) = node.as_object() else {
         return;
+    };
+    let base = match source.get("$id").and_then(Json::as_str) {
+        Some(_) => node,
+        None => root,
     };
     if let Some(names) = source.get("required").and_then(Json::as_array) {
         for name in names.iter().filter_map(Json::as_str) {
@@ -60,16 +70,17 @@ fn collect_required(
     }
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
         && let Some(fragment) = pointer.strip_prefix('#')
-        && stack.insert(pointer.to_owned())
+        && let Some(target) = base.pointer(fragment)
     {
-        if let Some(target) = root.pointer(fragment) {
-            collect_required(root, target, stack, found);
+        let key = std::ptr::from_ref(target) as usize;
+        if stack.insert(key) {
+            collect_required(base, target, stack, found);
+            stack.remove(&key);
         }
-        stack.remove(pointer);
     }
     if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
         for branch in all_of {
-            collect_required(root, branch, stack, found);
+            collect_required(base, branch, stack, found);
         }
     }
 }
@@ -77,49 +88,101 @@ fn collect_required(
 fn collect_properties(
     root: &Json,
     node: &Json,
-    stack: &mut BTreeSet<String>,
+    stack: &mut BTreeSet<usize>,
     found: &mut Map<String, Json>,
 ) {
     let Some(source) = node.as_object() else {
         return;
     };
+    let base = match source.get("$id").and_then(Json::as_str) {
+        Some(_) => node,
+        None => root,
+    };
     if let Some(map) = source.get("properties").and_then(Json::as_object) {
         for (key, value) in map {
-            found.entry(key.clone()).or_insert_with(|| value.clone());
+            found
+                .entry(key.clone())
+                .or_insert_with(|| scoped_property(root, base, value));
         }
     }
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
         && let Some(fragment) = pointer.strip_prefix('#')
-        && stack.insert(pointer.to_owned())
+        && let Some(target) = base.pointer(fragment)
     {
-        if let Some(target) = root.pointer(fragment) {
-            collect_properties(root, target, stack, found);
+        let key = std::ptr::from_ref(target) as usize;
+        if stack.insert(key) {
+            collect_properties(base, target, stack, found);
+            stack.remove(&key);
         }
-        stack.remove(pointer);
     }
     if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
         for branch in all_of {
-            collect_properties(root, branch, stack, found);
+            collect_properties(base, branch, stack, found);
         }
     }
 }
 
-/// Returns the first `default` along `schema` and any local JSON-pointer `$ref` chain in `root`.
-pub fn property_default<'a>(root: &'a Json, mut schema: &'a Json) -> Option<&'a Json> {
-    for _ in 0..16 {
-        if let Some(default) = schema.get("default") {
+fn scoped_property(root: &Json, base: &Json, property: &Json) -> Json {
+    if std::ptr::eq(base, root)
+        || property.get("$id").and_then(Json::as_str).is_some()
+        || !has_local_ref(property, true)
+    {
+        return property.clone();
+    }
+    let mut wrapped = property.clone();
+    embed_resource(base, &mut wrapped);
+    if let (Some(id), Some(map)) = (base.get("$id").cloned(), wrapped.as_object_mut()) {
+        map.insert("$id".into(), id);
+    }
+    wrapped
+}
+
+fn has_local_ref(value: &Json, is_root: bool) -> bool {
+    match value {
+        Json::Array(items) => items.iter().any(|item| has_local_ref(item, false)),
+        Json::Object(map) => {
+            if !is_root && map.get("$id").and_then(Json::as_str).is_some() {
+                return false;
+            }
+            if map
+                .get("$ref")
+                .and_then(Json::as_str)
+                .is_some_and(|pointer| pointer.starts_with('#'))
+            {
+                return true;
+            }
+            map.iter().any(|(key, child)| {
+                !matches!(key.as_str(), "const" | "enum" | "default" | "examples")
+                    && has_local_ref(child, false)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Returns the first `default` along `schema` and any local JSON-pointer `$ref` chain, tracking
+/// nested `$id` resource roots and stopping on cycles.
+pub fn property_default<'a>(root: &'a Json, schema: &'a Json) -> Option<&'a Json> {
+    let mut base = root;
+    let mut current = schema;
+    let mut seen = BTreeSet::new();
+    while seen.insert(std::ptr::from_ref(current) as usize) {
+        if let Some(default) = current.get("default") {
             return Some(default);
         }
-        let Some(pointer) = schema.get("$ref").and_then(Json::as_str) else {
+        if current.get("$id").and_then(Json::as_str).is_some() {
+            base = current;
+        }
+        let Some(pointer) = current.get("$ref").and_then(Json::as_str) else {
             break;
         };
         let Some(fragment) = pointer.strip_prefix('#') else {
             break;
         };
-        let Some(target) = root.pointer(fragment) else {
+        let Some(target) = base.pointer(fragment) else {
             break;
         };
-        schema = target;
+        current = target;
     }
     None
 }
@@ -202,11 +265,21 @@ fn errors_of(validator: &jsonschema::Validator, values: &Json) -> Vec<Finding> {
 
 fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json {
     let mut stack = BTreeSet::new();
-    let mut out = project_node(schema, schema, values, absent, &mut stack);
-    if !out.is_object() {
-        return out;
+    let mut counter = 0usize;
+    let mut out = project_node(
+        (schema, schema, true),
+        (values, absent),
+        (&mut stack, &mut counter),
+    );
+    embed_resource(schema, &mut out);
+    out
+}
+
+fn embed_resource(source: &Json, target: &mut Json) {
+    if !target.is_object() {
+        return;
     }
-    let mut defs = schema
+    let mut defs = target
         .get("$defs")
         .and_then(Json::as_object)
         .cloned()
@@ -216,29 +289,30 @@ fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json
         root_key.push('_');
     }
     let prefix = format!("#/$defs/{root_key}");
-    rewrite_refs(&mut out, &prefix, true, true);
-    for entry in defs.values_mut() {
-        rewrite_refs(entry, &prefix, true, false);
-    }
-    let mut embedded = schema.clone();
+    rewrite_refs(target, &prefix, true, true);
+    let mut embedded = source.clone();
     if let Some(map) = embedded.as_object_mut() {
         map.remove("$id");
     }
     rewrite_refs(&mut embedded, &prefix, true, true);
     defs.insert(root_key, embedded);
-    if let Some(object) = out.as_object_mut() {
+    if let Some(object) = target.as_object_mut() {
         object.insert("$defs".into(), Json::Object(defs));
-        if let Some(definitions) = schema.get("definitions") {
-            let mut copy = definitions.clone();
-            if let Json::Object(entries) = &mut copy {
-                for entry in entries.values_mut() {
-                    rewrite_refs(entry, &prefix, true, false);
-                }
-            }
-            object.entry("definitions").or_insert(copy);
-        }
     }
-    out
+}
+
+fn projected_id(base: &str, counter: &mut usize) -> String {
+    let index = *counter;
+    *counter += 1;
+    let suffix = format!("__uwe_projected_{index}");
+    let clean = base.split('#').next().unwrap_or(base);
+    if clean.contains("://")
+        && let Some((head, _)) = clean.rsplit_once('/')
+        && !head.ends_with('/')
+    {
+        return format!("{head}/{suffix}");
+    }
+    format!("urn:uwe:projected:{index}")
 }
 
 fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) {
@@ -289,17 +363,22 @@ fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) 
 }
 
 fn project_node(
-    root: &Json,
-    node: &Json,
-    values: &Json,
-    absent: &BTreeSet<&str>,
-    stack: &mut BTreeSet<String>,
+    (root, node, is_root): (&Json, &Json, bool),
+    (values, absent): (&Json, &BTreeSet<&str>),
+    (stack, counter): (&mut BTreeSet<usize>, &mut usize),
 ) -> Json {
     if let Some(flag) = node.as_bool() {
         return Json::Bool(flag);
     }
     let Some(source) = node.as_object() else {
         return Json::Object(Map::new());
+    };
+    let nested_id = (!is_root)
+        .then(|| source.get("$id").and_then(Json::as_str))
+        .flatten();
+    let branch_root = match nested_id {
+        Some(_) => node,
+        None => root,
     };
     let mut own = Map::new();
     for key in [
@@ -350,22 +429,38 @@ fn project_node(
     let mut branches = Vec::new();
     if let Some(pointer) = source.get("$ref").and_then(Json::as_str)
         && let Some(fragment) = pointer.strip_prefix('#')
-        && stack.insert(pointer.to_owned())
+        && let Some(target) = branch_root.pointer(fragment)
     {
-        if let Some(target) = root.pointer(fragment) {
-            branches.push(project_node(root, target, values, absent, stack));
+        let key = std::ptr::from_ref(target) as usize;
+        if stack.insert(key) {
+            branches.push(project_node(
+                (branch_root, target, false),
+                (values, absent),
+                (stack, counter),
+            ));
+            stack.remove(&key);
         }
-        stack.remove(pointer);
     }
     if let Some(all_of) = source.get("allOf").and_then(Json::as_array) {
         for branch in all_of {
-            branches.push(project_node(root, branch, values, absent, stack));
+            branches.push(project_node(
+                (branch_root, branch, false),
+                (values, absent),
+                (stack, counter),
+            ));
         }
     }
     if !branches.is_empty() {
         own.insert("allOf".into(), Json::Array(branches));
     }
-    Json::Object(own)
+    let mut projected = Json::Object(own);
+    if let Some(id) = nested_id {
+        embed_resource(node, &mut projected);
+        if let Some(map) = projected.as_object_mut() {
+            map.insert("$id".into(), Json::String(projected_id(id, counter)));
+        }
+    }
+    projected
 }
 
 #[cfg(test)]
@@ -476,6 +571,71 @@ mod tests {
         let bad_box = check_with_dynamic(&nested_id, &json!({"boxed": 2}), &dynamic);
         assert_eq!(bad_box.len(), 1, "{bad_box:?}");
         assert_eq!(bad_box[0].fit, Fit::DoesNotFit);
+
+        // Nested `$id` under `allOf` keeps its own `$defs` during static projection and defaults.
+        let nested_branch = json!({
+            "$defs": {"limit": {"type": "integer", "minimum": 100, "default": 999}},
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string"},
+                "scoped": {
+                    "$id": "https://example.com/scoped",
+                    "$defs": {"limit": {"type": "integer", "default": 7}},
+                    "$ref": "#/$defs/limit"
+                }
+            },
+            "allOf": [
+                {
+                    "$id": "https://example.com/sub",
+                    "$defs": {"limit": {"type": "integer", "minimum": 1, "default": 5}},
+                    "properties": {"count": {"$ref": "#/$defs/limit"}},
+                    "if": {"properties": {"mode": {"const": "fast"}}},
+                    "then": {"required": ["extra"]}
+                }
+            ]
+        });
+        assert!(
+            check_with_dynamic(&nested_branch, &json!({"count": 5}), &dynamic).is_empty(),
+            "allOf nested $id resolves #/$defs/limit against branch resource, not outer root"
+        );
+        assert!(
+            !check_with_dynamic(&nested_branch, &json!({"count": 0}), &dynamic).is_empty(),
+            "allOf nested $id still enforces branch minimum"
+        );
+        let declared = properties(&nested_branch);
+        assert_eq!(
+            property_default(&nested_branch, &declared["scoped"]),
+            Some(&json!(7))
+        );
+        assert_eq!(
+            property_default(&nested_branch, &declared["count"]),
+            Some(&json!(5))
+        );
+
+        // Deep `$ref` chains beyond 16 hops resolve defaults; cycles terminate cleanly.
+        let mut defs = Map::new();
+        defs.insert("h20".into(), json!({"type": "integer", "default": 42}));
+        for hop in (1..20).rev() {
+            defs.insert(
+                format!("h{hop}"),
+                json!({"$ref": format!("#/$defs/h{}", hop + 1)}),
+            );
+        }
+        defs.insert("loop_a".into(), json!({"$ref": "#/$defs/loop_b"}));
+        defs.insert("loop_b".into(), json!({"$ref": "#/$defs/loop_a"}));
+        let deep = json!({
+            "$defs": defs,
+            "type": "object",
+            "properties": {
+                "deep": {"$ref": "#/$defs/h1"},
+                "cyclic": {"$ref": "#/$defs/loop_a"}
+            }
+        });
+        assert_eq!(
+            property_default(&deep, &deep["properties"]["deep"]),
+            Some(&json!(42))
+        );
+        assert_eq!(property_default(&deep, &deep["properties"]["cyclic"]), None);
     }
 
     #[test]

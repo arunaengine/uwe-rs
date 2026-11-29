@@ -3,15 +3,26 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr::{Scalar, ScalarStyle, Tag, Yaml, YamlLoader};
+use saphyr_parser::Parser;
 use serde_json::{Map, Number, Value as Json};
 
 /// The first document of a YAML text as a JSON value; an empty text is null. Tags are dropped
 /// and keys become text, as JSON has only text keys.
 pub fn read(text: &str) -> Result<Json, String> {
-    let documents = Yaml::load_from_str(text).map_err(|error| error.to_string())?;
+    let mut parser = Parser::new_from_str(text);
+    let mut loader: YamlLoader<'_, Yaml<'_>> = YamlLoader::default();
+    loader.early_parse(false);
+    parser
+        .load(&mut loader, true)
+        .map_err(|error| error.to_string())?;
+    if let Some(error) = loader.error() {
+        return Err(error.to_string());
+    }
+    let documents = loader.into_documents();
     match documents.first() {
         Some(document) => value(document),
         None => Ok(Json::Null),
@@ -37,7 +48,7 @@ pub fn write(value: &Json) -> String {
 fn value(node: &Yaml) -> Result<Json, String> {
     Ok(match node {
         Yaml::Value(scalar) => scalar_value(scalar),
-        Yaml::Representation(text, _, _) => Json::String(text.to_string()),
+        Yaml::Representation(text, style, tag) => represented(text, *style, tag.as_ref())?,
         Yaml::Sequence(items) => Json::Array(items.iter().map(value).collect::<Result<_, _>>()?),
         Yaml::Mapping(entries) => {
             let mut object = Map::new();
@@ -50,6 +61,64 @@ fn value(node: &Yaml) -> Result<Json, String> {
         Yaml::Alias(_) => return Err("YAML aliases are not supported".to_owned()),
         Yaml::BadValue => return Err("a value is not valid YAML".to_owned()),
     })
+}
+
+fn represented(text: &str, style: ScalarStyle, tag: Option<&Cow<'_, Tag>>) -> Result<Json, String> {
+    if style == ScalarStyle::Plain {
+        let check_int = match tag.map(Cow::as_ref) {
+            Some(found) if found.is_yaml_core_schema() => found.suffix == "int",
+            _ => true,
+        };
+        if check_int && let Some(parsed) = integer_literal(text) {
+            return parsed;
+        }
+    }
+    let parsed = Scalar::parse_from_cow_and_metadata(Cow::Borrowed(text), style, tag)
+        .ok_or_else(|| "a value is not valid YAML".to_owned())?;
+    Ok(scalar_value(&parsed))
+}
+
+/// Parses YAML core-schema integer literals without falling back to lossy floats on overflow.
+fn integer_literal(text: &str) -> Option<Result<Json, String>> {
+    if let Some(hex) = text.strip_prefix("0x")
+        && !hex.is_empty()
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Some(parse_radix(text, hex, 16));
+    }
+    if let Some(oct) = text.strip_prefix("0o")
+        && !oct.is_empty()
+        && oct.bytes().all(|byte| matches!(byte, b'0'..=b'7'))
+    {
+        return Some(parse_radix(text, oct, 8));
+    }
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(signed) = text.parse::<i64>() {
+            return Some(Ok(Json::from(signed)));
+        }
+        if !text.starts_with('-')
+            && let Ok(unsigned) = digits.parse::<u64>()
+        {
+            return Some(Ok(Json::Number(Number::from(unsigned))));
+        }
+        return Some(Err(format!(
+            "integer {text} is outside the 64-bit integer range"
+        )));
+    }
+    None
+}
+
+fn parse_radix(text: &str, digits: &str, radix: u32) -> Result<Json, String> {
+    if let Ok(signed) = i64::from_str_radix(digits, radix) {
+        return Ok(Json::from(signed));
+    }
+    if let Ok(unsigned) = u64::from_str_radix(digits, radix) {
+        return Ok(Json::Number(Number::from(unsigned)));
+    }
+    Err(format!(
+        "integer {text} is outside the 64-bit integer range"
+    ))
 }
 
 fn scalar_value(scalar: &Scalar) -> Json {
@@ -220,5 +289,16 @@ mod tests {
         let text = "# a comment\nname: x\nitems:\n  - 1\n  - two\n";
         assert_eq!(read(text), Ok(json!({"name": "x", "items": [1, "two"]})));
         assert!(read("a: [").is_err());
+        let big = read("n: 9223372036854775809\n").expect("preserves u64");
+        assert_eq!(big["n"].as_u64(), Some(9_223_372_036_854_775_809u64));
+        assert!(big["n"].as_i64().is_none());
+        let hex = read("n: 0x8000000000000000\n").expect("preserves hex u64");
+        assert_eq!(hex["n"].as_u64(), Some(9_223_372_036_854_775_808u64));
+        assert!(read("n: -9223372036854775809\n").is_err());
+        assert!(read("n: 99999999999999999999999\n").is_err());
+        let quoted = read("n: \"9223372036854775809\"\n").expect("quoted stays string");
+        assert_eq!(quoted["n"], json!("9223372036854775809"));
+        let float = read("n: 9223372036854775809.0\n").expect("explicit float stays float");
+        assert!(float["n"].is_f64());
     }
 }

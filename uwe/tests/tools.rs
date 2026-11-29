@@ -1470,6 +1470,18 @@ fn refuses_invalid_container() {
         json!({
             "id": "t", "version": "1", "title": "T",
             "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "registry.example/Team/tool:1"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "invalid container image",
+    );
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
             "image": {"name": "debian:stable-slim"},
             "command": {"base": ["cat\0x"]},
             "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
@@ -1709,4 +1721,156 @@ fn checks_cwl_commands() {
         defs[0].outputs[0].capture.is_none(),
         "omits outputEval capture"
     );
+
+    // Equal-position inputs break ties lexicographically by name, and `type: stdin` omits command.
+    let tied_path = folder.path().join("tied.cwl");
+    std::fs::write(
+        &tied_path,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [echo]\n\
+         arguments: [\"-n\"]\n\
+         inputs:\n  zeta:\n    type: string\n    inputBinding:\n      position: 1\n  \
+         alpha:\n    type: string\n    inputBinding:\n      position: 1\n\
+         outputs:\n  out:\n    type: stdout\n",
+    )
+    .expect("writes tied cwl");
+    let tied = uwe::tools::extract(&tied_path).expect("extracts tied");
+    let command = tied[0].command.as_ref().expect("command");
+    assert_eq!(
+        command.arguments,
+        vec![
+            tool_definition::CommandPart::Text("-n".into()),
+            tool_definition::CommandPart::Input {
+                input: "alpha".into(),
+                prefix: None,
+                separate: None,
+                separator: None,
+            },
+            tool_definition::CommandPart::Input {
+                input: "zeta".into(),
+                prefix: None,
+                separate: None,
+                separator: None,
+            },
+        ]
+    );
+    let stdin_path = folder.path().join("stdin.cwl");
+    std::fs::write(
+        &stdin_path,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [cat]\n\
+         inputs:\n  data:\n    type: stdin\n\
+         outputs:\n  out:\n    type: stdout\n",
+    )
+    .expect("writes stdin cwl");
+    let stdin_defs = uwe::tools::extract(&stdin_path).expect("extracts stdin");
+    assert!(stdin_defs[0].command.is_none(), "omits type: stdin command");
+}
+
+#[test]
+fn checks_dynamic_conditions() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "cond",
+        "version": "1",
+        "title": "Conditional",
+        "source": {"kind": "container", "address": "oci://cond", "revision": "1"},
+        "image": {"name": "debian:stable-slim"},
+        "command": {
+            "base": ["run"],
+            "bindings": {
+                "mode": {"prefix": "--mode", "position": 1},
+                "fragment": {"prefix": "--frag", "position": 2}
+            }
+        },
+        "inputs": [{
+            "name": "meta",
+            "kind": {"value": "object"},
+            "required": true,
+            "binding": {"prefix": "--meta", "position": 3}
+        }],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["single", "paired"]},
+                "fragment": {"type": "integer", "minimum": 1},
+                "seed": {"type": ["integer", "null"]}
+            },
+            "required": ["mode", "seed"],
+            "if": {"properties": {"mode": {"const": "single"}}},
+            "then": {"required": ["fragment"]}
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    }))
+    .expect("definition");
+    let yaml = r#"
+uwe_version: "1"
+name: cond_run
+inputs:
+  mode: {type: string}
+  meta: {type: object}
+steps:
+  run:
+    tool: cond
+    version: "1"
+    in:
+      mode: mode
+      meta: meta
+    parameters:
+      seed: null
+outputs:
+  out: run/out
+"#;
+    let mut library = ToolLibrary::new();
+    library.add(definition, None);
+    let mut workflow = composed::parse(yaml).expect("parses");
+    workflow.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
+    wir::verify(&lowered.document).expect("verifies");
+    std::fs::write(
+        root.join("cond.wir.json"),
+        serde_json::to_string_pretty(&lowered.document).expect("json"),
+    )
+    .expect("writes wir");
+    let cases = [
+        (
+            "paired-ok",
+            json!({"mode": "paired", "meta": {"a": 1}}),
+            true,
+        ),
+        (
+            "single-missing-frag",
+            json!({"mode": "single", "meta": {"a": 1}}),
+            false,
+        ),
+        ("scalar-meta", json!({"mode": "paired", "meta": 42}), false),
+        ("missing-meta", json!({"mode": "paired"}), false),
+    ];
+    for (label, inputs, expect_ok) in cases {
+        let inputs_path = root.join(format!("{label}.json"));
+        std::fs::write(&inputs_path, inputs.to_string()).expect("writes inputs");
+        let launch = Launch {
+            target: root.join("cond.wir.json"),
+            inputs: Some(inputs_path),
+            scratch: root.join(format!("scratch-{label}")),
+            output_dir: Some(root.join(format!("out-{label}"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = match WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        ) {
+            Ok(driver) => driver,
+            Err(error) => {
+                assert!(!expect_ok, "{label}: unexpected init error {error}");
+                continue;
+            }
+        };
+        let mut simulator = Simulator::new(root.join(format!("sim-{label}")));
+        let result = execute("cond_run", &mut driver, &mut simulator).into_result();
+        assert_eq!(result.is_ok(), expect_ok, "{label}: {result:?}");
+    }
 }

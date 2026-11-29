@@ -175,7 +175,7 @@ fn validate_reference(reference: &str) -> Result<(), String> {
 fn valid_registry(authority: &str) -> bool {
     let (host, port) = match authority.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
-            Some((addr, tail)) if tail.is_empty() => (addr, None),
+            Some((addr, "")) => (addr, None),
             Some((addr, tail)) => match tail.strip_prefix(':') {
                 Some(port) => (addr, Some(port)),
                 None => return false,

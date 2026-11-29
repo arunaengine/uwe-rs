@@ -248,4 +248,16 @@ fn records_command_bindings() {
     let dynamic_def = dynamic.to_definition();
     assert!(dynamic_def.command.is_none());
     assert!(!dynamic_def.runs_command());
+
+    // Words after redirection stay in argv order, duplicate redirections withhold command, and
+    // explicit `--verbose true` keeps its literal value as string instead of a bare boolean flag.
+    let split = parsed("echo one > result.txt two");
+    let split_ids: Vec<&str> = split.inputs.iter().map(|input| input.id.as_str()).collect();
+    assert_eq!(split_ids, ["one", "two"]);
+    assert_eq!(split.stdout.as_deref(), Some("result.txt"));
+    let dup = parsed("echo one > a.txt > b.txt").to_definition();
+    assert!(dup.command.is_none());
+    let explicit_bool = parsed("tool --verbose true");
+    assert_eq!(explicit_bool.inputs[0].kind, Kind::String);
+    assert_eq!(explicit_bool.inputs[0].default, Some(json!("true")));
 }

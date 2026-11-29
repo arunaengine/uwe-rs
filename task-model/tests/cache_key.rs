@@ -221,7 +221,12 @@ fn rejects_invalid_specs() {
     let mut root = fastqc();
     root.outputs[0].pattern = "/".into();
     assert_eq!(root.validate(), Err(SpecError::Path("/".into())));
-    for bad in ["{a,../secret}", "a\n/etc/passwd", "a\r/etc/passwd"] {
+    for bad in [
+        "{a,../secret}",
+        "{a,/etc/passwd}",
+        "a\n/etc/passwd",
+        "a\r/etc/passwd",
+    ] {
         let mut escaped = fastqc();
         escaped.outputs[0].pattern = bad.into();
         assert!(

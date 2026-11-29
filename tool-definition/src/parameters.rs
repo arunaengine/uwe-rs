@@ -168,6 +168,11 @@ mod tests {
         let alone = check(&schema, &json!({"fragment": 0}));
         assert_eq!(alone.len(), 2, "{alone:?}");
         assert!(alone.iter().all(|finding| finding.fit == Fit::DoesNotFit));
+        let dynamic = BTreeSet::from(["mode".to_owned()]);
+        assert!(
+            check_with_dynamic(&schema, &json!({}), &dynamic).is_empty(),
+            "dynamic mode defers conditional if/then to runtime"
+        );
     }
 
     #[test]

@@ -658,13 +658,16 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "tags": {"type": "array", "items": {"type": "integer"}},
-                    "extra": {"type": "object"}
-                }
+                    "extra": {"type": "object"},
+                    "seed": {"type": ["integer", "null"]},
+                    "threads": {"type": "integer", "default": 4}
+                },
+                "required": ["threads"]
             },
             "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
         }))
         .expect("definition");
-        let supplied = vec!["count".into(), "tags".into(), "extra".into()];
+        let supplied = vec!["count".into(), "tags".into(), "extra".into(), "seed".into()];
         let text = workflow(&definition, Path::new("/tmp/demo.tool.json"), &supplied)
             .expect("generates workflow");
         let parsed = composed::parse(&text).expect("parses generated workflow");
@@ -692,5 +695,15 @@ mod tests {
             by_name("extra").supply.kind,
             PortKind::Value(ValueType::Object)
         );
+        assert_eq!(
+            by_name("seed").supply.kind,
+            PortKind::Value(ValueType::Integer)
+        );
+        assert!(!by_name("seed").required);
+        let report = tool_definition::graph::check(
+            &parsed.graph_with(std::slice::from_ref(&definition)),
+            std::slice::from_ref(&definition),
+        );
+        assert_eq!(report.fit, Fit::Fits, "{report:?}");
     }
 }

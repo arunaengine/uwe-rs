@@ -40,10 +40,10 @@ pub fn build(
             values.insert(raw.clone(), value.clone());
         }
         for (raw, port) in &check.inputs {
-            if let Some(value) = bound.get(port) {
-                if !value.is_null() || allows_null(&check.schema, raw) {
-                    values.insert(raw.clone(), value.clone());
-                }
+            if let Some(value) = bound.get(port)
+                && (!value.is_null() || allows_null(&check.schema, raw))
+            {
+                values.insert(raw.clone(), value.clone());
             }
         }
         let findings = tool_definition::parameters::check(&check.schema, &Json::Object(values));
@@ -1638,6 +1638,109 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(values["first"]["location"], "/tmp/first.stdout");
         assert_eq!(values["second"]["location"], "/tmp/first.stdout");
+
+        // Normalized stream collision (`log` vs `./log`) and empty executable fail before dispatch.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                stdout: Some(FileName::Text("log".into())),
+                stderr: Some(FileName::Text("./log".into())),
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            build(
+                TaskId(4),
+                ("step", "step"),
+                &op,
+                &spec,
+                &Map::new(),
+                (&settings, true)
+            )
+            .is_err()
+        );
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text(" ".into())],
+                replaces_entrypoint: true,
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            build(
+                TaskId(5),
+                ("step", "step"),
+                &op,
+                &spec,
+                &Map::new(),
+                (&settings, true)
+            )
+            .is_err()
+        );
+
+        // Nested brace pattern matches in capture and explicit null constant passes schema check.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({
+                        "type": "object",
+                        "properties": {"seed": {"type": ["integer", "null"]}},
+                        "required": ["seed"]
+                    }),
+                    inputs: std::collections::BTreeMap::new(),
+                    constants: std::collections::BTreeMap::from([("seed".into(), Json::Null)]),
+                }),
+                captures: vec![wir::Capture {
+                    output: "out".into(),
+                    from: CaptureRule::Glob("{a,{b,c}}.txt".into()),
+                    load_contents: false,
+                    optional: false,
+                    arity: None,
+                    listing: None,
+                    code: None,
+                    format: None,
+                }],
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            vec![file_port("out")],
+        );
+        build(
+            TaskId(6),
+            ("step", "step"),
+            &op,
+            &spec,
+            &Map::new(),
+            (&settings, true),
+        )
+        .expect("explicit null constant passes required nullable schema");
+        let nested_outcome = Outcome {
+            files: vec![OutputFile {
+                path: "b.txt".into(),
+                location: "/tmp/b.txt".into(),
+                directory: false,
+                size: Some(1),
+                digest: None,
+            }],
+            ..Outcome::default()
+        };
+        let nested_ended = Ended {
+            outcome: &nested_outcome,
+            files: None,
+            bound: &Map::new(),
+            inputs: &[],
+            simulated: true,
+            settings: &settings,
+            access: &Access::default(),
+        };
+        let (nested_values, _) =
+            capture(&spec, &op.outputs, nested_ended, &[]).expect("matches nested brace");
+        assert_eq!(nested_values["out"]["location"], "/tmp/b.txt");
     }
 
     #[test]

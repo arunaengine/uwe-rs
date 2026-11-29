@@ -8,12 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value as Json};
 use tool_definition::{
     Cardinality, Command, CommandPart, Definition, InputBinding, Node, NodeReport, OutputCapture,
-    PortKind, SourceKind,
+    PortKind,
 };
 use wir::{Argument, Attributes, Capture, CaptureRule, FileName, Kind, Op, Port, Resources, Task};
 
 use super::composed::ComposedWorkflow;
 use super::lowering::{array, json_type, name, port_type};
+use super::validate::{
+    inside_glob, resolve_image, validate_bindings, validate_streams, validate_words,
+};
 
 /// A lowered container task op with its input ports, output ports and scattered input names.
 pub(crate) struct LoweredTask {
@@ -65,6 +68,13 @@ pub(crate) fn lower_task(
         .command
         .as_ref()
         .ok_or_else(|| format!("the tool {} has no command to run", definition.id))?;
+    if !command.has_executable() {
+        return Err(format!(
+            "the tool {} must declare a non-empty command.base executable",
+            definition.id
+        ));
+    }
+    validate_words(command, node)?;
     let image = resolve_image(definition)?;
     validate_streams(command)?;
     let props = definition
@@ -112,89 +122,6 @@ pub(crate) fn lower_task(
         outputs,
         over,
     })
-}
-
-fn resolve_image(definition: &Definition) -> Result<Option<String>, String> {
-    let container = definition
-        .source
-        .as_ref()
-        .is_some_and(|source| source.kind == SourceKind::Container);
-    let Some(image) = &definition.image else {
-        return match container {
-            true => Err(format!(
-                "the container tool {} names no image",
-                definition.id
-            )),
-            false => Ok(None),
-        };
-    };
-    let reference = image.name.trim();
-    if reference.is_empty() {
-        return Err(format!(
-            "the tool {} has an empty image name",
-            definition.id
-        ));
-    }
-    let Some(raw_digest) = &image.digest else {
-        return Ok(Some(reference.to_owned()));
-    };
-    let digest = raw_digest.trim();
-    if digest.is_empty() {
-        return Err(format!(
-            "the tool {} has an empty image digest",
-            definition.id
-        ));
-    }
-    if reference.contains('@') {
-        return match reference.ends_with(&format!("@{digest}")) {
-            true => Ok(Some(reference.to_owned())),
-            false => Err(format!(
-                "image {} conflicts with digest {digest}",
-                image.name
-            )),
-        };
-    }
-    Ok(Some(format!("{reference}@{digest}")))
-}
-
-fn inside(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains(['\\', '\0'])
-        && !path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-}
-
-fn validate_streams(command: &Command) -> Result<(), String> {
-    for (label, value) in [("stdout", &command.stdout), ("stderr", &command.stderr)] {
-        if let Some(path) = value
-            && !inside(path)
-        {
-            return Err(format!(
-                "{label} path {path} must stay inside the working folder"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_bindings(
-    command: &Command,
-    definition: &Definition,
-    props: Option<&Map<String, Json>>,
-) -> Result<(), String> {
-    for key in command.bindings.keys() {
-        if definition.input(key).is_some() {
-            return Err(format!(
-                "binding {key} names an input port; set binding on the input port"
-            ));
-        }
-        if props.is_some_and(|map| !map.contains_key(key)) {
-            return Err(format!("binding {key} names no declared parameter"));
-        }
-    }
-    Ok(())
 }
 
 fn port_entry(raw: &str, r#type: wir::Type, default: Option<Json>) -> Port {
@@ -406,7 +333,7 @@ fn build_outputs(definition: &Definition) -> Result<(Vec<Port>, Vec<Capture>), S
         })?;
         let rule = match capture {
             OutputCapture::Glob(pattern) => {
-                if !inside(pattern) {
+                if !inside_glob(pattern) {
                     return Err(format!(
                         "output {} glob {pattern} must stay inside the working folder",
                         output.name

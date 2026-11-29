@@ -1328,11 +1328,13 @@ fn refuses_invalid_container() {
         "names no image",
     );
     // Conflicting digest.
+    let d1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let d2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
     check_err(
         json!({
             "id": "t", "version": "1", "title": "T",
             "source": {"kind": "container", "address": "oci://x", "revision": "1"},
-            "image": {"name": "debian@sha256:1111", "digest": "sha256:2222"},
+            "image": {"name": format!("debian@{d1}"), "digest": d2},
             "command": {"base": ["cat"]},
             "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
             "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]

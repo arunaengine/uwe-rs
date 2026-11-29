@@ -94,7 +94,7 @@ impl<'d> Checker<'d> {
         let mut used = Vec::new();
         for name in [&task.stdout, &task.stderr].into_iter().flatten() {
             match name {
-                FileName::Text(text) if !inside(text) => {
+                FileName::Text(text) if !inside(text) || normalize_relative(text).is_empty() => {
                     self.report(at, Problem::Outside(text.clone()));
                 }
                 FileName::Text(_) => {}
@@ -103,7 +103,7 @@ impl<'d> Checker<'d> {
         }
         if let (Some(FileName::Text(stdout)), Some(FileName::Text(stderr))) =
             (&task.stdout, &task.stderr)
-            && stdout == stderr
+            && normalize_relative(stdout) == normalize_relative(stderr)
         {
             self.report(
                 at,
@@ -660,6 +660,14 @@ fn brace_group(pattern: &str, open: usize) -> Option<(usize, Vec<&str>)> {
         }
     }
     None
+}
+
+/// Normalizes a relative path inside the working folder by removing empty and `.` segments.
+pub fn normalize_relative(path: &str) -> String {
+    path.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Whether a path or brace-expanded glob pattern stays strictly inside the working folder.

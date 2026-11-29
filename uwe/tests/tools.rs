@@ -1070,6 +1070,7 @@ outputs:
                 separate: true,
                 separator: None,
                 quote: true,
+                each: false,
             },
             wir::Argument::Input {
                 input: "threads".into(),
@@ -1077,6 +1078,7 @@ outputs:
                 separate: false,
                 separator: None,
                 quote: true,
+                each: true,
             },
             wir::Argument::Input {
                 input: "keys".into(),
@@ -1084,6 +1086,7 @@ outputs:
                 separate: true,
                 separator: Some(",".into()),
                 quote: true,
+                each: false,
             },
             wir::Argument::Input {
                 input: "text".into(),
@@ -1091,6 +1094,7 @@ outputs:
                 separate: true,
                 separator: None,
                 quote: true,
+                each: false,
             },
             wir::Argument::Text("--unique".into()),
             wir::Argument::Text("--stable".into()),
@@ -1229,6 +1233,7 @@ outputs:
                 separate: true,
                 separator: None,
                 quote: true,
+                each: false,
             },
             wir::Argument::Text("-o".into()),
             wir::Argument::Text("tagged.txt".into()),
@@ -1238,6 +1243,7 @@ outputs:
                 separate: true,
                 separator: None,
                 quote: true,
+                each: false,
             },
             wir::Argument::Text("--quiet".into()),
         ]

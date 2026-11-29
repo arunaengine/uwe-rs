@@ -523,13 +523,44 @@ pub fn file_name(pattern: &str) -> String {
     name
 }
 
-/// A small shell glob matcher: `*`, `?`, `[...]` and `{a,b}`; `*` does not cross `/`.
+/// First balanced `{a,b}` group in `pattern` with at least one top-level comma.
+fn brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
+    let mut start = 0;
+    while let Some(offset) = pattern[start..].find('{') {
+        let open = start + offset;
+        let mut depth = 0;
+        let mut choices = Vec::new();
+        let mut from = open + 1;
+        for (inner, character) in pattern[open..].char_indices() {
+            let index = open + inner;
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        choices.push(&pattern[from..index]);
+                        if choices.len() > 1 {
+                            return Some((open, index, choices));
+                        }
+                        break;
+                    }
+                }
+                ',' if depth == 1 => {
+                    choices.push(&pattern[from..index]);
+                    from = index + 1;
+                }
+                _ => {}
+            }
+        }
+        start = open + 1;
+    }
+    None
+}
+
+/// A small shell glob matcher: `*`, `?`, `[...]` and nested `{a,b}`; `*` does not cross `/`.
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
-    if let Some(open) = pattern.find('{')
-        && let Some(close) = pattern[open..].find('}')
-    {
-        let close = open + close;
-        return pattern[open + 1..close].split(',').any(|choice| {
+    if let Some((open, close, choices)) = brace_group(pattern) {
+        return choices.into_iter().any(|choice| {
             glob_matches(
                 &format!("{}{}{}", &pattern[..open], choice, &pattern[close + 1..]),
                 text,

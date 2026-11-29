@@ -32,4 +32,4 @@ pub use types::{
     ArrayType, Field, FileType, KeyType, MapType, SecondaryFile, Type, TypeDef, resolve,
 };
 pub use value::{DirectoryValue, Entry, FileValue, FormatTest, fits, fits_with, secondary_name};
-pub use verify::{Problem, VerifyError, expand_braces, inside_workdir, verify};
+pub use verify::{Problem, VerifyError, expand_braces, inside_workdir, normalize_relative, verify};

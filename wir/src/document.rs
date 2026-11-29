@@ -251,6 +251,7 @@ mod tests {
             separate: false,
             separator: None,
             quote: true,
+            each: false,
         };
         assert_eq!(parsed[2], joined);
         assert_eq!(serde_json::to_value(&parsed).expect("serializes"), command);

@@ -451,6 +451,7 @@ fn bound(
         separate: binding.separate,
         separator: separator.cloned(),
         quote: true,
+        each: false,
     };
     if binding.value_from.is_some() {
         // CWL binds no input that is null, where an expr of its valueFrom still runs.
@@ -669,6 +670,7 @@ fn unquoted(word: Argument) -> Argument {
             prefix,
             separate,
             separator,
+            each,
             ..
         } => Argument::Input {
             input,
@@ -676,6 +678,7 @@ fn unquoted(word: Argument) -> Argument {
             separate,
             separator,
             quote: false,
+            each,
         },
         Argument::Code {
             code,

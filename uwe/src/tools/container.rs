@@ -37,6 +37,7 @@ struct CollectedInputs {
     over: Vec<String>,
     bound: BTreeMap<String, String>,
     parameters: BTreeMap<String, String>,
+    constants: BTreeMap<String, Json>,
 }
 
 impl CollectedInputs {
@@ -95,11 +96,12 @@ pub(crate) fn lower_task(
         (workflow, node, verdict, definition, command),
         (properties, fed, origin),
     )?;
-    let (inputs, over, bound, parameters) = (
+    let (inputs, over, bound, parameters, constants) = (
         collected.inputs,
         collected.over,
         collected.bound,
         collected.parameters,
+        collected.constants,
     );
     let mut arguments = build_arguments(definition, command, properties, &bound)?;
     arguments.extend(node.extra_args.iter().cloned().map(Argument::Text));
@@ -108,6 +110,7 @@ pub(crate) fn lower_task(
     let parameter_schema = (!definition.parameters.is_null()).then(|| ParameterSchema {
         schema: definition.parameters.clone(),
         inputs: parameters,
+        constants,
     });
     let task = Task {
         image,
@@ -291,7 +294,14 @@ fn collect_inputs(
         }
     }
     for (key, value) in &values {
-        if value.is_null() || collected.bound.contains_key(key) {
+        if collected.bound.contains_key(key) {
+            continue;
+        }
+        if value.is_null() {
+            if definition.input(key).is_some() {
+                return Err(format!("parameter {key} collides with an input port"));
+            }
+            collected.constants.insert(key.clone(), Json::Null);
             continue;
         }
         if definition.input(key).is_some() {
@@ -299,7 +309,7 @@ fn collect_inputs(
         }
         collected.register(key, json_type(value), Some(value.clone()), true)?;
     }
-    // Apply non-null schema defaults for bound parameters not explicitly given or set to null.
+    // Apply schema defaults for parameters not explicitly set; bound defaults also emit argv.
     for (key, schema) in properties.into_iter().flatten() {
         if values.contains_key(key) || collected.bound.contains_key(key) {
             continue;
@@ -309,8 +319,14 @@ fn collect_inputs(
                 .arguments
                 .iter()
                 .any(|part| matches!(part, CommandPart::Input { input, .. } if input == key));
-        if used && let Some(default) = schema.get("default").filter(|value| !value.is_null()) {
-            collected.register(key, json_type(default), Some(default.clone()), true)?;
+        if let Some(default) = schema.get("default") {
+            if default.is_null() {
+                collected.constants.insert(key.clone(), Json::Null);
+            } else if used {
+                collected.register(key, json_type(default), Some(default.clone()), true)?;
+            } else {
+                collected.constants.insert(key.clone(), default.clone());
+            }
         }
     }
     Ok(collected)
@@ -353,16 +369,24 @@ fn build_arguments(
                     referenced.insert(input.as_str());
                     if let Some(port_name) = bound.get(input) {
                         let base = fallback_of(input);
+                        let resolved_prefix = prefix
+                            .clone()
+                            .or_else(|| base.and_then(|b| b.prefix.clone()));
+                        let resolved_separate =
+                            separate.unwrap_or_else(|| base.is_none_or(|b| b.separate));
+                        let resolved_separator = separator
+                            .clone()
+                            .or_else(|| base.and_then(|b| b.separator.clone()));
+                        let each = !resolved_separate
+                            && resolved_prefix.is_some()
+                            && resolved_separator.is_none();
                         arguments.push(Argument::Input {
                             input: port_name.clone(),
-                            prefix: prefix
-                                .clone()
-                                .or_else(|| base.and_then(|b| b.prefix.clone())),
-                            separate: separate.unwrap_or_else(|| base.is_none_or(|b| b.separate)),
-                            separator: separator
-                                .clone()
-                                .or_else(|| base.and_then(|b| b.separator.clone())),
+                            prefix: resolved_prefix,
+                            separate: resolved_separate,
+                            separator: resolved_separator,
                             quote: true,
+                            each,
                         });
                     }
                 }
@@ -410,12 +434,14 @@ fn build_arguments(
     }
     ordered.sort_by_key(|entry| (entry.0, entry.1));
     for (_, _, input, binding) in ordered {
+        let each = !binding.separate && binding.prefix.is_some() && binding.separator.is_none();
         arguments.push(Argument::Input {
             input,
             prefix: binding.prefix,
             separate: binding.separate,
             separator: binding.separator,
             quote: true,
+            each,
         });
     }
     Ok(arguments)

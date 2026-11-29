@@ -301,10 +301,14 @@ fn check_path(path: &str) -> Result<(), SpecError> {
 /// Validates an output glob pattern and every branch produced by shell brace expansion.
 fn check_output_pattern(pattern: &str) -> Result<(), SpecError> {
     check_path(pattern)?;
+    let is_absolute = pattern.starts_with('/');
     let branches = expand_braces(pattern.trim_end_matches('/'), MAX_OUTPUT_BRANCHES)
         .ok_or_else(|| SpecError::Path(pattern.to_owned()))?;
     for branch in branches {
         check_path(&branch)?;
+        if !is_absolute && branch.starts_with('/') {
+            return Err(SpecError::Path(branch));
+        }
     }
     Ok(())
 }

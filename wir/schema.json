@@ -1039,7 +1039,8 @@
                   "prefix": { "type": "string" },
                   "separate": { "type": "boolean" },
                   "separator": { "type": "string" },
-                  "quote": { "type": "boolean" }
+                  "quote": { "type": "boolean" },
+                  "each": { "type": "boolean" }
                 }
               },
               {
@@ -1116,6 +1117,9 @@
             "inputs": {
               "type": "object",
               "additionalProperties": { "$ref": "#/$defs/name" }
+            },
+            "constants": {
+              "type": "object"
             }
           }
         },

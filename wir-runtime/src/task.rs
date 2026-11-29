@@ -36,9 +36,14 @@ pub fn build(
 ) -> Result<Task, String> {
     if let Some(check) = &spec.parameter_schema {
         let mut values = Map::new();
+        for (raw, value) in &check.constants {
+            values.insert(raw.clone(), value.clone());
+        }
         for (raw, port) in &check.inputs {
-            if let Some(value) = bound.get(port).filter(|value| !value.is_null()) {
-                values.insert(raw.clone(), value.clone());
+            if let Some(value) = bound.get(port) {
+                if !value.is_null() || allows_null(&check.schema, raw) {
+                    values.insert(raw.clone(), value.clone());
+                }
             }
         }
         let findings = tool_definition::parameters::check(&check.schema, &Json::Object(values));
@@ -80,10 +85,11 @@ pub fn build(
                 separate,
                 separator,
                 quote,
+                each,
             } => {
                 let value = bound.get(input).unwrap_or(&Json::Null);
                 let texts = staging.texts(value, &format!("inputs/{input}"));
-                let binding = (prefix.as_deref(), *separate, separator.as_deref());
+                let binding = (prefix.as_deref(), *separate, separator.as_deref(), *each);
                 let raw = spec.shell && !quote;
                 words.extend(
                     bind(value, texts, binding)
@@ -123,7 +129,7 @@ pub fn build(
                     continue;
                 }
                 let texts = staging.words(&given, &value, &format!("arguments/{index}"));
-                let binding = (prefix.as_deref(), *separate, separator.as_deref());
+                let binding = (prefix.as_deref(), *separate, separator.as_deref(), false);
                 let raw = spec.shell && !quote;
                 let bound = bind(&value, texts, binding).into_iter();
                 words.extend(bound.map(|word| (word, raw)));
@@ -133,24 +139,10 @@ pub fn build(
     if words.iter().any(|(word, _)| word.contains('\0')) {
         return Err("command arguments cannot contain NUL bytes".into());
     }
-    if spec.replaces_entrypoint && words.is_empty() {
-        return Err("the command is empty".into());
+    if spec.replaces_entrypoint && words.first().is_none_or(|(word, _)| word.trim().is_empty()) {
+        return Err("the command must start with a non-empty executable".into());
     }
-    let (stdout, stderr) = resolved_streams(spec, bound);
-    for (label, path) in [("stdout", &stdout), ("stderr", &stderr)] {
-        if let Some(name) = path
-            && !inside(name)
-        {
-            return Err(format!("{label} path {name:?} leaves the working folder"));
-        }
-    }
-    if let (Some(out), Some(err)) = (&stdout, &stderr)
-        && out == err
-    {
-        return Err(format!(
-            "stdout and stderr cannot write to the same file {out:?}"
-        ));
-    }
+    let (stdout, stderr) = resolved_streams(spec, bound)?;
     let mut outputs: Vec<String> = stdout.iter().chain(&stderr).cloned().collect();
     for capture in &spec.captures {
         // A pattern of a Directory output ends with `/`, so executors know what to make.
@@ -342,7 +334,7 @@ pub fn capture(
         simulated,
         ..
     } = ended;
-    let (stdout, stderr) = resolved_streams(spec, bound);
+    let (stdout, stderr) = resolved_streams(spec, bound)?;
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
     let codes: &[i32] = match spec.success_codes.is_empty() {
         true => &[0],
@@ -390,8 +382,14 @@ pub fn capture(
                     if !inside(&pattern) {
                         return Err(format!("output {}: the pattern {pattern:?}", port.name));
                     }
+                    let branches = wir::expand_braces(&pattern, 256)
+                        .ok_or_else(|| format!("output {}: the pattern {pattern:?}", port.name))?;
                     let mut matched: Vec<&OutputFile> = (outcome.files.iter())
-                        .filter(|file| glob_matches(&pattern, &file.path))
+                        .filter(|file| {
+                            branches
+                                .iter()
+                                .any(|branch| glob_matches(branch, &file.path))
+                        })
                         .filter(|file| !found.iter().any(|known| known.path == file.path))
                         .collect();
                     matched.sort_by(|a, b| a.path.cmp(&b.path));
@@ -403,12 +401,16 @@ pub fn capture(
             CaptureRule::Stdout => outcome
                 .files
                 .iter()
-                .filter(|file| stdout.as_deref() == Some(file.path.as_str()))
+                .filter(|file| {
+                    stdout.as_deref() == Some(wir::normalize_relative(&file.path).as_str())
+                })
                 .collect(),
             CaptureRule::Stderr => outcome
                 .files
                 .iter()
-                .filter(|file| stderr.as_deref() == Some(file.path.as_str()))
+                .filter(|file| {
+                    stderr.as_deref() == Some(wir::normalize_relative(&file.path).as_str())
+                })
                 .collect(),
         };
         // Arity counts the matched paths before they become the output value.
@@ -855,7 +857,7 @@ fn entry(file: &OutputFile, format: Option<&str>) -> Json {
 fn bind(
     value: &Json,
     texts: Vec<String>,
-    (prefix, separate, separator): (Option<&str>, bool, Option<&str>),
+    (prefix, separate, separator, each): (Option<&str>, bool, Option<&str>, bool),
 ) -> Vec<String> {
     let prefixed = |text: String| match (prefix, separate) {
         (Some(prefix), true) => vec![prefix.to_owned(), text],
@@ -868,7 +870,7 @@ fn bind(
         (Json::Bool(true), Some(prefix), _) => vec![prefix.to_owned()],
         (Json::Array(items), _, _) if items.is_empty() => Vec::new(),
         (Json::Array(_), _, Some(separator)) => prefixed(texts.join(separator)),
-        (Json::Array(_), Some(prefix), None) if !separate => texts
+        (Json::Array(_), Some(prefix), None) if each && !separate => texts
             .into_iter()
             .map(|text| format!("{prefix}{text}"))
             .collect(),
@@ -1311,22 +1313,84 @@ fn inside(pattern: &str) -> bool {
     wir::inside_workdir(pattern)
 }
 
-/// Resolves the single physical filename for stdout and stderr across all stream captures.
+/// Whether a property in `schema` accepts JSON `null`.
+fn allows_null(schema: &Json, key: &str) -> bool {
+    let Some(property) = schema
+        .get("properties")
+        .and_then(Json::as_object)
+        .and_then(|map| map.get(key))
+    else {
+        return false;
+    };
+    property_accepts_null(property)
+}
+
+fn property_accepts_null(property: &Json) -> bool {
+    match property.get("type") {
+        Some(Json::String(kind)) if kind == "null" => return true,
+        Some(Json::Array(kinds)) if kinds.iter().any(|kind| kind.as_str() == Some("null")) => {
+            return true;
+        }
+        _ => {}
+    }
+    if property.get("const").is_some_and(Json::is_null) {
+        return true;
+    }
+    if property
+        .get("enum")
+        .and_then(Json::as_array)
+        .is_some_and(|items| items.iter().any(Json::is_null))
+    {
+        return true;
+    }
+    for branch in ["anyOf", "oneOf"] {
+        if property
+            .get(branch)
+            .and_then(Json::as_array)
+            .is_some_and(|items| items.iter().any(property_accepts_null))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves and normalizes the single physical filename for stdout and stderr across captures.
 fn resolved_streams(
     spec: &wir::Task,
     bound: &Map<String, Json>,
-) -> (Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>), String> {
     let names = streams(spec, bound);
-    let resolve = |rule: CaptureRule| {
+    let resolve = |label: &str, rule: CaptureRule| -> Result<Option<String>, String> {
         let named = match rule {
             CaptureRule::Stderr => &names.1,
             _ => &names.0,
         };
         let captured = (spec.captures.iter()).find(|capture| capture.from == rule);
-        (named.clone())
-            .or_else(|| captured.map(|capture| stream_name(&names, &capture.output, &rule)))
+        let raw = (named.clone())
+            .or_else(|| captured.map(|capture| stream_name(&names, &capture.output, &rule)));
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        if !inside(&raw) {
+            return Err(format!("{label} path {raw:?} leaves the working folder"));
+        }
+        let normalized = wir::normalize_relative(&raw);
+        if normalized.is_empty() {
+            return Err(format!("{label} path {raw:?} names no file"));
+        }
+        Ok(Some(normalized))
     };
-    (resolve(CaptureRule::Stdout), resolve(CaptureRule::Stderr))
+    let stdout = resolve("stdout", CaptureRule::Stdout)?;
+    let stderr = resolve("stderr", CaptureRule::Stderr)?;
+    if let (Some(out), Some(err)) = (&stdout, &stderr)
+        && out == err
+    {
+        return Err(format!(
+            "stdout and stderr cannot write to the same file {out:?}"
+        ));
+    }
+    Ok((stdout, stderr))
 }
 
 /// The file that a stream capture of an output reads: the one the task names, else one
@@ -1361,25 +1425,29 @@ mod tests {
             let texts = Staging::default().texts(&value, "inputs/x");
             bind(&value, texts, binding)
         };
-        let flag = (Some("-v"), true, None);
+        let flag = (Some("-v"), true, None, false);
         assert_eq!(words(json!(true), flag), ["-v"]);
         assert!(words(json!(false), flag).is_empty(), "false gives nothing");
         assert!(words(Json::Null, flag).is_empty());
-        assert_eq!(words(json!(3), (Some("-n"), false, None)), ["-n3"]);
+        assert_eq!(words(json!(3), (Some("-n"), false, None, false)), ["-n3"]);
         assert_eq!(words(json!(["a", "b"]), flag), ["-v", "a", "b"]);
         assert_eq!(
-            words(json!(["a", "b"]), (Some("--in="), false, None)),
+            words(json!(["a", "b"]), (Some("-I"), false, None, false)),
+            ["-I", "a", "b"]
+        );
+        assert_eq!(
+            words(json!(["a", "b"]), (Some("--in="), false, None, true)),
             ["--in=a", "--in=b"]
         );
         assert_eq!(
-            words(json!([1, 2]), (Some("-l"), true, Some(","))),
+            words(json!([1, 2]), (Some("-l"), true, Some(","), false)),
             ["-l", "1,2"]
         );
         assert!(
             words(json!([]), flag).is_empty(),
             "an empty array gives nothing"
         );
-        assert_eq!(words(json!(true), (None, true, None)), ["true"]);
+        assert_eq!(words(json!(true), (None, true, None, false)), ["true"]);
     }
 
     #[test]
@@ -1474,6 +1542,7 @@ mod tests {
                         "threads".into(),
                         "threads".into(),
                     )]),
+                    constants: std::collections::BTreeMap::new(),
                 }),
                 ..wir::Task::default()
             },

@@ -3,8 +3,12 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value as Json};
-use tool_definition::{Command, CommandPart, Definition, Node, SourceKind};
+use tool_definition::{Command, CommandPart, Definition, Fit, Node, SourceKind};
+
+use super::composed::ComposedWorkflow;
 
 /// Maximum brace-expanded branches permitted for one container output glob.
 const MAX_GLOB_BRANCHES: usize = 256;
@@ -266,6 +270,54 @@ pub(super) fn validate_bindings(
         if properties.is_some_and(|map| !map.contains_key(key)) {
             return Err(format!("binding {key} names no declared parameter"));
         }
+    }
+    Ok(())
+}
+
+/// Checks static step parameter values and workflow defaults against `definition.parameters`.
+pub(super) fn validate_parameters(
+    workflow: &ComposedWorkflow,
+    node: &Node,
+    definition: &Definition,
+) -> Result<(), String> {
+    if definition.parameters.is_null() {
+        return Ok(());
+    }
+    let mut values = match &node.parameters {
+        Json::Object(map) => map.clone(),
+        Json::Null => Map::new(),
+        other => {
+            let findings = tool_definition::parameters::check(&definition.parameters, other);
+            if let Some(problem) = findings.into_iter().find(|item| item.fit != Fit::Fits) {
+                return Err(problem.reason);
+            }
+            return Ok(());
+        }
+    };
+    let mut dynamic = BTreeSet::new();
+    for input in &workflow.inputs {
+        for end in input.to.iter().filter(|end| end.node == node.id) {
+            if definition.input(&end.port).is_some() {
+                continue;
+            }
+            dynamic.insert(end.port.clone());
+            if let Some(default) = &input.default {
+                values
+                    .entry(end.port.clone())
+                    .or_insert_with(|| default.clone());
+            }
+        }
+    }
+    let findings = tool_definition::parameters::check_with_dynamic(
+        &definition.parameters,
+        &Json::Object(values),
+        &dynamic,
+    );
+    if let Some(problem) = findings
+        .into_iter()
+        .find(|item| item.fit == Fit::DoesNotFit)
+    {
+        return Err(problem.reason);
     }
     Ok(())
 }

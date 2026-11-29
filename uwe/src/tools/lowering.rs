@@ -8,7 +8,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json, json};
-use tool_definition::{Cardinality, Definition, Fit, PortKind, Report, SourceKind, ValueType};
+use tool_definition::{
+    Cardinality, Definition, Fit, Graph as ToolGraph, PortKind, Report, SourceKind, Supply,
+    ValueType,
+};
 use wir::{
     ArrayType, Document, Edge, Endpoint, Field, FileType, Graph, Kind, Language, Native, Op,
     Origin, Port, Source, Type,
@@ -18,7 +21,7 @@ use super::composed::ComposedWorkflow;
 use super::library::ToolLibrary;
 
 /// The EDAM namespace, for the formats that the schema of the inputs names.
-const EDAM: &str = "http://edamontology.org/";
+pub(super) const EDAM: &str = "http://edamontology.org/";
 
 /// A lowered workflow: its wir document, the files it needs that lowering made, and the JSON
 /// Schema keywords of the ports of its entry graph.
@@ -106,6 +109,8 @@ pub fn lower(
     let mut graphs = Vec::new();
     let mut annotations = BTreeMap::new();
     let fed = fed_ports(workflow);
+    let supplies = node_supplies(&graph, &tools);
+    let empty_supplies = BTreeMap::new();
     for (node, verdict) in workflow.graph.nodes.iter().zip(&report.nodes) {
         let refuse = |reason: String| LoweringError::Node {
             node: node.id.clone(),
@@ -122,8 +127,12 @@ pub fn lower(
         let empty = BTreeSet::new();
         let ports = fed.get(node.id.as_str()).unwrap_or(&empty);
         if definition.runs_command() {
-            let lowered = super::container::lower_task(workflow, node, verdict, definition, ports)
-                .map_err(refuse)?;
+            let input_supplies = supplies.get(&node.id).unwrap_or(&empty_supplies);
+            let lowered = super::container::lower_task(
+                (workflow, node, verdict, definition),
+                (ports, input_supplies, entry.origin.as_deref()),
+            )
+            .map_err(refuse)?;
             let outputs = finish_node(
                 &path,
                 lowered.op,
@@ -373,7 +382,12 @@ pub fn lower(
         let shape = input.supply.shape.cardinality;
         // An input with a default always has a value, so the ports it feeds may require one.
         let required = input.required || input.default.is_some();
-        let mut r#type = port_type(input.supply.kind, shape, required);
+        let mut r#type = match input.supply.kind {
+            PortKind::Value(ValueType::Array | ValueType::Object) => {
+                task_value_type(input.supply.kind, shape, required)
+            }
+            _ => port_type(input.supply.kind, shape, required),
+        };
         // A file without a format of its own takes the one format that the input declares.
         if let [format] = input.supply.formats.as_slice() {
             let iri = format!("{EDAM}{}", tool_definition::edam::term_id(format));
@@ -636,8 +650,89 @@ fn schema_type(schema: &Json) -> Option<Type> {
     })
 }
 
+/// The wir type of a value port on entry graphs and container tasks, keeping arrays and objects
+/// dynamic so task parameter schemas can check full JSON Schema constraints at runtime.
+pub(super) fn task_value_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
+    let item = match kind {
+        PortKind::Value(ValueType::Array) => array(Type::Dynamic),
+        PortKind::Value(ValueType::Object) => Type::Dynamic,
+        _ => return port_type(kind, cardinality, required),
+    };
+    let shaped = match cardinality {
+        Cardinality::One => item,
+        Cardinality::List => array(item),
+        Cardinality::Pair => Type::Tuple(vec![item.clone(), item]),
+    };
+    match required {
+        true => shaped,
+        false => Type::Optional(Box::new(shaped)),
+    }
+}
+
+/// Resolves each node's incoming port supplies in topological order so followed output formats
+/// propagate through multi-step composed workflows.
+fn node_supplies(
+    graph: &ToolGraph,
+    tools: &[Definition],
+) -> BTreeMap<String, BTreeMap<String, Supply>> {
+    let count = graph.nodes.len();
+    let index: BTreeMap<&str, usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(at, node)| (node.id.as_str(), at))
+        .collect();
+    let mut waiting = vec![0usize; count];
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for edge in &graph.edges {
+        if let (Some(&from), Some(&to)) = (
+            index.get(edge.from.node.as_str()),
+            index.get(edge.to.node.as_str()),
+        ) {
+            waiting[to] += 1;
+            next[from].push(to);
+        }
+    }
+    let mut order: Vec<usize> = (0..count).filter(|at| waiting[*at] == 0).collect();
+    let mut done = 0;
+    while done < order.len() {
+        for &to in &next[order[done]] {
+            waiting[to] -= 1;
+            if waiting[to] == 0 {
+                order.push(to);
+            }
+        }
+        done += 1;
+    }
+    let mut outputs: Vec<BTreeMap<String, Supply>> = vec![BTreeMap::new(); count];
+    let mut resolved = BTreeMap::new();
+    for at in order {
+        let node = &graph.nodes[at];
+        let mut inputs = node.given.clone();
+        for edge in graph.edges.iter().filter(|edge| edge.to.node == node.id) {
+            if let Some(&from) = index.get(edge.from.node.as_str())
+                && let Some(supply) = outputs[from].get(&edge.from.port)
+            {
+                inputs.insert(edge.to.port.clone(), supply.clone());
+            }
+        }
+        if let Some(tool) = tools
+            .iter()
+            .find(|tool| tool.id == node.tool && tool.version == node.version)
+        {
+            for output in &tool.outputs {
+                if let Some(supply) = Supply::output(tool, &output.name, &inputs, false) {
+                    outputs[at].insert(output.name.clone(), supply);
+                }
+            }
+        }
+        resolved.insert(node.id.clone(), inputs);
+    }
+    resolved
+}
+
 /// Sets the format of the File of a type, also inside a list, a pair or an optional value.
-fn set_format(r#type: &mut Type, iri: &str) {
+pub(super) fn set_format(r#type: &mut Type, iri: &str) {
     match r#type {
         Type::File(file) => file.format = Some(iri.to_owned()),
         Type::Optional(inner) => set_format(inner, iri),

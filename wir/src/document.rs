@@ -148,8 +148,20 @@ pub struct Port {
     #[serde(default, skip_serializing_if = "Flow::is_value")]
     pub flow: Flow,
     /// The value an input takes when it is bound to null or has no producer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
     pub default: Option<serde_json::Value>,
+}
+
+/// Preserves an explicit `"default": null` as `Some(Value::Null)`; omitted defaults stay `None`.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 impl Port {
@@ -264,5 +276,17 @@ mod tests {
         let kind: Kind =
             serde_json::from_value(json!({"call": {"graph": "g"}})).expect("valid kind");
         assert!(!kind.is_reserved());
+    }
+
+    #[test]
+    fn keeps_null_default() {
+        let with_null: Port =
+            serde_json::from_value(json!({"name": "x", "type": "null", "default": null}))
+                .expect("parses null default");
+        assert_eq!(with_null.default, Some(serde_json::Value::Null));
+        let omitted: Port =
+            serde_json::from_value(json!({"name": "x", "type": {"optional": "int"}}))
+                .expect("parses omitted default");
+        assert_eq!(omitted.default, None);
     }
 }

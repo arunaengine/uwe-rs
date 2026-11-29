@@ -161,8 +161,8 @@ impl Settings {
     }
 }
 
-/// Entry graph inputs whose edges all target container parameter ports, never file inputs.
-fn parameter_only_inputs(document: &Document) -> HashSet<String> {
+/// Entry graph inputs whose edges all target data-only parameter or non-file container ports.
+fn data_only_inputs(document: &Document) -> HashSet<String> {
     let Some(entry) = document
         .graphs
         .iter()
@@ -170,66 +170,67 @@ fn parameter_only_inputs(document: &Document) -> HashSet<String> {
     else {
         return HashSet::new();
     };
-    let is_param_target = |op_name: &str, port: &str| -> bool {
-        let Some(op) = entry.ops.iter().find(|op| op.path == op_name) else {
-            return false;
-        };
-        match &op.kind {
-            Kind::Task(task) => task
-                .parameter_schema
-                .as_ref()
-                .is_some_and(|schema| schema.inputs.values().any(|name| name == port)),
-            Kind::Map(map) => document
-                .graphs
-                .iter()
-                .find(|graph| graph.name == map.body)
-                .is_some_and(|body| {
-                    let body_edges: Vec<_> = body
-                        .edges
-                        .iter()
-                        .filter(|edge| edge.from.op.is_none() && edge.from.port == port)
-                        .collect();
-                    !body_edges.is_empty()
-                        && body_edges.iter().all(|edge| {
-                            edge.to.op.as_deref().is_some_and(|inner| {
-                                body.ops.iter().find(|op| op.path == inner).is_some_and(
-                                    |inner_op| match &inner_op.kind {
-                                        Kind::Task(task) => {
-                                            task.parameter_schema.as_ref().is_some_and(|schema| {
-                                                schema
-                                                    .inputs
-                                                    .values()
-                                                    .any(|name| name == &edge.to.port)
-                                            })
-                                        }
-                                        _ => false,
-                                    },
-                                )
-                            })
-                        })
-                }),
-            _ => false,
-        }
-    };
     let mut found = HashSet::new();
     for input in &entry.inputs {
-        let outgoing: Vec<_> = entry
-            .edges
-            .iter()
-            .filter(|edge| edge.from.op.is_none() && edge.from.port == input.name)
-            .collect();
-        if !outgoing.is_empty()
-            && outgoing.iter().all(|edge| {
-                edge.to
-                    .op
-                    .as_deref()
-                    .is_some_and(|op| is_param_target(op, &edge.to.port))
-            })
-        {
+        let mut visited = HashSet::new();
+        if port_data_only(document, &entry.name, &input.name, &mut visited) {
             found.insert(input.name.clone());
         }
     }
     found
+}
+
+fn port_data_only(
+    document: &Document,
+    graph_name: &str,
+    port: &str,
+    visited: &mut HashSet<(String, String)>,
+) -> bool {
+    if !visited.insert((graph_name.to_owned(), port.to_owned())) {
+        return false;
+    }
+    let Some(graph) = document
+        .graphs
+        .iter()
+        .find(|graph| graph.name == graph_name)
+    else {
+        return false;
+    };
+    let outgoing: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from.op.is_none() && edge.from.port == port)
+        .collect();
+    if outgoing.is_empty() {
+        return false;
+    }
+    outgoing.iter().all(|edge| {
+        let Some(op_name) = edge.to.op.as_deref() else {
+            return false;
+        };
+        let Some(op) = graph.ops.iter().find(|op| op.path == op_name) else {
+            return false;
+        };
+        match &op.kind {
+            Kind::Task(task) => {
+                let is_param = task
+                    .parameter_schema
+                    .as_ref()
+                    .is_some_and(|schema| schema.inputs.values().any(|name| name == &edge.to.port));
+                let plain_container = task.replaces_entrypoint
+                    && op
+                        .inputs
+                        .iter()
+                        .find(|item| item.name == edge.to.port)
+                        .is_some_and(|item| !inputs::has_file_type(&item.r#type, &document.types));
+                is_param || plain_container
+            }
+            Kind::Map(map) => port_data_only(document, &map.body, &edge.to.port, visited),
+            Kind::Call(call) => port_data_only(document, &call.graph, &edge.to.port, visited),
+            Kind::Branch(branch) => port_data_only(document, &branch.body, &edge.to.port, visited),
+            _ => false,
+        }
+    })
 }
 
 /// The driver of a wir launch: parses the document, verifies it, then runs it.
@@ -332,7 +333,7 @@ impl WirDriver {
         let base = settings.base.clone().unwrap_or(folder);
         let mut document = document;
         let types = document.types.clone();
-        let data_only = parameter_only_inputs(&document);
+        let data_only = data_only_inputs(&document);
         for graph in &mut document.graphs {
             let is_entry = graph.name == document.entry;
             for port in &mut graph.inputs {
@@ -345,28 +346,50 @@ impl WirDriver {
                 }
             }
             for op in &mut graph.ops {
-                let param_ports: HashSet<String> = match &op.kind {
-                    Kind::Task(task) => task
-                        .parameter_schema
-                        .as_ref()
-                        .map(|schema| schema.inputs.values().cloned().collect())
-                        .unwrap_or_default(),
-                    _ => HashSet::new(),
+                let (param_ports, container_task) = match &op.kind {
+                    Kind::Task(task) => (
+                        task.parameter_schema
+                            .as_ref()
+                            .map(|schema| schema.inputs.values().cloned().collect())
+                            .unwrap_or_default(),
+                        task.replaces_entrypoint,
+                    ),
+                    _ => (HashSet::new(), false),
                 };
                 for port in &mut op.inputs {
-                    if !param_ports.contains(&port.name)
-                        && inputs::holds_files(&port.r#type, &types)
-                        && let Some(default) = port.default.as_mut()
-                    {
+                    let allow = !param_ports.contains(&port.name)
+                        && match container_task {
+                            true => inputs::has_file_type(&port.r#type, &types),
+                            false => inputs::holds_files(&port.r#type, &types),
+                        };
+                    if allow && let Some(default) = port.default.as_mut() {
                         inputs::absolute(default, &base);
                         inputs::filled(default, launch.simulated);
                     }
                 }
             }
         }
-        for default in settings.secret_inputs.0.values_mut() {
-            inputs::absolute(default, &base);
-            inputs::filled(default, launch.simulated);
+        let entry_ports: HashMap<&str, &wir::Port> = document
+            .graphs
+            .iter()
+            .find(|graph| graph.name == document.entry)
+            .map(|graph| {
+                graph
+                    .inputs
+                    .iter()
+                    .map(|port| (port.name.as_str(), port))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (name, default) in &mut settings.secret_inputs.0 {
+            let allow = !data_only.contains(name)
+                && entry_ports
+                    .get(name.as_str())
+                    .is_some_and(|port| inputs::holds_files(&port.r#type, &types));
+            if allow {
+                inputs::absolute(default, &base);
+                inputs::filled(default, launch.simulated);
+            }
         }
         let mut progress =
             Progress::new(plan(&document, &settings.adapters)?, document.types.clone());
@@ -1522,7 +1545,7 @@ impl Driver for WirDriver {
             None => inputs::file(&self.launch)?,
         };
         let (secret, types) = (&self.settings.secret_inputs, &self.document.types);
-        let data_only = parameter_only_inputs(&self.document);
+        let data_only = data_only_inputs(&self.document);
         let (mut values, omitted) = inputs::read(
             (&self.launch, file),
             secret,
@@ -1901,15 +1924,25 @@ impl WirDriver {
     fn shown(&self, file: Option<Json>) -> Result<Inputs, DriverError> {
         let ports = self.given_ports();
         let defs = &self.document.types;
-        let given = inputs::given((&self.launch, file), &ports, defs)?;
+        let data_only = data_only_inputs(&self.document);
+        let given = inputs::given((&self.launch, file), (&ports, &data_only), defs)?;
         let secret = &self.settings.secret_inputs.0;
         let values: Map<String, Json> = (given.into_iter())
             .filter(|(name, _)| !secret.contains_key(name))
-            .map(|(name, value)| (name, crate::schema::plain(value)))
+            .map(|(name, value)| {
+                let port = ports.iter().find(|port| port.name == name);
+                let keep_raw = data_only.contains(&name)
+                    || port.is_some_and(|port| !inputs::holds_files(&port.r#type, defs));
+                let shown = match keep_raw {
+                    true => value,
+                    false => crate::schema::plain(value),
+                };
+                (name, shown)
+            })
             .collect();
         let title = &self.document.entry;
         let annotations = &self.settings.annotations;
-        let mut schema = crate::schema::inputs(title, &ports, defs, annotations);
+        let mut schema = crate::schema::inputs(title, &ports, defs, annotations, &data_only);
         if let Some(Json::Array(required)) = schema.get_mut("required") {
             required.retain(|name| name.as_str().is_none_or(|name| !secret.contains_key(name)));
         }

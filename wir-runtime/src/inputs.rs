@@ -20,10 +20,28 @@ pub(crate) fn holds_files(r#type: &Type, defs: &[TypeDef]) -> bool {
         Some(Type::File(_) | Type::Directory | Type::Dynamic) => true,
         Some(Type::Optional(inner)) => holds_files(inner, defs),
         Some(Type::Array(array)) => holds_files(&array.items, defs),
+        Some(Type::Map(map)) => holds_files(&map.value, defs),
         Some(Type::Union(members) | Type::Tuple(members)) => {
             members.iter().any(|member| holds_files(member, defs))
         }
         Some(Type::Record(fields)) => fields.iter().any(|field| holds_files(&field.r#type, defs)),
+        _ => false,
+    }
+}
+
+/// Whether a type explicitly declares a File or Directory (excluding generic `dynamic`).
+pub(crate) fn has_file_type(r#type: &Type, defs: &[TypeDef]) -> bool {
+    match resolve(r#type, defs) {
+        Some(Type::File(_) | Type::Directory) => true,
+        Some(Type::Optional(inner)) => has_file_type(inner, defs),
+        Some(Type::Array(array)) => has_file_type(&array.items, defs),
+        Some(Type::Map(map)) => has_file_type(&map.value, defs),
+        Some(Type::Union(members) | Type::Tuple(members)) => {
+            members.iter().any(|member| has_file_type(member, defs))
+        }
+        Some(Type::Record(fields)) => fields
+            .iter()
+            .any(|field| has_file_type(&field.r#type, defs)),
         _ => false,
     }
 }
@@ -195,15 +213,23 @@ pub fn read(
 /// them, with relative locations made absolute; an input without a value is left out.
 pub fn given(
     (launch, file): (&Launch, Option<Json>),
-    ports: &[Port],
+    (ports, data_only): (&[Port], &HashSet<String>),
     defs: &[TypeDef],
 ) -> Result<Map<String, Json>, DriverError> {
     let mut values = Map::new();
     if let (Some(path), Some(mut json)) = (&launch.inputs, file) {
         named(&mut json, ports, defs);
         let base = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-        absolute(&mut json, base.parent().unwrap_or(Path::new("/")));
-        if let Json::Object(object) = json {
+        let folder = base.parent().unwrap_or(Path::new("/"));
+        if let Json::Object(mut object) = json {
+            for port in ports {
+                if !data_only.contains(&port.name)
+                    && holds_files(&port.r#type, defs)
+                    && let Some(value) = object.get_mut(&port.name)
+                {
+                    absolute(value, folder);
+                }
+            }
             values = object;
         }
     }

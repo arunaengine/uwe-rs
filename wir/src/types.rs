@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Type {
+    Null,
     Bool,
     Int,
     Float,
@@ -109,6 +110,7 @@ impl Type {
         };
         match (target, source) {
             (Type::Dynamic, _) | (_, Type::Dynamic) => true,
+            (Type::Optional(_), Type::Null) => true,
             (Type::Optional(want), Type::Optional(found)) => want.accepts(found, defs),
             (Type::Optional(want), found) => want.accepts(found, defs),
             (_, Type::Union(members)) => members.iter().all(|item| target.accepts(item, defs)),
@@ -139,7 +141,7 @@ impl Type {
     /// Whether a null value or an unconnected input fits this type.
     pub fn is_optional(&self, defs: &[TypeDef]) -> bool {
         match resolve(self, defs) {
-            Some(Type::Optional(_) | Type::Dynamic) => true,
+            Some(Type::Null | Type::Optional(_) | Type::Dynamic) => true,
             Some(Type::Union(members)) => members.iter().any(|item| item.is_optional(defs)),
             _ => false,
         }

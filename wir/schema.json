@@ -47,7 +47,7 @@
     },
     "type": {
       "oneOf": [
-        { "enum": ["bool", "int", "float", "string", "directory", "dynamic"] },
+        { "enum": ["null", "bool", "int", "float", "string", "directory", "dynamic"] },
         { "$ref": "#/$defs/file_type" },
         {
           "type": "object",

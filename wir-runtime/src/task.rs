@@ -61,13 +61,25 @@ pub fn build(
     }
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
     let mut staging = Staging::default();
+    let may_stage = |input: &str| {
+        !param_ports.contains(input)
+            && match op.inputs.iter().find(|port| port.name == input) {
+                Some(port) if spec.replaces_entrypoint => {
+                    crate::inputs::has_file_type(&port.r#type, &[])
+                }
+                Some(port) => holds_files(&port.r#type),
+                None => true,
+            }
+    };
     if let Some(folder) = &spec.staging {
         let names: Vec<&String> = match &spec.staged {
             None => op.inputs.iter().map(|port| &port.name).collect(),
             Some(names) => names.iter().collect(),
         };
         for name in names {
-            staging.job(bound.get(name).unwrap_or(&Json::Null), folder);
+            if may_stage(name) {
+                staging.job(bound.get(name).unwrap_or(&Json::Null), folder);
+            }
         }
     }
     for staged in &spec.files {
@@ -97,13 +109,7 @@ pub fn build(
                     .copied()
                     .or_else(|| bound.get(input))
                     .unwrap_or(&Json::Null);
-                let stage = !param_ports.contains(input.as_str())
-                    && match op.inputs.iter().find(|port| port.name == *input) {
-                        Some(port) if spec.replaces_entrypoint => has_file_type(&port.r#type),
-                        Some(port) => holds_files(&port.r#type),
-                        None => true,
-                    };
-                let texts = match stage {
+                let texts = match may_stage(input) {
                     true => staging.texts(value, &format!("inputs/{input}")),
                     false => plain_texts(value),
                 };
@@ -1361,24 +1367,13 @@ fn plain_texts(value: &Json) -> Vec<String> {
     }
 }
 
-/// Whether a type explicitly declares a File or Directory (excluding generic `dynamic`).
-fn has_file_type(r#type: &Type) -> bool {
-    match r#type {
-        Type::File(_) | Type::Directory => true,
-        Type::Optional(inner) => has_file_type(inner),
-        Type::Array(array) => has_file_type(&array.items),
-        Type::Union(members) | Type::Tuple(members) => members.iter().any(has_file_type),
-        Type::Record(fields) => fields.iter().any(|field| has_file_type(&field.r#type)),
-        _ => false,
-    }
-}
-
 /// Whether a type may hold Files or Directories; a named type counts.
 fn holds_files(r#type: &Type) -> bool {
     match r#type {
         Type::File(_) | Type::Directory | Type::Dynamic | Type::Named(_) => true,
         Type::Optional(inner) => holds_files(inner),
         Type::Array(array) => holds_files(&array.items),
+        Type::Map(map) => holds_files(&map.value),
         Type::Union(members) | Type::Tuple(members) => members.iter().any(holds_files),
         Type::Record(fields) => fields.iter().any(|field| holds_files(&field.r#type)),
         _ => false,
@@ -1861,6 +1856,7 @@ mod tests {
             (&settings, true),
         )
         .expect("explicit null constant passes required nullable schema");
+
         let nested_outcome = Outcome {
             files: vec![OutputFile {
                 path: "b.txt".into(),
@@ -1883,6 +1879,50 @@ mod tests {
         let (nested_values, _) =
             capture(&spec, &op.outputs, nested_ended, &[]).expect("matches nested brace");
         assert_eq!(nested_values["out"]["location"], "/tmp/b.txt");
+
+        // Bulk `staging` skips declared parameter ports even when values are file-shaped objects.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into()), Argument::input("cfg")],
+                staging: Some("/stage".into()),
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({"type": "object", "properties": {"cfg": {"type": "object"}}}),
+                    inputs: std::collections::BTreeMap::from([("cfg".into(), "cfg".into())]),
+                    constants: std::collections::BTreeMap::new(),
+                }),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "cfg".into(),
+                r#type: Type::Map(wir::MapType {
+                    key: wir::KeyType::String,
+                    value: Box::new(Type::Dynamic),
+                }),
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let staged_task = build(
+            TaskId(10),
+            ("step", "step"),
+            &op,
+            &spec,
+            (
+                &Map::from_iter([(
+                    "cfg".into(),
+                    json!({"class": "File", "location": "/etc/passwd"}),
+                )]),
+                &none,
+            ),
+            (&settings, true),
+        )
+        .expect("builds without staging param");
+        assert!(
+            staged_task.inputs.is_empty(),
+            "bulk staging must skip parameter ports: {:?}",
+            staged_task.inputs
+        );
     }
 
     #[test]

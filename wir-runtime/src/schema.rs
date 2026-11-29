@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value as Json, json};
 use wir::{Port, Type, TypeDef, resolve};
@@ -20,13 +20,19 @@ pub(crate) fn inputs(
     ports: &[Port],
     defs: &[TypeDef],
     annotations: &BTreeMap<String, Map<String, Json>>,
+    data_only: &HashSet<String>,
 ) -> Json {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for port in ports {
         let mut schema = type_schema(&port.r#type, defs, true, 0);
         if let Some(default) = &port.default {
-            schema["default"] = plain(default.clone());
+            let keep_raw =
+                data_only.contains(&port.name) || !crate::inputs::holds_files(&port.r#type, defs);
+            schema["default"] = match keep_raw {
+                true => default.clone(),
+                false => plain(default.clone()),
+            };
         } else if !port.r#type.is_optional(defs) {
             required.push(Json::String(port.name.clone()));
         }
@@ -108,6 +114,7 @@ fn type_schema(r#type: &Type, defs: &[TypeDef], input: bool, depth: usize) -> Js
         return json!({});
     };
     match resolved {
+        Type::Null => json!({"type": "null"}),
         Type::Bool => json!({"type": "boolean"}),
         Type::Int => json!({"type": "integer"}),
         Type::Float => json!({"type": "number"}),
@@ -171,7 +178,7 @@ mod tests {
         .expect("ports");
         let keywords = Map::from_iter([("description".to_owned(), json!("Lines to keep"))]);
         let annotations = BTreeMap::from([("lines".to_owned(), keywords)]);
-        let schema = inputs("main", &ports, &[], &annotations);
+        let schema = inputs("main", &ports, &[], &annotations, &HashSet::new());
         assert_eq!(schema["required"], json!(["reads", "mode"]));
         let reads = &schema["properties"]["reads"]["items"];
         assert_eq!(
@@ -208,7 +215,7 @@ mod tests {
             {"name": "pair", "type": {"tuple": [{"file": {}}, "directory"]}},
             {"name": "more", "type": {"map": {"key": "string", "value": {"file": {}}}}}]}}]))
             .expect("ports");
-        let schema = inputs("main", &ports, &[], &BTreeMap::new());
+        let schema = inputs("main", &ports, &[], &BTreeMap::new(), &HashSet::new());
         let sample = &schema["properties"]["sample"];
         assert_eq!(sample["additionalProperties"], false);
         let mut value = json!({"sample": {"reads": "a.fq", "pair": ["b.fq", "c"],

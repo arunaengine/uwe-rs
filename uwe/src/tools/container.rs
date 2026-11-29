@@ -18,8 +18,7 @@ use wir::{
 
 use super::composed::ComposedWorkflow;
 use super::lowering::{
-    EDAM, array, input_accepts_null, input_wir_type, json_type, name, port_type, set_format,
-    task_value_type,
+    EDAM, array, input_wir_type, json_type, name, port_type, set_format, task_value_type,
 };
 use super::validate::{
     inside_glob, resolve_image, validate_bindings, validate_parameters, validate_streams,
@@ -240,11 +239,14 @@ fn collect_inputs(
         if !seen_inputs.insert(port.name.as_str()) {
             return Err(format!("duplicate input port {}", port.name));
         }
-        let default = port
-            .default
-            .as_ref()
-            .filter(|value| !value.is_null())
-            .map(|value| resolve_default(value, origin));
+        let default =
+            port.default
+                .as_ref()
+                .filter(|value| !value.is_null())
+                .map(|value| match port.kind {
+                    PortKind::File | PortKind::Directory => resolve_default(value, origin),
+                    PortKind::Value(_) => value.clone(),
+                });
         let base = input_port_type(port.kind, port.cardinality);
         if fed.contains(port.name.as_str()) {
             let (r#type, port_default) = match verdict.over.contains(&port.name) {
@@ -288,8 +290,7 @@ fn collect_inputs(
             if let Some(fallback) = values.get(&end.port).cloned().or(schema_default) {
                 collected.constants.insert(end.port.clone(), fallback);
             }
-            let required = !input_accepts_null(input);
-            let r#type = input_wir_type(input, required);
+            let r#type = input_wir_type(input);
             collected.register(&end.port, r#type, None, true)?;
         }
     }

@@ -110,10 +110,10 @@ impl Type {
         };
         match (target, source) {
             (Type::Dynamic, _) | (_, Type::Dynamic) => true,
-            (Type::Optional(_), Type::Null) => true,
-            (Type::Optional(want), Type::Optional(found)) => want.accepts(found, defs),
-            (Type::Optional(want), found) => want.accepts(found, defs),
             (_, Type::Union(members)) => members.iter().all(|item| target.accepts(item, defs)),
+            (Type::Optional(_), Type::Null) => true,
+            (Type::Optional(_), Type::Optional(found)) => target.accepts(found, defs),
+            (Type::Optional(want), found) => want.accepts(found, defs),
             (Type::Union(members), found) => members.iter().any(|item| item.accepts(found, defs)),
             (Type::Float, Type::Int) | (Type::String, Type::Enum(_)) => true,
             (Type::Enum(want), Type::Enum(found)) => found.iter().all(|item| want.contains(item)),
@@ -138,10 +138,10 @@ impl Type {
         }
     }
 
-    /// Whether a null value or an unconnected input fits this type.
+    /// Whether an unconnected or omitted input fits this type.
     pub fn is_optional(&self, defs: &[TypeDef]) -> bool {
         match resolve(self, defs) {
-            Some(Type::Null | Type::Optional(_) | Type::Dynamic) => true,
+            Some(Type::Optional(_) | Type::Dynamic) => true,
             Some(Type::Union(members)) => members.iter().any(|item| item.is_optional(defs)),
             _ => false,
         }
@@ -241,6 +241,15 @@ mod tests {
         assert!(optional.accepts(&Type::Int, &[]));
         assert!(!Type::Int.accepts(&optional, &[]));
         assert!(optional.is_optional(&[]));
+        assert!(!Type::Null.is_optional(&[]));
+        let opt_null = Type::Optional(Box::new(Type::Null));
+        assert!(opt_null.is_optional(&[]));
+        assert!(optional.accepts(&Type::Null, &[]));
+        assert!(optional.accepts(&opt_null, &[]));
+        assert!(!Type::Null.accepts(&opt_null, &[]));
+        let req_nullable = Type::Union(vec![Type::Int, Type::Null]);
+        assert!(!req_nullable.is_optional(&[]));
+        assert!(optional.accepts(&req_nullable, &[]));
     }
 
     #[test]

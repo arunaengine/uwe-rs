@@ -2320,25 +2320,41 @@ outputs:
         "string must fail workflow type: null even when tool allows string|null"
     );
 
-    // Static JSON integer above i64::MAX fails lowering cleanly instead of rounding through f64.
-    let overflow_json = json!({
-        "uwe_version": "1",
-        "name": "big_int",
-        "steps": {
-            "run": {
-                "tool": "guard",
-                "version": "1",
-                "parameters": {"threads": 9_223_372_036_854_775_809_u64}
-            }
-        },
-        "outputs": {"out": "run/out"}
-    });
-    let mut big_wf = composed::from_json(&overflow_json).expect("parses");
+    // Static YAML integer above i64::MAX fails via normal `.uwe.yaml` parsing instead of rounding.
+    let overflow_yaml = "\
+uwe_version: \"1\"
+name: big_int
+steps:
+  run:
+    tool: guard
+    version: \"1\"
+    parameters:
+      threads: 9223372036854775809
+outputs:
+  out: run/out
+";
+    let mut big_wf = composed::parse(overflow_yaml).expect("parses yaml with exact u64");
     big_wf.resolve(&mut library, None).expect("resolves");
     let overflow = lower(&big_wf, &library, (root, &root.join("generated")));
     assert!(
         overflow.is_err(),
-        "integer above i64::MAX must fail lowering: {overflow:?}"
+        "YAML integer above i64::MAX must fail lowering: {overflow:?}"
+    );
+    let neg_overflow = "\
+uwe_version: \"1\"
+name: neg_int
+steps:
+  run:
+    tool: guard
+    version: \"1\"
+    parameters:
+      threads: -9223372036854775809
+outputs:
+  out: run/out
+";
+    assert!(
+        composed::parse(neg_overflow).is_err(),
+        "negative integer below i64::MIN must fail YAML parsing"
     );
 
     // Map<String, File> keeps relative path normalization (`path` -> `location`).
@@ -2383,4 +2399,203 @@ outputs:
     execute("map_run", &mut map_driver, &mut map_sim)
         .into_result()
         .expect("Map<String, File> relative path normalizes and runs");
+}
+
+#[test]
+fn preserves_object_defaults() {
+    use uwe::tools::composed;
+    use uwe::tools::lowering::lower;
+    use wir_runtime::{Settings, WirDriver};
+    use workflow_graph::{Driver, Launch, Simulator, execute};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let tools_dir = root.join("tools");
+    std::fs::create_dir_all(&tools_dir).expect("tools dir");
+    std::fs::write(tools_dir.join("ref.txt"), "ref").expect("writes ref");
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "objdef",
+        "version": "1",
+        "title": "Object default guard",
+        "source": {"kind": "container", "address": "oci://objdef", "revision": "1"},
+        "image": {"name": "alpine:3.20"},
+        "command": {
+            "base": ["run"],
+            "bindings": {
+                "marker": {"prefix": "--mark", "position": 3},
+                "choice": {"prefix": "--choice", "position": 4},
+                "opt_null": {"prefix": "--opt", "position": 5}
+            }
+        },
+        "inputs": [
+            {
+                "name": "cfg",
+                "kind": {"value": "object"},
+                "required": false,
+                "default": {"class": "File", "path": "sample.txt"},
+                "binding": {"prefix": "--cfg", "position": 1}
+            },
+            {
+                "name": "ref_file",
+                "kind": "file",
+                "required": false,
+                "default": {"class": "File", "path": "ref.txt"},
+                "binding": {"prefix": "--ref", "position": 2}
+            }
+        ],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "marker": {"type": ["string", "null"]},
+                "choice": {"type": ["integer", "null"]},
+                "opt_null": {"type": ["string", "null"]}
+            }
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    }))
+    .expect("definition");
+    let mut library = ToolLibrary::new();
+    library.add(definition, Some(tools_dir.join("objdef.tool.json")));
+
+    // Required null-only and required nullable inputs reject omission at preflight and runtime.
+    let workflow_yaml = "\
+uwe_version: \"1\"
+name: null_req
+inputs:
+  marker:
+    type: \"null\"
+    required: true
+  choice:
+    type: [integer, \"null\"]
+    required: true
+  opt_null:
+    type: \"null\"
+steps:
+  run:
+    tool: objdef
+    version: \"1\"
+    in:
+      marker: marker
+      choice: choice
+      opt_null: opt_null
+outputs:
+  out: run/out
+";
+    let mut wf = composed::parse(workflow_yaml).expect("parses workflow");
+    wf.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&wf, &library, (root, &root.join("generated"))).expect("lowers");
+    let task_op = lowered
+        .document
+        .graphs
+        .iter()
+        .find(|g| g.name == lowered.document.entry)
+        .expect("entry")
+        .ops
+        .iter()
+        .find(|o| o.path == "run")
+        .expect("run op");
+    let cfg_port = task_op
+        .inputs
+        .iter()
+        .find(|p| p.name == "cfg")
+        .expect("cfg port");
+    assert_eq!(
+        cfg_port.default,
+        Some(json!({"class": "File", "path": "sample.txt"})),
+        "object input default must not rewrite relative path to absolute location"
+    );
+    let ref_port = task_op
+        .inputs
+        .iter()
+        .find(|p| p.name == "ref_file")
+        .expect("ref port");
+    assert!(
+        ref_port
+            .default
+            .as_ref()
+            .and_then(|v| v.get("location"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|loc| loc.ends_with("ref.txt") && loc.starts_with('/')),
+        "file input default still resolves relative to tool dir: {:?}",
+        ref_port.default
+    );
+
+    let wir_path = root.join("null_req.wir.json");
+    let wir_text = serde_json::to_string_pretty(&lowered.document).expect("serializes");
+    std::fs::write(&wir_path, wir_text).expect("writes wir");
+
+    let check_case = |label: &str, payload: serde_json::Value| {
+        let in_path = root.join(format!("{label}.json"));
+        std::fs::write(&in_path, payload.to_string()).expect("writes inputs");
+        let launch = Launch {
+            target: wir_path.clone(),
+            inputs: Some(in_path),
+            scratch: root.join(format!("scratch-{label}")),
+            output_dir: Some(root.join(format!("out-{label}"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        )
+        .expect("driver");
+        let preflight = driver
+            .inputs()
+            .expect("check_inputs")
+            .expect("inputs schema");
+        let errors = input_schema::validate_json(&preflight, true)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == input_schema::Severity::Error)
+            .count();
+        let mut sim = Simulator::new(root.join(format!("sim-{label}")));
+        let runtime = execute(label, &mut driver, &mut sim).into_result();
+        (preflight.schema, errors, runtime)
+    };
+
+    let (schema, omit_marker_err, omit_marker_run) =
+        check_case("omit-marker", json!({"choice": 1}));
+    assert_eq!(schema["required"], json!(["marker", "choice"]));
+    assert!(
+        omit_marker_err > 0,
+        "preflight must reject missing required null"
+    );
+    assert!(
+        omit_marker_run.is_err(),
+        "runtime must reject missing required null"
+    );
+
+    let (_, omit_choice_err, omit_choice_run) = check_case("omit-choice", json!({"marker": null}));
+    assert!(
+        omit_choice_err > 0,
+        "preflight must reject missing required nullable"
+    );
+    assert!(
+        omit_choice_run.is_err(),
+        "runtime must reject missing required nullable"
+    );
+
+    let (_, ok_err, ok_run) = check_case("valid-nulls", json!({"marker": null, "choice": null}));
+    assert_eq!(
+        ok_err, 0,
+        "explicit nulls pass preflight with opt_null omitted"
+    );
+    assert!(ok_run.is_ok(), "explicit nulls pass runtime: {ok_run:?}");
+
+    let (_, bad_opt_err, bad_opt_run) = check_case(
+        "bad-opt-null",
+        json!({"marker": null, "choice": 1, "opt_null": "nope"}),
+    );
+    assert!(
+        bad_opt_err > 0,
+        "string must fail optional null-only preflight"
+    );
+    assert!(
+        bad_opt_run.is_err(),
+        "string must fail optional null-only runtime"
+    );
 }

@@ -219,10 +219,9 @@ pub fn lower(
             for end in input.to.iter().filter(|end| end.node == node.id) {
                 let parameter = definition.input(&end.port).is_none();
                 if parameter && !values.contains_key(&end.port) {
-                    let required = !input_accepts_null(input);
                     inputs.push(Port {
                         name: name(&end.port),
-                        r#type: input_wir_type(input, required),
+                        r#type: input_wir_type(input),
                         flow: Default::default(),
                         default: None,
                     });
@@ -379,9 +378,7 @@ pub fn lower(
         .collect();
     let mut entry_inputs = Vec::new();
     for input in &workflow.inputs {
-        // Non-null defaults always give a value; nullable or null-default inputs stay optional.
-        let required = !input_accepts_null(input);
-        let mut r#type = input_wir_type(input, required);
+        let mut r#type = input_wir_type(input);
         // A file without a format of its own takes the one format that the input declares.
         if let [format] = input.supply.formats.as_slice() {
             let iri = format!("{EDAM}{}", tool_definition::edam::term_id(format));
@@ -644,20 +641,38 @@ fn schema_type(schema: &Json) -> Option<Type> {
     })
 }
 
-/// Whether a composed input's wir port must permit JSON `null`.
-pub(super) fn input_accepts_null(input: &ComposedInput) -> bool {
+/// Whether an optional composed input's wir port must permit JSON `null`.
+fn input_accepts_null(input: &ComposedInput) -> bool {
     let non_null_default = input.default.as_ref().is_some_and(|value| !value.is_null());
     input.nullable
         || input.default.as_ref().is_some_and(Json::is_null)
         || (!input.required && !non_null_default)
 }
 
-/// Maps a composed workflow input (single-, multi-, or null-type) to its wir port type.
-pub(super) fn input_wir_type(input: &ComposedInput, required: bool) -> Type {
+/// Maps a composed workflow input (single-, multi-, or null-type) to its wir port type,
+/// preserving required presence separately from nullability.
+pub(super) fn input_wir_type(input: &ComposedInput) -> Type {
     let shape = input.supply.shape.cardinality;
+    let must_supply = input.required && input.default.is_none();
     if input.kinds.is_empty() && input.nullable {
-        return Type::Null;
+        return match must_supply {
+            true => Type::Null,
+            false => Type::Optional(Box::new(Type::Null)),
+        };
     }
+    if must_supply && input.nullable {
+        let mut members: Vec<Type> = match input.kinds.is_empty() {
+            true => vec![task_value_type(input.supply.kind, shape, true)],
+            false => input
+                .kinds
+                .iter()
+                .map(|kind| task_value_type(*kind, shape, true))
+                .collect(),
+        };
+        members.push(Type::Null);
+        return Type::Union(members);
+    }
+    let required = !input_accepts_null(input);
     if input.kinds.len() > 1 {
         let members: Vec<Type> = input
             .kinds
@@ -768,7 +783,9 @@ pub(super) fn set_format(r#type: &mut Type, iri: &str) {
         Type::File(file) => file.format = Some(iri.to_owned()),
         Type::Optional(inner) => set_format(inner, iri),
         Type::Array(array) => set_format(&mut array.items, iri),
-        Type::Tuple(items) => items.iter_mut().for_each(|item| set_format(item, iri)),
+        Type::Tuple(items) | Type::Union(items) => {
+            items.iter_mut().for_each(|item| set_format(item, iri));
+        }
         _ => {}
     }
 }

@@ -153,6 +153,9 @@ fn type_schema(r#type: &Type, defs: &[TypeDef], input: bool, depth: usize) -> Js
             schema
         }
         Type::Map(map) => json!({"type": "object", "additionalProperties": inner(&map.value)}),
+        Type::Optional(item) if resolve(item, defs) == Some(&Type::Null) => {
+            json!({"type": "null"})
+        }
         Type::Optional(item) => json!({"anyOf": [inner(item), {"type": "null"}]}),
         Type::Union(members) => json!({"anyOf": members.iter().map(inner).collect::<Vec<_>>()}),
         Type::Enum(symbols) => json!({"type": "string", "enum": symbols}),

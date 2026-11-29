@@ -261,9 +261,22 @@ pub(crate) fn named(json: &mut Json, ports: &[Port], defs: &[TypeDef]) {
     }
 }
 
+fn single_non_null<'a>(members: &'a [Type], defs: &'a [TypeDef]) -> Option<&'a Type> {
+    let mut found = members
+        .iter()
+        .filter(|member| !matches!(resolve(member, defs), Some(Type::Null)));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 fn entries(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
     match (value, resolve(r#type, defs)) {
         (value, Some(Type::Optional(inner))) => entries(value, inner, defs),
+        (value, Some(Type::Union(members))) => {
+            if let Some(inner) = single_non_null(members, defs) {
+                entries(value, inner, defs);
+            }
+        }
         (Json::Array(items), Some(Type::Array(array))) => {
             (items.iter_mut()).for_each(|item| entries(item, &array.items, defs));
         }
@@ -303,6 +316,9 @@ fn entries(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
 fn formatted(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
     match (value, resolve(r#type, defs)) {
         (value, Some(Type::Optional(inner))) => formatted(value, inner, defs),
+        (value, Some(Type::Union(members))) => {
+            (members.iter()).for_each(|member| formatted(value, member, defs));
+        }
         (Json::Array(items), Some(Type::Array(array))) => {
             (items.iter_mut()).for_each(|item| formatted(item, &array.items, defs));
         }
@@ -329,6 +345,9 @@ fn discover(value: &mut Json, r#type: &Type, (defs, access): (&[TypeDef], &Acces
             (items.iter_mut()).for_each(|item| discover(item, &array.items, inner));
         }
         (value, Some(Type::Optional(inner_type))) => discover(value, inner_type, inner),
+        (value, Some(Type::Union(members))) => {
+            (members.iter()).for_each(|member| discover(value, member, inner));
+        }
         (Json::Object(object), Some(Type::Record(fields))) => {
             for field in fields {
                 if let Some(item) = object.get_mut(&field.name) {
@@ -456,6 +475,19 @@ fn parameter(texts: &[&str], r#type: &Type, defs: &[TypeDef]) -> Json {
     let last = texts.last().copied().unwrap_or_default();
     match resolve(r#type, defs) {
         Some(Type::Optional(inner)) => parameter(texts, inner, defs),
+        Some(Type::Union(members)) => {
+            if last == "null"
+                && members
+                    .iter()
+                    .any(|member| matches!(resolve(member, defs), Some(Type::Null)))
+            {
+                Json::Null
+            } else if let Some(inner) = single_non_null(members, defs) {
+                parameter(texts, inner, defs)
+            } else {
+                serde_json::from_str(last).unwrap_or_else(|_| Json::from(last))
+            }
+        }
         Some(Type::Array(array)) => Json::Array(
             (texts.iter())
                 .map(|text| parameter(&[text], &array.items, defs))

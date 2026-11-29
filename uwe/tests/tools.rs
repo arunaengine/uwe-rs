@@ -953,3 +953,457 @@ fn runs_one_tool() {
     assert_ne!(code, 0, "an unknown input");
     assert!(errors.contains("has no input txt"), "{errors}");
 }
+
+#[test]
+fn extracts_command_bindings() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let cwl_path = folder.path().join("sort.cwl");
+    std::fs::write(&cwl_path, SORT).expect("writes sort.cwl");
+    let found = uwe::tools::extract(&cwl_path).expect("extracts CWL tool");
+    let command = found[0].command.as_ref().expect("CWL command extracted");
+    assert_eq!(command.base, ["sort"]);
+    assert_eq!(command.stdout.as_deref(), Some("sorted.txt"));
+    assert_eq!(
+        found[0].inputs[0].binding,
+        Some(tool_definition::InputBinding {
+            position: Some(1),
+            prefix: None,
+            separate: true,
+            separator: None,
+        })
+    );
+    assert_eq!(
+        found[0].outputs[0].capture,
+        Some(tool_definition::OutputCapture::Stdout)
+    );
+}
+
+#[test]
+fn runs_container_tool() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "sorter",
+        "version": "1.0",
+        "title": "Container Sort",
+        "source": {"kind": "container", "address": "oci://debian", "revision": "stable"},
+        "image": {"name": "debian:stable-slim", "digest": digest},
+        "command": {
+            "base": ["sort"],
+            "bindings": {
+                "reverse": {"position": 1, "prefix": "-r"},
+                "threads": {"position": 2, "prefix": "--parallel=", "separate": false},
+                "keys": {"position": 3, "prefix": "-k", "separator": ","}
+            },
+            "stdout": "sorted.txt"
+        },
+        "inputs": [{
+            "name": "text",
+            "kind": "file",
+            "formats": ["format_2330"],
+            "binding": {"position": 10}
+        }],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reverse": {"type": "boolean"},
+                "threads": {"type": "integer", "default": 2},
+                "keys": {"type": "array", "items": {"type": "string"}}
+            }
+        },
+        "outputs": [{
+            "name": "sorted",
+            "kind": "file",
+            "format": {"terms": ["format_2330"]},
+            "capture": "stdout"
+        }],
+        "resources": {"cpus": 2, "memory": 268435456, "time": 120}
+    }))
+    .expect("container tool");
+    let yaml = r#"
+uwe_version: "1"
+name: sort_container
+inputs:
+  text:
+    type: file
+    format: format_2330
+steps:
+  sort:
+    tool: sorter
+    version: "1.0"
+    in:
+      text: text
+    parameters:
+      reverse: true
+      keys: ["1", "2"]
+    extra_args: ["--unique", "--stable"]
+outputs:
+  sorted: sort/sorted
+"#;
+    let mut library = ToolLibrary::new();
+    library.add(definition, None);
+    let mut workflow = composed::parse(yaml).expect("parses");
+    workflow.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
+    wir::verify(&lowered.document).expect("verifies");
+
+    let op = &lowered.document.graphs[0].ops[0];
+    let wir::Kind::Task(task) = &op.kind else {
+        panic!("expected Kind::Task, got {:?}", op.kind);
+    };
+    assert_eq!(
+        task.image.as_deref(),
+        Some(format!("debian:stable-slim@{digest}").as_str())
+    );
+    assert_eq!(
+        task.stdout,
+        Some(wir::FileName::Text("sorted.txt".to_owned()))
+    );
+    assert_eq!(
+        task.command,
+        vec![
+            wir::Argument::Text("sort".into()),
+            wir::Argument::Input {
+                input: "reverse".into(),
+                prefix: Some("-r".into()),
+                separate: true,
+                separator: None,
+                quote: true,
+            },
+            wir::Argument::Input {
+                input: "threads".into(),
+                prefix: Some("--parallel=".into()),
+                separate: false,
+                separator: None,
+                quote: true,
+            },
+            wir::Argument::Input {
+                input: "keys".into(),
+                prefix: Some("-k".into()),
+                separate: true,
+                separator: Some(",".into()),
+                quote: true,
+            },
+            wir::Argument::Input {
+                input: "text".into(),
+                prefix: None,
+                separate: true,
+                separator: None,
+                quote: true,
+            },
+            wir::Argument::Text("--unique".into()),
+            wir::Argument::Text("--stable".into()),
+        ]
+    );
+    assert_eq!(
+        op.attributes.resources.as_ref().and_then(|r| r.cpus),
+        Some(2)
+    );
+    assert_eq!(op.attributes.time, Some(120));
+
+    // Run lowered container task on simulator and verify resolved command argv.
+    std::fs::write(root.join("a.txt"), "b\na\n").expect("writes input");
+    std::fs::write(
+        root.join("inputs.json"),
+        json!({"text": {"class": "File", "location": "a.txt", "format": "http://edamontology.org/format_2330"}})
+            .to_string(),
+    )
+    .expect("writes inputs");
+    std::fs::write(
+        root.join("sort.wir.json"),
+        serde_json::to_string_pretty(&lowered.document).expect("json"),
+    )
+    .expect("writes wir");
+    let launch = Launch {
+        target: root.join("sort.wir.json"),
+        inputs: Some(root.join("inputs.json")),
+        scratch: root.join("scratch"),
+        output_dir: Some(root.join("out")),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut driver = WirDriver::new(
+        &launch,
+        Settings {
+            print: false,
+            ..Settings::default()
+        },
+    )
+    .expect("driver");
+    let mut simulator = Simulator::new(root.join("simulator"));
+    let graph = execute("sort_container", &mut driver, &mut simulator)
+        .into_result()
+        .expect("run succeeds");
+    assert_eq!(graph.nodes.len(), 1);
+    let ran = &graph.nodes[0].task.command;
+    let joined = ran.join(" ");
+    assert!(joined.contains("sort") && joined.contains("-r") && joined.contains("--parallel=2"));
+    assert!(joined.contains("-k") && joined.contains("1,2") && joined.contains("--unique"));
+    assert!(joined.contains("--stable"));
+}
+
+#[test]
+fn scatters_template_tool() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "tagger",
+        "version": "1.0",
+        "title": "Tag Files",
+        "source": {"kind": "container", "address": "oci://tagger", "revision": "1.0"},
+        "image": {"name": "debian:stable-slim"},
+        "command": {
+            "base": ["tag"],
+            "arguments": [
+                {"input": "label"},
+                "-o",
+                "tagged.txt",
+                {"input": "item"}
+            ],
+            "bindings": {
+                "label": {"prefix": "--label"}
+            }
+        },
+        "inputs": [{
+            "name": "item",
+            "kind": "file",
+            "formats": ["format_2330"],
+            "binding": {"prefix": "-i"}
+        }],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string"}
+            }
+        },
+        "outputs": [{
+            "name": "out",
+            "kind": "file",
+            "format": {"terms": ["format_2330"]},
+            "capture": {"glob": "tagged.txt"}
+        }]
+    }))
+    .expect("template tool");
+    let yaml = r#"
+uwe_version: "1"
+name: scatter_tags
+inputs:
+  items:
+    type: file
+    list: true
+    format: format_2330
+steps:
+  tag:
+    tool: tagger
+    version: "1.0"
+    in:
+      item: items
+    parameters:
+      label: demo
+    extra_args: ["--quiet"]
+outputs:
+  tagged: tag/out
+"#;
+    let mut library = ToolLibrary::new();
+    library.add(definition, None);
+    let mut workflow = composed::parse(yaml).expect("parses");
+    workflow.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
+    wir::verify(&lowered.document).expect("verifies");
+    assert!(matches!(
+        lowered.document.graphs[0].ops[0].kind,
+        wir::Kind::Map(_)
+    ));
+    let inner = &lowered.document.graphs[1].ops[0];
+    let wir::Kind::Task(task) = &inner.kind else {
+        panic!("expected inner Kind::Task, got {:?}", inner.kind);
+    };
+    assert_eq!(
+        task.command,
+        vec![
+            wir::Argument::Text("tag".into()),
+            wir::Argument::Input {
+                input: "label".into(),
+                prefix: Some("--label".into()),
+                separate: true,
+                separator: None,
+                quote: true,
+            },
+            wir::Argument::Text("-o".into()),
+            wir::Argument::Text("tagged.txt".into()),
+            wir::Argument::Input {
+                input: "item".into(),
+                prefix: Some("-i".into()),
+                separate: true,
+                separator: None,
+                quote: true,
+            },
+            wir::Argument::Text("--quiet".into()),
+        ]
+    );
+    std::fs::write(root.join("a.txt"), "a\n").expect("writes a");
+    std::fs::write(root.join("b.txt"), "b\n").expect("writes b");
+    let format = "http://edamontology.org/format_2330";
+    std::fs::write(
+        root.join("inputs.json"),
+        json!({"items": [
+            {"class": "File", "location": "a.txt", "format": format},
+            {"class": "File", "location": "b.txt", "format": format}
+        ]})
+        .to_string(),
+    )
+    .expect("writes inputs");
+    std::fs::write(
+        root.join("scatter.wir.json"),
+        serde_json::to_string_pretty(&lowered.document).expect("json"),
+    )
+    .expect("writes wir");
+    let launch = Launch {
+        target: root.join("scatter.wir.json"),
+        inputs: Some(root.join("inputs.json")),
+        scratch: root.join("scratch"),
+        output_dir: Some(root.join("out")),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut driver = WirDriver::new(
+        &launch,
+        Settings {
+            print: false,
+            ..Settings::default()
+        },
+    )
+    .expect("driver");
+    let mut simulator = Simulator::new(root.join("simulator"));
+    let graph = execute("scatter_tags", &mut driver, &mut simulator)
+        .into_result()
+        .expect("run succeeds");
+    assert_eq!(graph.nodes.len(), 2, "one container task per input file");
+}
+
+#[test]
+fn refuses_invalid_container() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let check_err = |def_json: Json, step_yaml: &str, expected: &str| {
+        let definition: tool_definition::Definition =
+            serde_json::from_value(def_json).expect("valid definition");
+        let mut library = ToolLibrary::new();
+        library.add(definition, None);
+        let mut workflow = composed::parse(step_yaml).expect("valid yaml");
+        workflow.resolve(&mut library, None).expect("resolves");
+        let error = lower(&workflow, &library, (root, &root.join("generated")))
+            .expect_err("must refuse")
+            .to_string();
+        assert!(
+            error.contains(expected),
+            "expected `{expected}` in `{error}`"
+        );
+    };
+    let plain_yaml = "uwe_version: \"1\"\nname: t\ninputs:\n  f: {type: file}\nsteps:\n  s:\n    tool: t\n    in: {f: f}\n";
+
+    // Container tool without command.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "inputs": [{"name": "f", "kind": "file"}],
+            "outputs": [{"name": "o", "kind": "file"}]
+        }),
+        plain_yaml,
+        "has no command",
+    );
+    // Container tool without image.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "names no image",
+    );
+    // Conflicting digest.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian@sha256:1111", "digest": "sha256:2222"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "conflicts with digest",
+    );
+    // Unbound supplied parameter (no silent drop).
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "parameters": {"type": "object", "properties": {"threads": {"type": "integer"}}},
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        "uwe_version: \"1\"\nname: t\ninputs:\n  f: {type: file}\nsteps:\n  s:\n    tool: t\n    in: {f: f}\n    parameters: {threads: 4}\n",
+        "no command line binding",
+    );
+    // Unknown input in command.arguments.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"], "arguments": [{"input": "missing"}]},
+            "inputs": [{"name": "f", "kind": "file"}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "unknown input or parameter missing",
+    );
+    // Output glob escaping working directory.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": {"glob": "../escape.txt"}}]
+        }),
+        plain_yaml,
+        "stay inside the working folder",
+    );
+    // Missing output capture.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file"}]
+        }),
+        plain_yaml,
+        "has no capture",
+    );
+    // Value output on container tool.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": {"value": "string"}, "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "must be a file or directory",
+    );
+}

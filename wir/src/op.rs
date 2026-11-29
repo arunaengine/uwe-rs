@@ -135,6 +135,12 @@ pub struct Task {
     /// and input values that are not quoted, like CWL `ShellCommandRequirement`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell: bool,
+    /// Whether `command` replaces the image entrypoint instead of passing arguments to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaces_entrypoint: bool,
+    /// Parameter JSON Schema validated against bound task inputs before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_schema: Option<ParameterSchema>,
     /// How each output is read once the command has ended. Every output has one capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<Capture>,
@@ -193,6 +199,17 @@ pub struct Task {
     pub accept: Option<Closure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<Retry>,
+}
+
+/// Parameter JSON Schema, bound parameter input ports, and static parameter constants.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterSchema {
+    pub schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constants: BTreeMap<String, serde_json::Value>,
 }
 
 /// When an attempt that is not accepted runs again, and how each attempt changes the task.
@@ -287,6 +304,10 @@ pub enum Argument {
         /// In a shell command, whether the words of the value and prefix are quoted.
         #[serde(default = "separate", skip_serializing_if = "Clone::clone")]
         quote: bool,
+        /// When `separator` is absent on an array, whether `prefix` and `separate` apply to
+        /// each item rather than emitting `prefix` once before the items.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        each: bool,
     },
     /// Text that a shell command holds as it is, unquoted; otherwise like text.
     Raw {
@@ -332,6 +353,7 @@ impl Argument {
             separate: true,
             separator: None,
             quote: true,
+            each: false,
         }
     }
 }

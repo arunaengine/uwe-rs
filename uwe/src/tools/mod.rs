@@ -6,12 +6,14 @@
 mod argo;
 pub(crate) mod command;
 pub mod composed;
+mod container;
 mod cwl;
 pub mod galaxy;
 pub mod library;
 pub mod lowering;
 mod nextflow;
 mod snakemake;
+mod validate;
 mod wdl;
 
 use std::collections::BTreeMap;

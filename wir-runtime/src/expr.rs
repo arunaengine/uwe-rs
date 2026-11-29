@@ -134,6 +134,7 @@ fn listed(value: &mut Value) {
 /// two items, the first member of a union, and files that do not exist.
 pub(crate) fn placeholder(r#type: &Type, name: &str, defs: &[TypeDef]) -> Json {
     match resolve(r#type, defs) {
+        Some(Type::Null) => Json::Null,
         Some(Type::Bool) => Json::Bool(false),
         Some(Type::Int) => Json::from(1),
         Some(Type::Float) => Json::from(1.0),

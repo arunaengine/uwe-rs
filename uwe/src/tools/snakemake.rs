@@ -94,6 +94,7 @@ fn definition(rule: &Rule, text: &str, source: tool_definition::Source) -> Defin
                         examples: Vec::new(),
                         conditions: Vec::new(),
                         active_when: None,
+                        binding: None,
                     });
                 }
             }
@@ -179,6 +180,7 @@ fn definition(rule: &Rule, text: &str, source: tool_definition::Source) -> Defin
         description,
         source: Some(source),
         image,
+        command: None,
         license: None,
         authors: Vec::new(),
         citations: Vec::new(),
@@ -212,6 +214,7 @@ fn output_port(
         created_when: None,
         optional: false,
         schema: Json::Null,
+        capture: None,
     }
 }
 

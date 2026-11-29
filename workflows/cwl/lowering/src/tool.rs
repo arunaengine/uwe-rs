@@ -302,9 +302,11 @@ pub fn lower(
         if let Some(binding) = &input.binding {
             let key = vec![Key::Number(position(binding)?), Key::Name(name.clone())];
             let resolved = crate::types::resolve(&input.value_type, &named);
-            // CWL evaluates the valueFrom of an input that is not null over staged paths.
-            let evaluated = (binding.value_from.as_ref())
-                .filter(|code| paths(code) || matches!(resolved, Cwl::Union(_)));
+            // CWL evaluates the valueFrom of an input that is not null over staged paths; a
+            // prefixed valueFrom also needs runner evaluation to keep its prefix on `[]`.
+            let evaluated = (binding.value_from.as_ref()).filter(|code| {
+                paths(code) || matches!(resolved, Cwl::Union(_)) || binding.prefix.is_some()
+            });
             if let Some(code) = evaluated {
                 let word = Argument::Code {
                     code: runner_of(code)?,
@@ -451,6 +453,7 @@ fn bound(
         separate: binding.separate,
         separator: separator.cloned(),
         quote: true,
+        each: false,
     };
     if binding.value_from.is_some() {
         // CWL binds no input that is null, where an expr of its valueFrom still runs.
@@ -669,6 +672,7 @@ fn unquoted(word: Argument) -> Argument {
             prefix,
             separate,
             separator,
+            each,
             ..
         } => Argument::Input {
             input,
@@ -676,6 +680,7 @@ fn unquoted(word: Argument) -> Argument {
             separate,
             separator,
             quote: false,
+            each,
         },
         Argument::Code {
             code,

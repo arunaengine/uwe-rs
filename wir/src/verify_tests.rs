@@ -624,3 +624,29 @@ fn flatten_checked() {
     let (_, problem) = only(document);
     assert!(matches!(problem, Problem::Mismatch { port, .. } if port == "input in"));
 }
+
+#[test]
+fn catches_stream_collisions() {
+    let mut document = base();
+    document["graphs"][0]["ops"][1] = json!({
+        "path": "run",
+        "kind": {
+            "task": {
+                "command": ["echo", "hi"],
+                "stderr": "./out.stdout",
+                "captures": [{"output": "out", "from": "stdout"}]
+            }
+        },
+        "inputs": [],
+        "outputs": [{"name": "out", "type": {"file": {}}}]
+    });
+    document["graphs"][0]["edges"] = json!([edge((Some("run"), "out"), (None, "top"))]);
+    let found = problems(document);
+    assert!(
+        found.iter().any(|item| matches!(
+            &item.problem,
+            Problem::Shape(kind, _) if kind == "task streams"
+        )),
+        "{found:?}"
+    );
+}

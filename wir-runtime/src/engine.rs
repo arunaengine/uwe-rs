@@ -93,7 +93,13 @@ pub fn begin(
         }
         Kind::Map(map) => {
             match plan::items(&map, bound) {
-                Ok(rounds) => {
+                Ok(mut rounds) => {
+                    rounds.omitted = progress
+                        .omitted(at)
+                        .iter()
+                        .filter(|port| !map.over.contains(*port))
+                        .cloned()
+                        .collect();
                     let start = progress.plan.nodes.len();
                     let shape = rounds.shape.clone();
                     plan::rounds(

@@ -175,7 +175,7 @@ impl TaskSpec {
             }
         }
         for output in &self.outputs {
-            check_path(&output.pattern)?;
+            check_output_pattern(&output.pattern)?;
         }
         if let Some(manifest) = &self.output_manifest {
             check_path(manifest)?;
@@ -285,14 +285,80 @@ impl TaskSpec {
     }
 }
 
+/// Maximum brace-expanded output branches accepted by task validation.
+const MAX_OUTPUT_BRANCHES: usize = 256;
+
 /// A relative path must stay inside the work directory, whatever the executor mounts it as.
 /// An absolute path names a place inside the container other than its root.
 fn check_path(path: &str) -> Result<(), SpecError> {
     let escapes = path.split('/').any(|part| part == "..");
-    if path.trim_matches('/').is_empty() || escapes || path.contains('\0') {
+    if path.trim_matches('/').is_empty() || escapes || path.contains(['\0', '\n', '\r']) {
         return Err(SpecError::Path(path.to_owned()));
     }
     Ok(())
+}
+
+/// Validates an output glob pattern and every branch produced by shell brace expansion.
+fn check_output_pattern(pattern: &str) -> Result<(), SpecError> {
+    check_path(pattern)?;
+    let is_absolute = pattern.starts_with('/');
+    let branches = expand_braces(pattern.trim_end_matches('/'), MAX_OUTPUT_BRANCHES)
+        .ok_or_else(|| SpecError::Path(pattern.to_owned()))?;
+    for branch in branches {
+        check_path(&branch)?;
+        if !is_absolute && branch.starts_with('/') {
+            return Err(SpecError::Path(branch));
+        }
+    }
+    Ok(())
+}
+
+/// Expands `{a,b}` brace groups up to `limit` branches; `None` if expansion exceeds `limit`.
+fn expand_braces(pattern: &str, limit: usize) -> Option<Vec<String>> {
+    let mut start = 0;
+    while let Some(offset) = pattern[start..].find('{') {
+        let open = start + offset;
+        if let Some((close, choices)) = brace_group(pattern, open) {
+            let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
+            let mut results = Vec::new();
+            for choice in choices {
+                let remaining = limit.checked_sub(results.len())?;
+                if remaining == 0 {
+                    return None;
+                }
+                let expanded = expand_braces(&format!("{head}{choice}{tail}"), remaining)?;
+                results.extend(expanded);
+            }
+            return Some(results);
+        }
+        start = open + 1;
+    }
+    (limit > 0).then(|| vec![pattern.to_owned()])
+}
+
+fn brace_group(pattern: &str, open: usize) -> Option<(usize, Vec<&str>)> {
+    let mut depth = 0;
+    let mut choices = Vec::new();
+    let mut from = open + 1;
+    for (offset, character) in pattern[open..].char_indices() {
+        let index = open + offset;
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    choices.push(&pattern[from..index]);
+                    return (choices.len() > 1).then_some((index, choices));
+                }
+            }
+            ',' if depth == 1 => {
+                choices.push(&pattern[from..index]);
+                from = index + 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn check_environment(environment: &BTreeMap<String, EnvironmentValue>) -> Result<(), SpecError> {

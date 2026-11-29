@@ -3,14 +3,18 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use cwl_parser::model::{Class, Dynamic, Expression, Part, RequirementClass, Type, short_name};
+use cwl_parser::model::{
+    Argument, Class, CommandLineBinding, CommandLineTool, Dynamic, Expression, Part,
+    RequirementClass, Type, short_name,
+};
 use serde_json::{Map, Value as Json, json};
 use tool_definition::edam::term_id;
 use tool_definition::{
-    Cardinality, Condition, Curation, Definition, Image, InputPort, OutputFormat, OutputPort,
-    PortKind, Resources, SourceKind, ValueType,
+    Cardinality, Command, CommandPart, Condition, Curation, Definition, Image, InputBinding,
+    InputPort, OutputCapture, OutputFormat, OutputPort, PortKind, Resources, SourceKind, ValueType,
 };
 
 /// The definition of the CommandLineTool in the file, or of each CommandLineTool of a packed
@@ -59,15 +63,12 @@ fn definition(
     }
     let document = loader.load(&reference).map_err(|error| error.to_string())?;
     let process = &document.process;
-    let class = match &process.class {
-        Class::CommandLineTool(_) => None,
-        Class::ExpressionTool(_) => Some("ExpressionTool"),
-        Class::Workflow(_) => Some("Workflow"),
-        Class::Operation => Some("Operation"),
+    let tool = match &process.class {
+        Class::CommandLineTool(tool) => tool,
+        Class::ExpressionTool(_) => return Err("a CWL ExpressionTool is not a tool".to_owned()),
+        Class::Workflow(_) => return Err("a CWL Workflow is not a tool".to_owned()),
+        Class::Operation => return Err("a CWL Operation is not a tool".to_owned()),
     };
-    if let Some(class) = class {
-        return Err(format!("a CWL {class} is not a tool"));
-    }
     let requirements: Vec<&RequirementClass> = (process.requirements.iter())
         .chain(&process.hints)
         .map(|requirement| &requirement.class)
@@ -108,7 +109,22 @@ fn definition(
         .unwrap_or_else(|| "1.0".to_owned());
     let mut inputs = Vec::new();
     let mut properties = Map::new();
+    let mut bindings = BTreeMap::new();
     let mut required = Vec::new();
+    let mut bound_order: Vec<(i32, String)> = Vec::new();
+    let mut representable = tool.stdin.is_none()
+        && !process
+            .inputs
+            .iter()
+            .any(|input| unwrapped(&input.value_type).0 == &Type::Stdin)
+        && tool
+            .stdout
+            .as_ref()
+            .is_none_or(|expr| literal(expr).is_some())
+        && tool
+            .stderr
+            .as_ref()
+            .is_none_or(|expr| literal(expr).is_some());
     for input in &process.inputs {
         let name = short_name(&input.id).to_owned();
         let (inner, optional) = unwrapped(&input.value_type);
@@ -116,6 +132,19 @@ fn definition(
             serde_json::from_str(&cwl_runtime::Value::from_node(node).to_json()).ok()
         });
         let description = Some(input.doc.join("\n")).filter(|text| !text.is_empty());
+        let binding = match &input.binding {
+            Some(raw) => match input_binding(raw) {
+                Some(parsed) => {
+                    bound_order.push((parsed.position.unwrap_or(0), name.clone()));
+                    Some(parsed)
+                }
+                None => {
+                    representable = false;
+                    None
+                }
+            },
+            None => None,
+        };
         match file_kind(inner) {
             Some((kind, cardinality)) => inputs.push(InputPort {
                 name,
@@ -133,6 +162,7 @@ fn definition(
                     false => vec![Condition::Indexed],
                 },
                 active_when: None,
+                binding,
             }),
             None => {
                 let mut schema = value_schema(inner);
@@ -146,6 +176,9 @@ fn definition(
                     Some(default) => schema["default"] = default,
                     None if !optional => required.push(json!(name)),
                     None => {}
+                }
+                if let Some(binding) = binding {
+                    bindings.insert(name.clone(), binding);
                 }
                 properties.insert(name, schema);
             }
@@ -163,6 +196,19 @@ fn definition(
                 PortKind::Value(_) => value_schema(inner),
                 _ => Json::Null,
             };
+            let capture = match inner {
+                Type::Stdout => Some(OutputCapture::Stdout),
+                Type::Stderr => Some(OutputCapture::Stderr),
+                _ => output.binding.as_ref().and_then(|binding| {
+                    if binding.output_eval.is_some() {
+                        return None;
+                    }
+                    let [single] = binding.glob.as_slice() else {
+                        return None;
+                    };
+                    literal(single).map(OutputCapture::Glob)
+                }),
+            };
             OutputPort {
                 name: short_name(&output.id).to_owned(),
                 title: output.label.clone(),
@@ -174,6 +220,7 @@ fn definition(
                 created_when: None,
                 optional,
                 schema,
+                capture,
             }
         })
         .collect();
@@ -182,6 +229,14 @@ fn definition(
         parameters = json!({"type": "object", "properties": properties});
         if !required.is_empty() {
             parameters["required"] = Json::Array(required);
+        }
+    }
+    let command = representable
+        .then(|| extract_command(tool, &bound_order, bindings))
+        .flatten();
+    if command.is_none() {
+        for input in &mut inputs {
+            input.binding = None;
         }
     }
     // A tool of a packed document names its process after the file, as a run takes it.
@@ -196,6 +251,7 @@ fn definition(
         description: Some(process.doc.join("\n")).filter(|text| !text.is_empty()),
         source: Some(source),
         image,
+        command,
         license: None,
         authors: Vec::new(),
         citations: Vec::new(),
@@ -280,6 +336,97 @@ fn value_schema(value_type: &Type) -> Json {
             json!({"type": "object", "properties": fields})
         }
         _ => json!({}),
+    }
+}
+
+/// Converts a static quoted CWL input binding; dynamic or unquoted bindings return `None`.
+fn input_binding(binding: &CommandLineBinding) -> Option<InputBinding> {
+    if !binding.shell_quote || binding.value_from.is_some() {
+        return None;
+    }
+    let position = match &binding.position {
+        None => None,
+        Some(Dynamic::Value(value)) => Some(i32::try_from(*value).ok()?),
+        Some(Dynamic::Expression(_)) => return None,
+    };
+    Some(InputBinding {
+        position,
+        prefix: binding.prefix.clone(),
+        separate: binding.separate,
+        separator: binding.item_separator.clone(),
+    })
+}
+
+/// Extracts a faithful command template; returns `None` if CWL arguments are dynamic or unquoted.
+fn extract_command(
+    tool: &CommandLineTool,
+    bound_order: &[(i32, String)],
+    bindings: BTreeMap<String, InputBinding>,
+) -> Option<Command> {
+    let mut arguments = Vec::new();
+    if !tool.arguments.is_empty() || !bound_order.is_empty() {
+        // Group 0 = CWL arguments (by index); Group 1 = inputs (by name, matching native CWL).
+        let mut items: Vec<(i32, u8, usize, String, Vec<CommandPart>)> = Vec::new();
+        for (index, argument) in tool.arguments.iter().enumerate() {
+            let (position, parts) = literal_argument(argument)?;
+            items.push((position, 0, index, String::new(), parts));
+        }
+        for (position, name) in bound_order {
+            items.push((
+                *position,
+                1,
+                0,
+                name.clone(),
+                vec![CommandPart::Input {
+                    input: name.clone(),
+                    prefix: None,
+                    separate: None,
+                    separator: None,
+                }],
+            ));
+        }
+        items.sort_by(|left, right| {
+            (left.0, left.1, left.2, &left.3).cmp(&(right.0, right.1, right.2, &right.3))
+        });
+        for (_, _, _, _, parts) in items {
+            arguments.extend(parts);
+        }
+    }
+    let command = Command {
+        base: tool.base_command.clone(),
+        arguments,
+        bindings,
+        stdout: tool.stdout.as_ref().and_then(literal),
+        stderr: tool.stderr.as_ref().and_then(literal),
+    };
+    (!command.is_empty()).then_some(command)
+}
+
+fn literal_argument(argument: &Argument) -> Option<(i32, Vec<CommandPart>)> {
+    match argument {
+        Argument::Text(expression) => {
+            let text = literal(expression)?;
+            Some((0, vec![CommandPart::Text(text)]))
+        }
+        Argument::Binding(binding) => {
+            if !binding.shell_quote {
+                return None;
+            }
+            let position = match &binding.position {
+                None => 0,
+                Some(Dynamic::Value(value)) => i32::try_from(*value).ok()?,
+                Some(Dynamic::Expression(_)) => return None,
+            };
+            let text = binding.value_from.as_ref().and_then(literal)?;
+            let parts = match (&binding.prefix, binding.separate) {
+                (Some(prefix), true) => {
+                    vec![CommandPart::Text(prefix.clone()), CommandPart::Text(text)]
+                }
+                (Some(prefix), false) => vec![CommandPart::Text(format!("{prefix}{text}"))],
+                (None, _) => vec![CommandPart::Text(text)],
+            };
+            Some((position, parts))
+        }
     }
 }
 

@@ -65,6 +65,7 @@ pub fn fits_with(value: &Json, r#type: &Type, defs: &[TypeDef], formats: &Format
     };
     match r#type {
         Type::Dynamic => true,
+        Type::Null => value.is_null(),
         Type::Optional(inner) => value.is_null() || fits(value, inner),
         Type::Bool => value.is_boolean(),
         Type::Int => value.is_i64(),
@@ -243,6 +244,8 @@ mod tests {
         let nonempty = kind(json!({"array": {"items": "int", "nonempty": true}}));
         assert!(!fits(&json!([]), &nonempty, &[]));
         assert!(fits(&json!(null), &kind(json!({"optional": "int"})), &[]));
+        assert!(fits(&json!(null), &Type::Null, &[]));
+        assert!(!fits(&json!("nope"), &Type::Null, &[]));
         assert!(fits(&json!({"any": [1]}), &Type::Dynamic, &[]));
     }
 }

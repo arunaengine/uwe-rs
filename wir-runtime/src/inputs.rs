@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{Map, Value as Json};
@@ -12,6 +13,38 @@ use workflow_graph::{DriverError, Launch};
 use cwl_runtime::files::Access;
 
 use crate::state::widen;
+
+/// Whether a port type can carry File or Directory values that need path normalization.
+pub(crate) fn holds_files(r#type: &Type, defs: &[TypeDef]) -> bool {
+    match resolve(r#type, defs) {
+        Some(Type::File(_) | Type::Directory | Type::Dynamic) => true,
+        Some(Type::Optional(inner)) => holds_files(inner, defs),
+        Some(Type::Array(array)) => holds_files(&array.items, defs),
+        Some(Type::Map(map)) => holds_files(&map.value, defs),
+        Some(Type::Union(members) | Type::Tuple(members)) => {
+            members.iter().any(|member| holds_files(member, defs))
+        }
+        Some(Type::Record(fields)) => fields.iter().any(|field| holds_files(&field.r#type, defs)),
+        _ => false,
+    }
+}
+
+/// Whether a type explicitly declares a File or Directory (excluding generic `dynamic`).
+pub(crate) fn has_file_type(r#type: &Type, defs: &[TypeDef]) -> bool {
+    match resolve(r#type, defs) {
+        Some(Type::File(_) | Type::Directory) => true,
+        Some(Type::Optional(inner)) => has_file_type(inner, defs),
+        Some(Type::Array(array)) => has_file_type(&array.items, defs),
+        Some(Type::Map(map)) => has_file_type(&map.value, defs),
+        Some(Type::Union(members) | Type::Tuple(members)) => {
+            members.iter().any(|member| has_file_type(member, defs))
+        }
+        Some(Type::Record(fields)) => fields
+            .iter()
+            .any(|field| has_file_type(&field.r#type, defs)),
+        _ => false,
+    }
+}
 
 /// Values of entry graph inputs that hold secrets, which the host keeps in memory, as no file
 /// may hold them. Debug shows their names only.
@@ -76,17 +109,17 @@ pub fn file(launch: &Launch) -> Result<Option<Json>, DriverError> {
     }
 }
 
-/// The input values of a launch by port name: those of its inputs `file`, with File and
-/// Directory locations taken from its folder, then the values in memory, then the parameters,
-/// read by the type of their port.
+/// The input values of a launch by port name and the optional ports left omitted: those of its
+/// inputs `file`, with File and Directory locations taken from its folder, then the values in
+/// memory, then the parameters, read by the type of their port.
 pub fn read(
     (launch, file): (&Launch, Option<Json>),
     secret: &SecretInputs,
-    ports: &[Port],
+    (ports, data_only): (&[Port], &HashSet<String>),
     defs: &[TypeDef],
     remote: &cwl_parser::source::Remote,
     formats: Option<&crate::formats::FormatCheck>,
-) -> Result<Map<String, Json>, DriverError> {
+) -> Result<(Map<String, Json>, HashSet<String>), DriverError> {
     let access = cwl_runtime::files::Access {
         assume_present: launch.simulated,
         remote: remote.clone(),
@@ -96,14 +129,22 @@ pub fn read(
         let shown = path.display();
         named(&mut json, ports, defs);
         let base = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-        absolute(&mut json, base.parent().unwrap_or(Path::new("/")));
-        filled(&mut json, launch.simulated);
-        if let Some(check) = formats {
-            check.expand(&mut json);
-        }
-        let Json::Object(object) = json else {
+        let folder = base.parent().unwrap_or(Path::new("/"));
+        let Json::Object(mut object) = json else {
             return Err(DriverError::new(format!("{shown} must hold an object")));
         };
+        for port in ports {
+            if !data_only.contains(&port.name)
+                && holds_files(&port.r#type, defs)
+                && let Some(value) = object.get_mut(&port.name)
+            {
+                absolute(value, folder);
+                filled(value, launch.simulated);
+                if let Some(check) = formats {
+                    check.expand(value);
+                }
+            }
+        }
         values = object;
     }
     values.extend(secret.0.clone());
@@ -120,6 +161,7 @@ pub fn read(
         };
         values.insert(name.to_owned(), parameter(&texts, &port.r#type, defs));
     }
+    let mut omitted = HashSet::new();
     for port in ports {
         let given = match values.remove(&port.name) {
             None | Some(Json::Null) if port.default.is_some() => port.default.clone(),
@@ -131,7 +173,10 @@ pub fn read(
                 discover(&mut value, &port.r#type, (defs, &access));
                 widen(value, &port.r#type, defs)
             }
-            None if port.r#type.is_optional(defs) => Json::Null,
+            None if port.r#type.is_optional(defs) => {
+                omitted.insert(port.name.clone());
+                Json::Null
+            }
             // A simulated run without an inputs file makes up what nothing gives, as uwe's CWL
             // driver gives placeholders without a job file.
             None if launch.simulated && launch.inputs.is_none() && secret.0.is_empty() => {
@@ -161,22 +206,30 @@ pub fn read(
     {
         return Err(DriverError::new(format!("the graph has no input {name}")));
     }
-    Ok(values)
+    Ok((values, omitted))
 }
 
 /// The values that a launch gives the ports, as its inputs `file` and the parameters give
 /// them, with relative locations made absolute; an input without a value is left out.
 pub fn given(
     (launch, file): (&Launch, Option<Json>),
-    ports: &[Port],
+    (ports, data_only): (&[Port], &HashSet<String>),
     defs: &[TypeDef],
 ) -> Result<Map<String, Json>, DriverError> {
     let mut values = Map::new();
     if let (Some(path), Some(mut json)) = (&launch.inputs, file) {
         named(&mut json, ports, defs);
         let base = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-        absolute(&mut json, base.parent().unwrap_or(Path::new("/")));
-        if let Json::Object(object) = json {
+        let folder = base.parent().unwrap_or(Path::new("/"));
+        if let Json::Object(mut object) = json {
+            for port in ports {
+                if !data_only.contains(&port.name)
+                    && holds_files(&port.r#type, defs)
+                    && let Some(value) = object.get_mut(&port.name)
+                {
+                    absolute(value, folder);
+                }
+            }
             values = object;
         }
     }
@@ -208,9 +261,22 @@ pub(crate) fn named(json: &mut Json, ports: &[Port], defs: &[TypeDef]) {
     }
 }
 
+fn single_non_null<'a>(members: &'a [Type], defs: &'a [TypeDef]) -> Option<&'a Type> {
+    let mut found = members
+        .iter()
+        .filter(|member| !matches!(resolve(member, defs), Some(Type::Null)));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 fn entries(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
     match (value, resolve(r#type, defs)) {
         (value, Some(Type::Optional(inner))) => entries(value, inner, defs),
+        (value, Some(Type::Union(members))) => {
+            if let Some(inner) = single_non_null(members, defs) {
+                entries(value, inner, defs);
+            }
+        }
         (Json::Array(items), Some(Type::Array(array))) => {
             (items.iter_mut()).for_each(|item| entries(item, &array.items, defs));
         }
@@ -250,6 +316,9 @@ fn entries(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
 fn formatted(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
     match (value, resolve(r#type, defs)) {
         (value, Some(Type::Optional(inner))) => formatted(value, inner, defs),
+        (value, Some(Type::Union(members))) => {
+            (members.iter()).for_each(|member| formatted(value, member, defs));
+        }
         (Json::Array(items), Some(Type::Array(array))) => {
             (items.iter_mut()).for_each(|item| formatted(item, &array.items, defs));
         }
@@ -276,6 +345,9 @@ fn discover(value: &mut Json, r#type: &Type, (defs, access): (&[TypeDef], &Acces
             (items.iter_mut()).for_each(|item| discover(item, &array.items, inner));
         }
         (value, Some(Type::Optional(inner_type))) => discover(value, inner_type, inner),
+        (value, Some(Type::Union(members))) => {
+            (members.iter()).for_each(|member| discover(value, member, inner));
+        }
         (Json::Object(object), Some(Type::Record(fields))) => {
             for field in fields {
                 if let Some(item) = object.get_mut(&field.name) {
@@ -403,6 +475,19 @@ fn parameter(texts: &[&str], r#type: &Type, defs: &[TypeDef]) -> Json {
     let last = texts.last().copied().unwrap_or_default();
     match resolve(r#type, defs) {
         Some(Type::Optional(inner)) => parameter(texts, inner, defs),
+        Some(Type::Union(members)) => {
+            if last == "null"
+                && members
+                    .iter()
+                    .any(|member| matches!(resolve(member, defs), Some(Type::Null)))
+            {
+                Json::Null
+            } else if let Some(inner) = single_non_null(members, defs) {
+                parameter(texts, inner, defs)
+            } else {
+                serde_json::from_str(last).unwrap_or_else(|_| Json::from(last))
+            }
+        }
         Some(Type::Array(array)) => Json::Array(
             (texts.iter())
                 .map(|text| parameter(&[text], &array.items, defs))

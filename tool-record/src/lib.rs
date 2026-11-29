@@ -59,6 +59,10 @@ pub struct Recorded {
 pub enum Error {
     #[error("the command line is empty")]
     Empty,
+    #[error(
+        "a command after `|` contains a credential that cannot be parameterized; pass it via an environment variable or move it before the pipe"
+    )]
+    Credential,
     #[error("the name `{0}` must be a file name without a folder")]
     Name(String),
     #[error("{} exists; remove it or give another name", .0.display())]
@@ -78,6 +82,9 @@ pub enum Error {
 pub fn record(request: &Request) -> Result<Recorded, Error> {
     if request.command.is_empty() {
         return Err(Error::Empty);
+    }
+    if command::has_piped_credential(&request.command) {
+        return Err(Error::Credential);
     }
     let mut tool = parse(&request.command, &request.folder);
     tool.image = request.image.clone();

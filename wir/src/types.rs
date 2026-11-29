@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Type {
+    Null,
     Bool,
     Int,
     Float,
@@ -109,9 +110,10 @@ impl Type {
         };
         match (target, source) {
             (Type::Dynamic, _) | (_, Type::Dynamic) => true,
-            (Type::Optional(want), Type::Optional(found)) => want.accepts(found, defs),
-            (Type::Optional(want), found) => want.accepts(found, defs),
             (_, Type::Union(members)) => members.iter().all(|item| target.accepts(item, defs)),
+            (Type::Optional(_), Type::Null) => true,
+            (Type::Optional(_), Type::Optional(found)) => target.accepts(found, defs),
+            (Type::Optional(want), found) => want.accepts(found, defs),
             (Type::Union(members), found) => members.iter().any(|item| item.accepts(found, defs)),
             (Type::Float, Type::Int) | (Type::String, Type::Enum(_)) => true,
             (Type::Enum(want), Type::Enum(found)) => found.iter().all(|item| want.contains(item)),
@@ -123,6 +125,12 @@ impl Type {
             (Type::Map(want), Type::Map(found)) => {
                 want.key == found.key && want.value.accepts(&found.value, defs)
             }
+            (Type::Map(want), Type::Record(found)) => {
+                want.key == KeyType::String
+                    && found
+                        .iter()
+                        .all(|field| want.value.accepts(&field.r#type, defs))
+            }
             (Type::Tuple(want), Type::Tuple(found)) => {
                 want.len() == found.len() && want.iter().zip(found).all(|(a, b)| a.accepts(b, defs))
             }
@@ -130,7 +138,7 @@ impl Type {
         }
     }
 
-    /// Whether a null value or an unconnected input fits this type.
+    /// Whether an unconnected or omitted input fits this type.
     pub fn is_optional(&self, defs: &[TypeDef]) -> bool {
         match resolve(self, defs) {
             Some(Type::Optional(_) | Type::Dynamic) => true,
@@ -233,6 +241,15 @@ mod tests {
         assert!(optional.accepts(&Type::Int, &[]));
         assert!(!Type::Int.accepts(&optional, &[]));
         assert!(optional.is_optional(&[]));
+        assert!(!Type::Null.is_optional(&[]));
+        let opt_null = Type::Optional(Box::new(Type::Null));
+        assert!(opt_null.is_optional(&[]));
+        assert!(optional.accepts(&Type::Null, &[]));
+        assert!(optional.accepts(&opt_null, &[]));
+        assert!(!Type::Null.accepts(&opt_null, &[]));
+        let req_nullable = Type::Union(vec![Type::Int, Type::Null]);
+        assert!(!req_nullable.is_optional(&[]));
+        assert!(optional.accepts(&req_nullable, &[]));
     }
 
     #[test]
@@ -285,6 +302,11 @@ mod tests {
         assert!(!sample.accepts(&extra, &defs));
         assert!(!short.accepts(&sample, &defs));
         assert!(!Type::Named("Missing".into()).accepts(&Type::Int, &defs));
+        let object_map = parse(json!({"map": {"key": "string", "value": "dynamic"}}));
+        assert!(object_map.accepts(&sample, &defs));
+        assert!(!object_map.accepts(&Type::String, &defs));
+        let int_map = parse(json!({"map": {"key": "string", "value": "int"}}));
+        assert!(!int_map.accepts(&sample, &defs));
     }
 
     #[test]

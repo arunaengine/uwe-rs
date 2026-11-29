@@ -180,3 +180,105 @@ fn refuses_taken_names() {
         Err(Error::Empty)
     ));
 }
+
+#[test]
+fn refuses_piped_credentials() {
+    let folder = tempfile::tempdir().unwrap();
+    let cases: &[&[&str]] = &[
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "cat",
+            "--api-key=piped_secret_xyz",
+        ],
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "cat",
+            "--token",
+            "piped_secret_abc",
+        ],
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "cat",
+            "postgres://u:piped_secret_pw@db/app",
+        ],
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "curl",
+            "-H",
+            "Authorization: Bearer piped_secret_hdr",
+            "https://example.org",
+        ],
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "curl",
+            "--header=Authorization: Bearer piped_secret_hdr2",
+            "https://example.org",
+        ],
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "env",
+            "API_TOKEN=piped_secret_env",
+            "cat",
+        ],
+        &[
+            "touch",
+            "side.txt",
+            "|",
+            "API_TOKEN=piped_secret_env2",
+            "cat",
+        ],
+    ];
+    for words in cases {
+        let req = Request {
+            command: words.iter().map(|word| (*word).to_owned()).collect(),
+            name: None,
+            image: None,
+            folder: folder.path().to_owned(),
+            format: Format::Cwl,
+        };
+        let error = record(&req).expect_err("piped credential refused");
+        assert!(matches!(error, Error::Credential), "{error}");
+        let shown = error.to_string();
+        assert!(!shown.contains("piped_secret"), "{shown}");
+        assert!(!folder.path().join("side.txt").exists());
+        assert!(!folder.path().join("touch.cwl").exists());
+    }
+
+    // Credential-free SQL/DB pipelines record cleanly without false positives on `sql` names.
+    fs::write(folder.path().join("dump.sql"), "select 1;\n").unwrap();
+    let ok = record(&Request {
+        command: vec![
+            "cat".into(),
+            "dump.sql".into(),
+            "|".into(),
+            "sh".into(),
+            "-c".into(),
+            "cat > sqlite3_out.txt".into(),
+        ],
+        name: Some("sql_pipe".into()),
+        image: None,
+        folder: folder.path().to_owned(),
+        format: Format::Cwl,
+    })
+    .expect("credential-free sql pipeline records");
+    assert!(ok.path.exists());
+    assert!(!command::has_piped_credential(&[
+        "cat".into(),
+        "dump.sql".into(),
+        "|".into(),
+        "sqlite3".into(),
+        "results.db".into(),
+    ]));
+}

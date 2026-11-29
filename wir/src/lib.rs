@@ -25,10 +25,11 @@ pub use flow::{Flow, Subscription};
 pub use op::{
     Argument, Arity, Attributes, Branch, Cache, Call, Capture, CaptureRule, Content, Dependency,
     Effect, Emission, Expr, ExprForm, FailureRule, FileName, Kind, Listing, Load, Map, Native, Op,
-    Origin, Process, Resources, Retry, Scatter, Staged, Status, Task, TaskPatch, plain_folder,
+    Origin, ParameterSchema, Process, Resources, Retry, Scatter, Staged, Status, Task, TaskPatch,
+    plain_folder,
 };
 pub use types::{
     ArrayType, Field, FileType, KeyType, MapType, SecondaryFile, Type, TypeDef, resolve,
 };
 pub use value::{DirectoryValue, Entry, FileValue, FormatTest, fits, fits_with, secondary_name};
-pub use verify::{Problem, VerifyError, verify};
+pub use verify::{Problem, VerifyError, expand_braces, inside_workdir, normalize_relative, verify};

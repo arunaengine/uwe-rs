@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 use tool_definition::{
     Cardinality, Definition, Fit, OutputFormat, PortKind, Ranking, SourceKind, Suggestion, Supply,
+    ValueType,
 };
 
 use super::lowering::{fragment, located, name};
@@ -379,12 +380,8 @@ fn supplied(arguments: &Arguments) -> Result<Vec<String>, Failure> {
 /// port that is required or given and per given parameter, and an output per tool output.
 fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<String, Failure> {
     let given = |name: &str| supplied.iter().any(|known| known == name);
-    let properties = (tool.parameters.get("properties").and_then(Value::as_object))
-        .cloned()
-        .unwrap_or_default();
-    let required: Vec<&str> = (tool.parameters.get("required").and_then(Value::as_array))
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let properties = tool_definition::parameters::properties(&tool.parameters);
+    let required = tool_definition::parameters::required(&tool.parameters);
     let nextflow = (tool.source.as_ref())
         .is_some_and(|source| matches!(source.kind, SourceKind::Nextflow | SourceKind::NfCore));
     let known = |name: &str| {
@@ -402,10 +399,10 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
     let missing: Vec<&str> = (tool.inputs.iter())
         .filter(|port| port.required && port.default.is_none())
         .map(|port| port.name.as_str())
-        .chain(required.iter().copied().filter(|name| {
-            properties
-                .get(*name)
-                .is_none_or(|schema| schema.get("default").is_none())
+        .chain(required.iter().map(String::as_str).filter(|name| {
+            properties.get(*name).is_none_or(|schema| {
+                tool_definition::parameters::property_default(&tool.parameters, schema).is_none()
+            })
         }))
         .filter(|name| !given(name))
         .collect();
@@ -421,11 +418,17 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
     for port in tool
         .inputs
         .iter()
-        .filter(|port| port.required || given(&port.name))
+        .filter(|port| (port.required && port.default.is_none()) || given(&port.name))
     {
         let kind = match port.kind {
+            PortKind::File => "file",
             PortKind::Directory => "directory",
-            _ => "file",
+            PortKind::Value(ValueType::Boolean) => "boolean",
+            PortKind::Value(ValueType::Integer) => "integer",
+            PortKind::Value(ValueType::Number) => "number",
+            PortKind::Value(ValueType::Array) => "array",
+            PortKind::Value(ValueType::Object) => "object",
+            PortKind::Value(ValueType::String) => "string",
         };
         let mut input = json!({"type": kind});
         match port.cardinality {
@@ -443,13 +446,7 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
         wired.insert(port.name.clone(), json!(port.name));
     }
     for (key, schema) in properties.iter().filter(|(key, _)| given(key)) {
-        let kind = match schema.get("type").and_then(Value::as_str) {
-            Some("boolean") => "boolean",
-            Some("integer") => "integer",
-            Some("number") => "number",
-            _ => "string",
-        };
-        inputs.insert(key.clone(), json!({"type": kind}));
+        inputs.insert(key.clone(), schema_input(&tool.parameters, schema));
         wired.insert(key.clone(), json!(key));
     }
     if nextflow && given("meta") {
@@ -597,4 +594,227 @@ pub fn suggest(arguments: &Arguments) -> Result<(), Failure> {
         );
     }
     Ok(())
+}
+
+/// Builds a composed workflow input declaration for a tool parameter schema, preserving all
+/// allowed non-null JSON types and marking nullable schemas optional.
+fn schema_input(root: &Value, schema: &Value) -> Value {
+    let (scope, resolved) = tool_definition::parameters::resolve_ref_in(root, schema);
+    let mut kinds: Vec<&'static str> = Vec::new();
+    let mut nullable = false;
+    collect_schema_types(scope, resolved, &mut kinds, &mut nullable, 0);
+    if kinds.is_empty() && nullable {
+        return json!({"type": "null", "required": false});
+    }
+    let mut input = match kinds.as_slice() {
+        ["boolean"] => json!({"type": "boolean"}),
+        ["integer"] => json!({"type": "integer"}),
+        ["number"] => json!({"type": "number"}),
+        ["object"] => json!({"type": "object"}),
+        ["string"] => json!({"type": "string"}),
+        ["array"] => {
+            let items = resolved
+                .get("items")
+                .map(|item| tool_definition::parameters::resolve_ref(scope, item));
+            match items
+                .and_then(|item| item.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some(item @ ("boolean" | "integer" | "number" | "string")) => {
+                    json!({"type": item, "list": true})
+                }
+                _ => json!({"type": "array"}),
+            }
+        }
+        many if many.len() > 1 => {
+            let mut list: Vec<&str> = many.to_vec();
+            if nullable {
+                list.push("null");
+            }
+            json!({"type": list})
+        }
+        _ => json!({"type": "string"}),
+    };
+    if nullable {
+        input["required"] = json!(false);
+    }
+    input
+}
+
+fn collect_schema_types(
+    root: &Value,
+    schema: &Value,
+    kinds: &mut Vec<&'static str>,
+    nullable: &mut bool,
+    depth: u8,
+) {
+    if depth > 8 {
+        return;
+    }
+    let (scope, resolved) = tool_definition::parameters::resolve_ref_in(root, schema);
+    let push_kind = |name: &str, kinds: &mut Vec<&'static str>, nullable: &mut bool| {
+        let canonical = match name {
+            "null" => {
+                *nullable = true;
+                return;
+            }
+            "boolean" => "boolean",
+            "integer" => "integer",
+            "number" => "number",
+            "string" => "string",
+            "array" => "array",
+            "object" => "object",
+            _ => return,
+        };
+        if !kinds.contains(&canonical) {
+            kinds.push(canonical);
+        }
+    };
+    match resolved.get("type") {
+        Some(Value::String(kind)) => {
+            push_kind(kind, kinds, nullable);
+            return;
+        }
+        Some(Value::Array(list)) => {
+            for kind in list.iter().filter_map(Value::as_str) {
+                push_kind(kind, kinds, nullable);
+            }
+            return;
+        }
+        _ => {}
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(branches) = resolved.get(keyword).and_then(Value::as_array)
+            && !branches.is_empty()
+        {
+            for branch in branches {
+                collect_schema_types(scope, branch, kinds, nullable, depth + 1);
+            }
+            return;
+        }
+    }
+    if let Some(items) = resolved.get("enum").and_then(Value::as_array) {
+        for item in items {
+            push_kind(json_kind_name(item), kinds, nullable);
+        }
+        return;
+    }
+    if let Some(value) = resolved.get("const") {
+        push_kind(json_kind_name(value), kinds, nullable);
+        return;
+    }
+    for all in ["string", "integer", "number", "boolean", "array", "object"] {
+        push_kind(all, kinds, nullable);
+    }
+    *nullable = true;
+}
+
+fn json_kind_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_cli_types() {
+        let definition: Definition = serde_json::from_value(json!({
+            "id": "demo",
+            "version": "1",
+            "title": "Demo",
+            "command": {"base": ["demo"]},
+            "inputs": [
+                {"name": "count", "kind": {"value": "integer"}, "required": true},
+                {
+                    "name": "config",
+                    "kind": "file",
+                    "required": true,
+                    "default": {"class": "File", "location": "default.conf"}
+                }
+            ],
+            "parameters": {
+                "$defs": {
+                    "base_int": {"type": "integer", "minimum": 1},
+                    "threads_def": {"$ref": "#/$defs/base_int", "default": 4}
+                },
+                "type": "object",
+                "properties": {
+                    "tags": {"type": "array", "items": {"type": "integer"}},
+                    "extra": {"type": "object"},
+                    "seed": {"type": ["integer", "null"]},
+                    "choice": {"type": ["integer", "string", "null"]},
+                    "marker": {"type": "null"},
+                    "threads": {"$ref": "#/$defs/threads_def"}
+                },
+                "required": ["threads"]
+            },
+            "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+        }))
+        .expect("definition");
+        let supplied = vec![
+            "count".into(),
+            "tags".into(),
+            "extra".into(),
+            "seed".into(),
+            "choice".into(),
+            "marker".into(),
+        ];
+        let text = workflow(&definition, Path::new("/tmp/demo.tool.json"), &supplied)
+            .expect("generates workflow");
+        let parsed = composed::parse(&text).expect("parses generated workflow");
+        assert!(
+            parsed.inputs.iter().all(|input| input.name != "config"),
+            "omitted defaulted port stays unwired: {text}"
+        );
+        let by_name = |key: &str| {
+            parsed
+                .inputs
+                .iter()
+                .find(|input| input.name == key)
+                .expect("input present")
+        };
+        assert_eq!(
+            by_name("count").supply.kind,
+            PortKind::Value(ValueType::Integer)
+        );
+        assert_eq!(
+            by_name("tags").supply.kind,
+            PortKind::Value(ValueType::Integer)
+        );
+        assert_eq!(by_name("tags").supply.shape.cardinality, Cardinality::List);
+        assert_eq!(
+            by_name("extra").supply.kind,
+            PortKind::Value(ValueType::Object)
+        );
+        assert_eq!(
+            by_name("seed").supply.kind,
+            PortKind::Value(ValueType::Integer)
+        );
+        assert!(!by_name("seed").required);
+        assert_eq!(
+            by_name("choice").kinds,
+            vec![
+                PortKind::Value(ValueType::Integer),
+                PortKind::Value(ValueType::String),
+            ]
+        );
+        assert!(!by_name("choice").required);
+        assert!(by_name("choice").nullable);
+        assert!(by_name("marker").kinds.is_empty());
+        assert!(by_name("marker").nullable);
+        let report = tool_definition::graph::check(
+            &parsed.graph_with(std::slice::from_ref(&definition)),
+            std::slice::from_ref(&definition),
+        );
+        assert_eq!(report.fit, Fit::Fits, "{report:?}");
+    }
 }

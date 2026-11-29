@@ -40,6 +40,10 @@ pub struct ComposedInput {
     pub name: String,
     pub description: Option<String>,
     pub supply: Supply,
+    /// Allowed non-null port kinds; empty when `type` is `"null"`.
+    pub kinds: Vec<PortKind>,
+    /// Whether `null` is explicitly permitted by `type` or `default: null`.
+    pub nullable: bool,
     pub required: bool,
     pub default: Option<Json>,
     /// The inputs or parameters of nodes it feeds.
@@ -128,20 +132,34 @@ impl ComposedWorkflow {
             for input in &self.inputs {
                 for end in input.to.iter().filter(|end| end.node == node.id) {
                     let port = tool.and_then(|tool| tool.input(&end.port));
-                    if port.is_some() || tool.is_none() {
-                        node.given.insert(end.port.clone(), input.supply.clone());
+                    if port.is_none() && tool.is_some() && input.kinds.is_empty() && input.nullable
+                    {
+                        if input.required || input.default.is_some() {
+                            if !node.parameters.is_object() {
+                                node.parameters = json!({});
+                            }
+                            if let Json::Object(values) = &mut node.parameters {
+                                values.insert(end.port.clone(), Json::Null);
+                            }
+                        } else {
+                            node.null_params.insert(end.port.clone());
+                        }
                         continue;
                     }
-                    // A parameter that an input feeds gets a value of its kind for the check.
-                    let value = input
-                        .default
-                        .clone()
-                        .unwrap_or_else(|| placeholder(input.supply.kind));
-                    if !node.parameters.is_object() {
-                        node.parameters = json!({});
+                    node.given.insert(end.port.clone(), input.supply.clone());
+                    if port.is_some() || tool.is_none() {
+                        continue;
                     }
-                    if let Json::Object(values) = &mut node.parameters {
-                        values.entry(end.port.clone()).or_insert(value);
+                    // Validate workflow defaults against the parameter schema without placeholders.
+                    if let Some(default) = &input.default {
+                        if !node.parameters.is_object() {
+                            node.parameters = json!({});
+                        }
+                        if let Json::Object(values) = &mut node.parameters {
+                            values
+                                .entry(end.port.clone())
+                                .or_insert_with(|| default.clone());
+                        }
                     }
                 }
             }
@@ -245,6 +263,9 @@ impl ComposedWorkflow {
             {
                 step.insert("parameters".into(), node.parameters.clone());
             }
+            if !node.extra_args.is_empty() {
+                step.insert("extra_args".into(), json!(node.extra_args));
+            }
             steps.insert(node.id.clone(), Json::Object(step));
         }
         object.insert("steps".into(), Json::Object(steps));
@@ -330,7 +351,7 @@ pub fn from_json(value: &Json) -> Result<ComposedWorkflow, String> {
         let step = step
             .as_object()
             .ok_or_else(|| format!("step {id} is not a mapping"))?;
-        let known = ["tool", "version", "in", "parameters"];
+        let known = ["tool", "version", "in", "parameters", "extra_args"];
         if let Some(key) = step.keys().find(|key| !known.contains(&key.as_str())) {
             return Err(format!("step {id}: unknown key {key}"));
         }
@@ -341,12 +362,26 @@ pub fn from_json(value: &Json) -> Result<ComposedWorkflow, String> {
             Some(Json::Number(number)) => number.to_string(),
             _ => String::new(),
         };
+        let extra_args = match step.get("extra_args") {
+            None => Vec::new(),
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("step {id}: extra_args must be a list of strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(format!("step {id}: extra_args must be a list of strings")),
+        };
         workflow.graph.nodes.push(Node {
             id: id.clone(),
             tool: tool.to_owned(),
             version,
             parameters: step.get("parameters").cloned().unwrap_or(Json::Null),
             given: Default::default(),
+            null_params: Default::default(),
+            extra_args,
         });
         for (port, from) in step
             .get("in")
@@ -461,15 +496,44 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
     if let Some(key) = fields.keys().find(|key| !known.contains(&key.as_str())) {
         return Err(format!("input {name}: unknown key {key}"));
     }
-    let kind = match fields.get("type").and_then(Json::as_str).unwrap_or("file") {
-        "file" => PortKind::File,
-        "directory" => PortKind::Directory,
-        "string" => PortKind::Value(ValueType::String),
-        "integer" => PortKind::Value(ValueType::Integer),
-        "number" => PortKind::Value(ValueType::Number),
-        "boolean" => PortKind::Value(ValueType::Boolean),
-        other => return Err(format!("input {name}: type {other} is not known")),
+    let mut nullable = false;
+    let kinds: Vec<PortKind> = match fields.get("type") {
+        None => vec![PortKind::File],
+        Some(Json::String(text)) if text == "null" => {
+            nullable = true;
+            Vec::new()
+        }
+        Some(Json::String(text)) => vec![parse_kind(name, text)?],
+        Some(Json::Array(items)) => {
+            if items.is_empty() {
+                return Err(format!("input {name}: type list cannot be empty"));
+            }
+            let mut list = Vec::new();
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| format!("input {name}: type entries must be strings"))?;
+                if text == "null" {
+                    nullable = true;
+                    continue;
+                }
+                let kind = parse_kind(name, text)?;
+                if !list.contains(&kind) {
+                    list.push(kind);
+                }
+            }
+            list
+        }
+        Some(_) => {
+            return Err(format!(
+                "input {name}: type must be a string or list of strings"
+            ));
+        }
     };
+    let kind = kinds
+        .first()
+        .copied()
+        .unwrap_or(PortKind::Value(ValueType::String));
     let flag = |key: &str| fields.get(key).and_then(Json::as_bool).unwrap_or(false);
     let cardinality = match (flag("list"), flag("pair")) {
         (true, _) => Cardinality::List,
@@ -491,6 +555,9 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
             .map(str::to_owned),
     );
     let default = fields.get("default").cloned();
+    if default.as_ref().is_some_and(Json::is_null) {
+        nullable = true;
+    }
     Ok(ComposedInput {
         name: name.to_owned(),
         description: fields
@@ -506,26 +573,57 @@ fn input(name: &str, spec: &Json) -> Result<ComposedInput, String> {
             formats,
             facts: Vec::new(),
         },
+        kinds,
+        nullable,
         required: fields
             .get("required")
             .and_then(Json::as_bool)
-            .unwrap_or(default.is_none()),
+            .unwrap_or(default.is_none() && !nullable),
         default,
         to: Vec::new(),
     })
 }
 
-fn input_json(input: &ComposedInput) -> Json {
-    let kind = match input.supply.kind {
+fn parse_kind(name: &str, text: &str) -> Result<PortKind, String> {
+    match text {
+        "file" => Ok(PortKind::File),
+        "directory" => Ok(PortKind::Directory),
+        "string" => Ok(PortKind::Value(ValueType::String)),
+        "integer" => Ok(PortKind::Value(ValueType::Integer)),
+        "number" => Ok(PortKind::Value(ValueType::Number)),
+        "boolean" => Ok(PortKind::Value(ValueType::Boolean)),
+        "array" => Ok(PortKind::Value(ValueType::Array)),
+        "object" => Ok(PortKind::Value(ValueType::Object)),
+        other => Err(format!("input {name}: type {other} is not known")),
+    }
+}
+
+fn kind_name(kind: PortKind) -> &'static str {
+    match kind {
         PortKind::File => "file",
         PortKind::Directory => "directory",
         PortKind::Value(ValueType::Integer) => "integer",
         PortKind::Value(ValueType::Number) => "number",
         PortKind::Value(ValueType::Boolean) => "boolean",
-        PortKind::Value(_) => "string",
-    };
+        PortKind::Value(ValueType::Array) => "array",
+        PortKind::Value(ValueType::Object) => "object",
+        PortKind::Value(ValueType::String) => "string",
+    }
+}
+
+fn input_json(input: &ComposedInput) -> Json {
     let mut fields = Map::new();
-    fields.insert("type".into(), json!(kind));
+    if input.kinds.is_empty() && input.nullable {
+        fields.insert("type".into(), json!("null"));
+    } else if input.kinds.len() > 1 || input.nullable {
+        let mut names: Vec<&str> = input.kinds.iter().copied().map(kind_name).collect();
+        if input.nullable {
+            names.push("null");
+        }
+        fields.insert("type".into(), json!(names));
+    } else {
+        fields.insert("type".into(), json!(kind_name(input.supply.kind)));
+    }
     match input.supply.shape.cardinality {
         Cardinality::List => {
             fields.insert("list".into(), json!(true));
@@ -544,7 +642,8 @@ fn input_json(input: &ComposedInput) -> Json {
             fields.insert("formats".into(), json!(many));
         }
     }
-    if input.required == input.default.is_some() {
+    let default_required = input.default.is_none() && !input.nullable;
+    if input.required != default_required {
         fields.insert("required".into(), json!(input.required));
     }
     if let Some(default) = &input.default {
@@ -554,17 +653,6 @@ fn input_json(input: &ComposedInput) -> Json {
         fields.insert("description".into(), json!(text));
     }
     Json::Object(fields)
-}
-
-/// A value of a kind, for the check of a parameter that a workflow input feeds.
-fn placeholder(kind: PortKind) -> Json {
-    match kind {
-        PortKind::Value(ValueType::Integer | ValueType::Number) => json!(0),
-        PortKind::Value(ValueType::Boolean) => json!(false),
-        PortKind::Value(ValueType::Array) => json!([]),
-        PortKind::Value(ValueType::Object) => json!({}),
-        _ => json!(""),
-    }
 }
 
 /// The wir document of a YAML file with a `wir_version`, as a JSON wir document reads.
@@ -677,6 +765,34 @@ outputs:
             parse(&missing)
                 .unwrap_err()
                 .contains("no workflow input nothing")
+        );
+    }
+
+    #[test]
+    fn keeps_extra_args() {
+        let text = TEXT.replace(
+            "title: Counts",
+            "title: Counts\n    extra_args:\n      - --strict\n      - --limit=10",
+        );
+        let workflow = parse(&text).expect("a composed workflow");
+        assert_eq!(
+            workflow.graph.nodes[1].extra_args,
+            ["--strict", "--limit=10"]
+        );
+        let written = workflow.to_yaml();
+        assert_eq!(parse(&written), Ok(workflow), "{written}");
+
+        let bad_type = TEXT.replace("title: Counts", "title: Counts\n    extra_args: --strict");
+        assert!(
+            parse(&bad_type)
+                .unwrap_err()
+                .contains("extra_args must be a list of strings")
+        );
+        let bad_item = TEXT.replace("title: Counts", "title: Counts\n    extra_args: [1]");
+        assert!(
+            parse(&bad_item)
+                .unwrap_err()
+                .contains("extra_args must be a list of strings")
         );
     }
 }

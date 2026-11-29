@@ -34,6 +34,7 @@ pub fn convert(
         description: tool.description.clone(),
         source,
         image: image(tool),
+        command: None,
         license: tool.license.clone(),
         authors: Vec::new(),
         citations: (tool.dois.iter())
@@ -82,6 +83,7 @@ pub fn convert(
                     },
                     optional: false,
                     schema: Json::Null,
+                    capture: None,
                 }
             })
             .collect(),
@@ -156,6 +158,7 @@ fn ports(
                     examples: Vec::new(),
                     conditions: Vec::new(),
                     active_when: condition(branches),
+                    binding: None,
                 });
             }
             Input::Param(_) => {}

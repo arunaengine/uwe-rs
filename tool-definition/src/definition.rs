@@ -21,6 +21,9 @@ pub struct Definition {
     pub source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<Image>,
+    /// How the tool is called on the command line: base command, template, bindings and streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
     /// An SPDX license expression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
@@ -93,6 +96,89 @@ pub struct Image {
     pub digest: Option<String>,
 }
 
+/// How a tool builds its command line from inputs and parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command {
+    /// Leading executable and fixed arguments, like `["samtools", "sort"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base: Vec<String>,
+    /// Ordered template arguments after `base`; when empty, input and parameter bindings build the
+    /// arguments ordered by `position`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<CommandPart>,
+    /// Command line bindings for parameters declared in `Definition::parameters`, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, InputBinding>,
+    /// Relative path in the working folder that standard output writes to, like `sorted.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// Relative path in the working folder that standard error writes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+}
+
+/// How one input port or parameter becomes command line arguments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputBinding {
+    /// Sort order among bound arguments; smaller values come first and absent defaults to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i32>,
+    /// Flag placed before the value, like `"-@"` or `"--threads="`. With a prefix, boolean
+    /// `true` emits only the prefix and `false` emits nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Whether `prefix` is its own argument (`true`) or joined directly onto the value (`false`).
+    /// For list values without `separator`, `true` emits `[prefix, a, b]` and `false` joins
+    /// `prefix` onto each item (`["prefixa", "prefixb"]`).
+    #[serde(default = "required", skip_serializing_if = "Clone::clone")]
+    pub separate: bool,
+    /// Joins list items into one argument instead of emitting one argument per item; `prefix` and
+    /// `separate` then apply once to the joined text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
+}
+
+impl Default for InputBinding {
+    fn default() -> Self {
+        Self {
+            position: None,
+            prefix: None,
+            separate: true,
+            separator: None,
+        }
+    }
+}
+
+/// One element of a command template: literal text or a bound input port or parameter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CommandPart {
+    Text(String),
+    Input {
+        input: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separate: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separator: Option<String>,
+    },
+}
+
+/// How a container command captures one output port after the command finishes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutputCapture {
+    /// Files or directories in the working folder matching this glob pattern.
+    Glob(String),
+    /// Standard output of the command.
+    Stdout,
+    /// Standard error of the command.
+    Stderr,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Author {
@@ -139,6 +225,9 @@ pub struct InputPort {
     /// data input in one branch of a Galaxy conditional. None means always.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_when: Option<Json>,
+    /// How this input becomes command line arguments when the tool declares a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<InputBinding>,
 }
 
 /// An output of the tool.
@@ -168,6 +257,9 @@ pub struct OutputPort {
     /// The JSON Schema of the values of a value output, like the fields of a record.
     #[serde(default, skip_serializing_if = "Json::is_null")]
     pub schema: Json,
+    /// How a container command captures this output after running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<OutputCapture>,
 }
 
 /// What a port carries: `"file"`, `"directory"` or `{"value": "integer"}`.
@@ -316,6 +408,28 @@ impl Definition {
 
     pub fn output(&self, name: &str) -> Option<&OutputPort> {
         self.outputs.iter().find(|port| port.name == name)
+    }
+
+    /// Whether this tool runs directly from its `command` template instead of a workflow runtime.
+    pub fn runs_command(&self) -> bool {
+        self.command.as_ref().is_some_and(Command::has_executable)
+            && matches!(
+                self.source.as_ref().map(|source| source.kind),
+                None | Some(SourceKind::Container)
+            )
+    }
+}
+
+impl Command {
+    pub fn is_empty(&self) -> bool {
+        *self == Command::default()
+    }
+
+    /// Whether the command names a non-empty program in `base`.
+    pub fn has_executable(&self) -> bool {
+        self.base
+            .first()
+            .is_some_and(|program| !program.trim().is_empty())
     }
 }
 

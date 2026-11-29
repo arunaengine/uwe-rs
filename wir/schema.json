@@ -47,7 +47,7 @@
     },
     "type": {
       "oneOf": [
-        { "enum": ["bool", "int", "float", "string", "directory", "dynamic"] },
+        { "enum": ["null", "bool", "int", "float", "string", "directory", "dynamic"] },
         { "$ref": "#/$defs/file_type" },
         {
           "type": "object",
@@ -1039,7 +1039,8 @@
                   "prefix": { "type": "string" },
                   "separate": { "type": "boolean" },
                   "separator": { "type": "string" },
-                  "quote": { "type": "boolean" }
+                  "quote": { "type": "boolean" },
+                  "each": { "type": "boolean" }
                 }
               },
               {
@@ -1106,6 +1107,22 @@
         "success_codes": { "type": "array", "items": { "type": "integer" } },
         "network": { "type": "boolean" },
         "shell": { "type": "boolean" },
+        "replaces_entrypoint": { "type": "boolean" },
+        "parameter_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema"],
+          "properties": {
+            "schema": {},
+            "inputs": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/name" }
+            },
+            "constants": {
+              "type": "object"
+            }
+          }
+        },
         "stdout": { "$ref": "#/$defs/file_name" },
         "stderr": { "$ref": "#/$defs/file_name" },
         "workdir": { "type": "string" },

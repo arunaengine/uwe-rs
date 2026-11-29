@@ -16,9 +16,9 @@ pub mod yaml;
 pub use conditions::{Evidence, Fact};
 pub use connection::{Check, FormatMatch, Shape, Supply};
 pub use definition::{
-    Author, Cardinality, Citation, Condition, Curation, Definition, Expected, Image, InputPort,
-    OutputFormat, OutputPort, PortKind, Resources, SortKey, Source, SourceKind, TestResult,
-    TestValue, ToolTest, ValueType,
+    Author, Cardinality, Citation, Command, CommandPart, Condition, Curation, Definition, Expected,
+    Image, InputBinding, InputPort, OutputCapture, OutputFormat, OutputPort, PortKind, Resources,
+    SortKey, Source, SourceKind, TestResult, TestValue, ToolTest, ValueType,
 };
 pub use finding::{Aspect, Finding, Fit};
 pub use graph::{Edge, End, Graph, Node, NodeReport, Report};

@@ -26,6 +26,7 @@ fn tool(inputs: Vec<Input>, outputs: Vec<Output>) -> Tool {
         stderr: None,
         staged: Vec::new(),
         image: None,
+        lossy: false,
     }
 }
 

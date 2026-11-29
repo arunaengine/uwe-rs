@@ -495,8 +495,18 @@ fn has_literal(pattern: &str) -> bool {
 /// `{html,zip}` or `[ab]` its first choice. `**/` is one directory, `simulated/`, as a Java glob
 /// needs one.
 pub fn file_name(pattern: &str) -> String {
+    let mut expanded = pattern.to_owned();
+    while let Some((open, close, choices)) = brace_group(&expanded) {
+        let chosen = choices
+            .iter()
+            .copied()
+            .find(|choice| !choice.is_empty())
+            .or_else(|| choices.first().copied())
+            .unwrap_or_default();
+        expanded = format!("{}{}{}", &expanded[..open], chosen, &expanded[close + 1..]);
+    }
     let mut name = String::new();
-    let mut characters = pattern.chars().peekable();
+    let mut characters = expanded.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
             '*' => {
@@ -508,10 +518,6 @@ pub fn file_name(pattern: &str) -> String {
                 name.push_str("simulated");
             }
             '?' => name.push('x'),
-            '{' => {
-                let group: String = characters.by_ref().take_while(|c| *c != '}').collect();
-                name.push_str(group.split(',').next().unwrap_or_default());
-            }
             '[' => {
                 let group: String = characters.by_ref().take_while(|c| *c != ']').collect();
                 let group = group.trim_start_matches(['!', '^']);
@@ -523,13 +529,44 @@ pub fn file_name(pattern: &str) -> String {
     name
 }
 
-/// A small shell glob matcher: `*`, `?`, `[...]` and `{a,b}`; `*` does not cross `/`.
+/// First balanced `{a,b}` group in `pattern` with at least one top-level comma.
+fn brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
+    let mut start = 0;
+    while let Some(offset) = pattern[start..].find('{') {
+        let open = start + offset;
+        let mut depth = 0;
+        let mut choices = Vec::new();
+        let mut from = open + 1;
+        for (inner, character) in pattern[open..].char_indices() {
+            let index = open + inner;
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        choices.push(&pattern[from..index]);
+                        if choices.len() > 1 {
+                            return Some((open, index, choices));
+                        }
+                        break;
+                    }
+                }
+                ',' if depth == 1 => {
+                    choices.push(&pattern[from..index]);
+                    from = index + 1;
+                }
+                _ => {}
+            }
+        }
+        start = open + 1;
+    }
+    None
+}
+
+/// A small shell glob matcher: `*`, `?`, `[...]` and nested `{a,b}`; `*` does not cross `/`.
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
-    if let Some(open) = pattern.find('{')
-        && let Some(close) = pattern[open..].find('}')
-    {
-        let close = open + close;
-        return pattern[open + 1..close].split(',').any(|choice| {
+    if let Some((open, close, choices)) = brace_group(pattern) {
+        return choices.into_iter().any(|choice| {
             glob_matches(
                 &format!("{}{}{}", &pattern[..open], choice, &pattern[close + 1..]),
                 text,
@@ -601,5 +638,22 @@ mod tests {
             assert_eq!(files.len(), usize::from(made));
             assert_eq!(root.path().join("cwl.output.json").exists(), made);
         }
+    }
+
+    #[test]
+    fn expands_nested_globs() {
+        for pattern in [
+            "{a,{b,c}}.txt",
+            "{{a,b},c}.txt",
+            "out.{html,zip}",
+            "{,x}.txt",
+        ] {
+            let generated = super::file_name(pattern);
+            assert!(
+                super::glob_matches(pattern, &generated),
+                "{pattern} -> {generated}"
+            );
+        }
+        assert_eq!(super::file_name("{a,{b,c}}.txt"), "a.txt");
     }
 }

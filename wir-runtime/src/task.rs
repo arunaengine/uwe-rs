@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cwl_runtime::JavaScriptSettings;
 use cwl_runtime::files::Access;
@@ -29,20 +29,56 @@ const CONTENTS_LIMIT: usize = 64 * 1024;
 pub fn build(
     id: TaskId,
     (path, step): (&str, &str),
-    op: &Op,
-    spec: &wir::Task,
-    bound: &Map<String, Json>,
+    (op, spec, defs): (&Op, &wir::Task, &[TypeDef]),
+    (bound, omitted): (&Map<String, Json>, &HashSet<String>),
     (settings, simulated): (&JavaScriptSettings, bool),
 ) -> Result<Task, String> {
+    let mut param_fallbacks: HashMap<&str, &Json> = HashMap::new();
+    let mut param_ports: HashSet<&str> = HashSet::new();
+    if let Some(check) = &spec.parameter_schema {
+        let mut values = Map::new();
+        for (raw, value) in &check.constants {
+            values.insert(raw.clone(), value.clone());
+        }
+        for (raw, port) in &check.inputs {
+            param_ports.insert(port.as_str());
+            if !omitted.contains(port)
+                && let Some(value) = bound.get(port)
+            {
+                values.insert(raw.clone(), value.clone());
+            } else if let Some(fallback) = check.constants.get(raw) {
+                param_fallbacks.insert(port.as_str(), fallback);
+            }
+        }
+        let findings = tool_definition::parameters::check(&check.schema, &Json::Object(values));
+        if let Some(problem) = findings
+            .into_iter()
+            .find(|finding| finding.fit != tool_definition::Fit::Fits)
+        {
+            return Err(format!("invalid task parameters: {}", problem.reason));
+        }
+    }
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
     let mut staging = Staging::default();
+    let may_stage = |input: &str| {
+        !param_ports.contains(input)
+            && match op.inputs.iter().find(|port| port.name == input) {
+                Some(port) if spec.replaces_entrypoint => {
+                    crate::inputs::has_file_type(&port.r#type, defs)
+                }
+                Some(port) => crate::inputs::holds_files(&port.r#type, defs),
+                None => true,
+            }
+    };
     if let Some(folder) = &spec.staging {
         let names: Vec<&String> = match &spec.staged {
             None => op.inputs.iter().map(|port| &port.name).collect(),
             Some(names) => names.iter().collect(),
         };
         for name in names {
-            staging.job(bound.get(name).unwrap_or(&Json::Null), folder);
+            if may_stage(name) {
+                staging.job(bound.get(name).unwrap_or(&Json::Null), folder);
+            }
         }
     }
     for staged in &spec.files {
@@ -65,10 +101,19 @@ pub fn build(
                 separate,
                 separator,
                 quote,
+                each,
             } => {
-                let value = bound.get(input).unwrap_or(&Json::Null);
-                let texts = staging.texts(value, &format!("inputs/{input}"));
-                let binding = (prefix.as_deref(), *separate, separator.as_deref());
+                let value = param_fallbacks
+                    .get(input.as_str())
+                    .copied()
+                    .or_else(|| bound.get(input))
+                    .unwrap_or(&Json::Null);
+                let texts = match may_stage(input) {
+                    true => staging.texts(value, &format!("inputs/{input}")),
+                    false => plain_texts(value),
+                };
+                let mode = ArrayMode::Input { each: *each };
+                let binding = (prefix.as_deref(), *separate, separator.as_deref(), mode);
                 let raw = spec.shell && !quote;
                 words.extend(
                     bind(value, texts, binding)
@@ -108,24 +153,25 @@ pub fn build(
                     continue;
                 }
                 let texts = staging.words(&given, &value, &format!("arguments/{index}"));
-                let binding = (prefix.as_deref(), *separate, separator.as_deref());
+                let binding = (
+                    prefix.as_deref(),
+                    *separate,
+                    separator.as_deref(),
+                    ArrayMode::ValueFrom,
+                );
                 let raw = spec.shell && !quote;
                 let bound = bind(&value, texts, binding).into_iter();
                 words.extend(bound.map(|word| (word, raw)));
             }
         }
     }
-    let names = streams(spec, bound);
-    let stream = |rule: CaptureRule| {
-        let named = match rule {
-            CaptureRule::Stderr => &names.1,
-            _ => &names.0,
-        };
-        let captured = (spec.captures.iter()).find(|capture| capture.from == rule);
-        (named.clone())
-            .or_else(|| captured.map(|capture| stream_name(&names, &capture.output, &rule)))
-    };
-    let (stdout, stderr) = (stream(CaptureRule::Stdout), stream(CaptureRule::Stderr));
+    if words.iter().any(|(word, _)| word.contains('\0')) {
+        return Err("command arguments cannot contain NUL bytes".into());
+    }
+    if spec.replaces_entrypoint && words.first().is_none_or(|(word, _)| word.trim().is_empty()) {
+        return Err("the command must start with a non-empty executable".into());
+    }
+    let (stdout, stderr) = resolved_streams(spec, bound)?;
     let mut outputs: Vec<String> = stdout.iter().chain(&stderr).cloned().collect();
     for capture in &spec.captures {
         // A pattern of a Directory output ends with `/`, so executors know what to make.
@@ -138,7 +184,18 @@ pub fn build(
         let read = match &capture.from {
             CaptureRule::Stdout => stdout.iter().cloned().collect(),
             CaptureRule::Stderr => stderr.iter().cloned().collect(),
-            rule => patterns(rule, bound, workdir),
+            rule => {
+                let items = patterns(rule, bound, workdir);
+                for pattern in &items {
+                    if !inside(pattern) {
+                        return Err(format!(
+                            "output {}: the pattern {pattern:?}",
+                            capture.output
+                        ));
+                    }
+                }
+                items
+            }
         };
         for pattern in read {
             let names: Vec<String> = (extra.iter())
@@ -158,7 +215,8 @@ pub fn build(
     // Code may name any file it made, so a real run takes them all, as uwe's CWL driver.
     let named = (spec.captures.iter()).any(|capture| {
         let port = op.outputs.iter().find(|port| port.name == capture.output);
-        capture.code.is_some() && port.is_some_and(|port| holds_files(&port.r#type))
+        capture.code.is_some()
+            && port.is_some_and(|port| crate::inputs::holds_files(&port.r#type, defs))
     });
     if named && !simulated && !outputs.iter().any(|output| output == "*") {
         outputs.push("*".into());
@@ -202,6 +260,19 @@ pub fn build(
         true => {
             let mut script = String::new();
             if !redirections.is_empty() {
+                let mut parents = Vec::new();
+                for name in stdout.iter().chain(&stderr) {
+                    if let Some((parent, _)) = name.rsplit_once('/')
+                        && !parent.is_empty()
+                        && !parents.contains(&parent)
+                    {
+                        parents.push(parent);
+                    }
+                }
+                if !parents.is_empty() {
+                    let quoted: Vec<String> = parents.into_iter().map(quote).collect();
+                    script.push_str(&format!("mkdir -p -- {} || exit 1\n", quoted.join(" ")));
+                }
                 script.push_str(&format!("exec {}\n", redirections.join(" ")));
             }
             let quoted: Vec<String> = (words.iter())
@@ -272,6 +343,7 @@ pub fn build(
             true => Network::Allowed,
             false => Network::Denied,
         },
+        replaces_entrypoint: spec.replaces_entrypoint,
         ..Task::default()
     })
 }
@@ -305,7 +377,7 @@ pub fn capture(
         simulated,
         ..
     } = ended;
-    let names = streams(spec, bound);
+    let (stdout, stderr) = resolved_streams(spec, bound)?;
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
     let codes: &[i32] = match spec.success_codes.is_empty() {
         true => &[0],
@@ -353,8 +425,14 @@ pub fn capture(
                     if !inside(&pattern) {
                         return Err(format!("output {}: the pattern {pattern:?}", port.name));
                     }
+                    let branches = wir::expand_braces(&pattern, 256)
+                        .ok_or_else(|| format!("output {}: the pattern {pattern:?}", port.name))?;
                     let mut matched: Vec<&OutputFile> = (outcome.files.iter())
-                        .filter(|file| glob_matches(&pattern, &file.path))
+                        .filter(|file| {
+                            branches
+                                .iter()
+                                .any(|branch| glob_matches(branch, &file.path))
+                        })
                         .filter(|file| !found.iter().any(|known| known.path == file.path))
                         .collect();
                     matched.sort_by(|a, b| a.path.cmp(&b.path));
@@ -363,14 +441,20 @@ pub fn capture(
                 found
             }
             CaptureRule::Results | CaptureRule::Empty => Vec::new(),
-            rule => {
-                let name = stream_name(&names, &port.name, rule);
-                outcome
-                    .files
-                    .iter()
-                    .filter(|file| file.path == name)
-                    .collect()
-            }
+            CaptureRule::Stdout => outcome
+                .files
+                .iter()
+                .filter(|file| {
+                    stdout.as_deref() == Some(wir::normalize_relative(&file.path).as_str())
+                })
+                .collect(),
+            CaptureRule::Stderr => outcome
+                .files
+                .iter()
+                .filter(|file| {
+                    stderr.as_deref() == Some(wir::normalize_relative(&file.path).as_str())
+                })
+                .collect(),
         };
         // Arity counts the matched paths before they become the output value.
         if let Some(arity) = &capture.arity {
@@ -811,12 +895,18 @@ fn entry(file: &OutputFile, format: Option<&str>) -> Json {
     value
 }
 
+#[derive(Clone, Copy)]
+enum ArrayMode {
+    Input { each: bool },
+    ValueFrom,
+}
+
 /// The arguments of an input value from its texts, after its prefix or joined, as CWL binds
 /// a value with a prefix or an item separator.
 fn bind(
     value: &Json,
     texts: Vec<String>,
-    (prefix, separate, separator): (Option<&str>, bool, Option<&str>),
+    (prefix, separate, separator, mode): (Option<&str>, bool, Option<&str>, ArrayMode),
 ) -> Vec<String> {
     let prefixed = |text: String| match (prefix, separate) {
         (Some(prefix), true) => vec![prefix.to_owned(), text],
@@ -827,8 +917,20 @@ fn bind(
         (_, None, None) => texts,
         (Json::Null | Json::Bool(false), _, _) => Vec::new(),
         (Json::Bool(true), Some(prefix), _) => vec![prefix.to_owned()],
-        (Json::Array(items), _, _) if items.is_empty() => Vec::new(),
+        (Json::Array(items), Some(prefix), _) if items.is_empty() => match mode {
+            ArrayMode::ValueFrom => vec![prefix.to_owned()],
+            ArrayMode::Input { .. } => Vec::new(),
+        },
+        (Json::Array(items), None, _) if items.is_empty() => Vec::new(),
         (Json::Array(_), _, Some(separator)) => prefixed(texts.join(separator)),
+        (Json::Array(_), Some(prefix), None)
+            if matches!(mode, ArrayMode::Input { each: true }) && !separate =>
+        {
+            texts
+                .into_iter()
+                .map(|text| format!("{prefix}{text}"))
+                .collect()
+        }
         (Json::Array(_), Some(prefix), None) => {
             [prefix.to_owned()].into_iter().chain(texts).collect()
         }
@@ -1162,9 +1264,21 @@ fn name(named: &Option<FileName>, bound: &Map<String, Json>) -> Option<String> {
     }
 }
 
-/// The names of the stdout and stderr files that a task names, from its input values.
-fn streams(spec: &wir::Task, bound: &Map<String, Json>) -> (Option<String>, Option<String>) {
-    (name(&spec.stdout, bound), name(&spec.stderr, bound))
+/// Resolves an explicit or dynamic stream filename, rejecting empty or non-string values.
+fn stream_declared(
+    label: &str,
+    named: &Option<FileName>,
+    bound: &Map<String, Json>,
+) -> Result<Option<String>, String> {
+    match named.as_ref() {
+        None => Ok(None),
+        Some(FileName::Text(text)) => Ok(Some(text.clone())),
+        Some(FileName::Input { input }) => match bound.get(input) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("{label} input {input} must be a string")),
+        },
+    }
 }
 
 /// The patterns of a glob capture, also from the value of a task input, relative to the
@@ -1251,21 +1365,65 @@ fn directories(r#type: &Type) -> bool {
     }
 }
 
-/// Whether a type may hold Files or Directories; a named type counts.
-fn holds_files(r#type: &Type) -> bool {
-    match r#type {
-        Type::File(_) | Type::Directory | Type::Dynamic | Type::Named(_) => true,
-        Type::Optional(inner) => holds_files(inner),
-        Type::Array(array) => holds_files(&array.items),
-        Type::Union(members) | Type::Tuple(members) => members.iter().any(holds_files),
-        Type::Record(fields) => fields.iter().any(|field| holds_files(&field.r#type)),
-        _ => false,
+/// Renders a non-file parameter value into command words without filesystem staging.
+fn plain_texts(value: &Json) -> Vec<String> {
+    match value {
+        Json::Null => Vec::new(),
+        Json::Bool(flag) => vec![flag.to_string()],
+        Json::Number(number) => match number.as_f64().filter(|_| number.is_f64()) {
+            Some(float) => vec![cwl_runtime::value::plain_float(float)],
+            None => vec![number.to_string()],
+        },
+        Json::String(text) => vec![text.clone()],
+        Json::Array(items) => items.iter().flat_map(plain_texts).collect(),
+        Json::Object(_) => vec![value.to_string()],
     }
 }
 
 /// Whether a pattern is relative and stays inside the working folder.
 fn inside(pattern: &str) -> bool {
-    !pattern.is_empty() && !pattern.starts_with('/') && !pattern.split('/').any(|part| part == "..")
+    wir::inside_workdir(pattern)
+}
+
+/// Resolves and normalizes the single physical filename for stdout and stderr across captures.
+fn resolved_streams(
+    spec: &wir::Task,
+    bound: &Map<String, Json>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let names = (
+        stream_declared("stdout", &spec.stdout, bound)?,
+        stream_declared("stderr", &spec.stderr, bound)?,
+    );
+    let resolve = |label: &str, rule: CaptureRule| -> Result<Option<String>, String> {
+        let named = match rule {
+            CaptureRule::Stderr => &names.1,
+            _ => &names.0,
+        };
+        let captured = (spec.captures.iter()).find(|capture| capture.from == rule);
+        let raw = (named.clone())
+            .or_else(|| captured.map(|capture| stream_name(&names, &capture.output, &rule)));
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        if !inside(&raw) {
+            return Err(format!("{label} path {raw:?} leaves the working folder"));
+        }
+        let normalized = wir::normalize_relative(&raw);
+        if normalized.is_empty() {
+            return Err(format!("{label} path {raw:?} names no file"));
+        }
+        Ok(Some(normalized))
+    };
+    let stdout = resolve("stdout", CaptureRule::Stdout)?;
+    let stderr = resolve("stderr", CaptureRule::Stderr)?;
+    if let (Some(out), Some(err)) = (&stdout, &stderr)
+        && out == err
+    {
+        return Err(format!(
+            "stdout and stderr cannot write to the same file {out:?}"
+        ));
+    }
+    Ok((stdout, stderr))
 }
 
 /// The file that a stream capture of an output reads: the one the task names, else one
@@ -1300,21 +1458,496 @@ mod tests {
             let texts = Staging::default().texts(&value, "inputs/x");
             bind(&value, texts, binding)
         };
-        let flag = (Some("-v"), true, None);
+        let input = ArrayMode::Input { each: false };
+        let each = ArrayMode::Input { each: true };
+        let flag = (Some("-v"), true, None, input);
         assert_eq!(words(json!(true), flag), ["-v"]);
         assert!(words(json!(false), flag).is_empty(), "false gives nothing");
         assert!(words(Json::Null, flag).is_empty());
-        assert_eq!(words(json!(3), (Some("-n"), false, None)), ["-n3"]);
+        assert_eq!(words(json!(3), (Some("-n"), false, None, input)), ["-n3"]);
         assert_eq!(words(json!(["a", "b"]), flag), ["-v", "a", "b"]);
         assert_eq!(
-            words(json!([1, 2]), (Some("-l"), true, Some(","))),
+            words(json!(["a", "b"]), (Some("-I"), false, None, input)),
+            ["-I", "a", "b"]
+        );
+        assert_eq!(
+            words(json!(["a", "b"]), (Some("--in="), false, None, each)),
+            ["--in=a", "--in=b"]
+        );
+        assert_eq!(
+            words(json!([1, 2]), (Some("-l"), true, Some(","), input)),
             ["-l", "1,2"]
         );
         assert!(
             words(json!([]), flag).is_empty(),
             "an empty array gives nothing"
         );
-        assert_eq!(words(json!(true), (None, true, None)), ["true"]);
+        assert_eq!(
+            words(json!([]), (Some("-f"), true, None, ArrayMode::ValueFrom)),
+            ["-f"],
+            "CWL valueFrom keeps prefix on empty array"
+        );
+        assert_eq!(
+            words(
+                json!([]),
+                (Some("-f"), false, Some(","), ArrayMode::ValueFrom)
+            ),
+            ["-f"],
+            "CWL valueFrom with separator still keeps prefix on empty array"
+        );
+        assert_eq!(words(json!(true), (None, true, None, input)), ["true"]);
+    }
+
+    #[test]
+    fn enforces_task_guards() {
+        let settings = JavaScriptSettings::default();
+        let none = HashSet::new();
+        let make_op = |spec: wir::Task, inputs: Vec<Port>, outputs: Vec<Port>| {
+            let op = Op {
+                path: "step".into(),
+                kind: wir::Kind::Task(spec.clone()),
+                inputs,
+                outputs,
+                after: Vec::new(),
+                depends: None,
+                handles: Vec::new(),
+                effects: Vec::new(),
+                attributes: Default::default(),
+                origin: None,
+                values: Default::default(),
+            };
+            (op, spec)
+        };
+        let file_port = |name: &str| Port {
+            name: name.into(),
+            r#type: Type::File(Default::default()),
+            flow: Default::default(),
+            default: None,
+        };
+        // Brace-escaped glob, newline, NUL argument and colliding streams fail before dispatch.
+        for bad_glob in ["{a,/etc/passwd}", "{a,../secret}", "out\n/etc/passwd"] {
+            let (op, spec) = make_op(
+                wir::Task {
+                    command: vec![Argument::Text("echo".into())],
+                    captures: vec![wir::Capture {
+                        output: "out".into(),
+                        from: CaptureRule::Glob(bad_glob.into()),
+                        load_contents: false,
+                        optional: false,
+                        arity: None,
+                        listing: None,
+                        code: None,
+                        format: None,
+                    }],
+                    ..wir::Task::default()
+                },
+                Vec::new(),
+                vec![file_port("out")],
+            );
+            assert!(
+                build(
+                    TaskId(1),
+                    ("step", "step"),
+                    (&op, &spec, &[]),
+                    (&Map::new(), &none),
+                    (&settings, true)
+                )
+                .is_err(),
+                "{bad_glob}"
+            );
+        }
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("a\0b".into())],
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            build(
+                TaskId(1),
+                ("step", "step"),
+                (&op, &spec, &[]),
+                (&Map::new(), &none),
+                (&settings, true)
+            )
+            .is_err()
+        );
+        // Entrypoint replacement and parameter schema validation before dispatch.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("sort".into())],
+                replaces_entrypoint: true,
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({
+                        "type": "object",
+                        "properties": {"threads": {"type": "integer", "minimum": 1}},
+                        "required": ["threads"]
+                    }),
+                    inputs: std::collections::BTreeMap::from([(
+                        "threads".into(),
+                        "threads".into(),
+                    )]),
+                    constants: std::collections::BTreeMap::new(),
+                }),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "threads".into(),
+                r#type: Type::Int,
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let ok = build(
+            TaskId(1),
+            ("step", "step"),
+            (&op, &spec, &[]),
+            (&Map::from_iter([("threads".into(), json!(4))]), &none),
+            (&settings, true),
+        )
+        .expect("valid threads");
+        assert!(ok.replaces_entrypoint);
+        let rejected = build(
+            TaskId(2),
+            ("step", "step"),
+            (&op, &spec, &[]),
+            (&Map::from_iter([("threads".into(), json!(0))]), &none),
+            (&settings, true),
+        )
+        .expect_err("threads=0 violates minimum: 1");
+        assert!(rejected.contains("invalid task parameters"), "{rejected}");
+        // Two stdout captures without an explicit filename share one redirected file.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into()), Argument::Text("hi".into())],
+                captures: vec![
+                    wir::Capture {
+                        output: "first".into(),
+                        from: CaptureRule::Stdout,
+                        load_contents: false,
+                        optional: false,
+                        arity: None,
+                        listing: None,
+                        code: None,
+                        format: None,
+                    },
+                    wir::Capture {
+                        output: "second".into(),
+                        from: CaptureRule::Stdout,
+                        load_contents: false,
+                        optional: false,
+                        arity: None,
+                        listing: None,
+                        code: None,
+                        format: None,
+                    },
+                ],
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            vec![file_port("first"), file_port("second")],
+        );
+        let built = build(
+            TaskId(3),
+            ("step", "step"),
+            (&op, &spec, &[]),
+            (&Map::new(), &none),
+            (&settings, true),
+        )
+        .expect("builds");
+        assert_eq!(built.outputs, ["first.stdout"]);
+        let outcome = Outcome {
+            files: vec![OutputFile {
+                path: "first.stdout".into(),
+                location: "/tmp/first.stdout".into(),
+                directory: false,
+                size: Some(3),
+                digest: None,
+            }],
+            ..Outcome::default()
+        };
+        let ended = Ended {
+            outcome: &outcome,
+            files: None,
+            bound: &Map::new(),
+            inputs: &[],
+            simulated: true,
+            settings: &settings,
+            access: &Access::default(),
+        };
+        let (values, empty) = capture(&spec, &op.outputs, ended, &[]).expect("captures both");
+        assert!(empty.is_empty());
+        assert_eq!(values["first"]["location"], "/tmp/first.stdout");
+        assert_eq!(values["second"]["location"], "/tmp/first.stdout");
+
+        // Normalized stream collision (`log` vs `./log`) and empty executable fail before dispatch.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                stdout: Some(FileName::Text("log".into())),
+                stderr: Some(FileName::Text("./log".into())),
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            build(
+                TaskId(4),
+                ("step", "step"),
+                (&op, &spec, &[]),
+                (&Map::new(), &none),
+                (&settings, true)
+            )
+            .is_err()
+        );
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text(" ".into())],
+                replaces_entrypoint: true,
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            build(
+                TaskId(5),
+                ("step", "step"),
+                (&op, &spec, &[]),
+                (&Map::new(), &none),
+                (&settings, true)
+            )
+            .is_err()
+        );
+
+        // Empty dynamic stream name fails instead of falling back to capture-derived filename.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                stdout: Some(FileName::Input {
+                    input: "out_name".into(),
+                }),
+                captures: vec![wir::Capture {
+                    output: "out".into(),
+                    from: CaptureRule::Stdout,
+                    load_contents: false,
+                    optional: false,
+                    arity: None,
+                    listing: None,
+                    code: None,
+                    format: None,
+                }],
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "out_name".into(),
+                r#type: Type::String,
+                flow: Default::default(),
+                default: None,
+            }],
+            vec![file_port("out")],
+        );
+        assert!(
+            build(
+                TaskId(7),
+                ("step", "step"),
+                (&op, &spec, &[]),
+                (&Map::from_iter([("out_name".into(), json!(""))]), &none),
+                (&settings, true)
+            )
+            .is_err(),
+            "empty dynamic stdout filename must fail"
+        );
+
+        // Dynamic parameter presence: explicit null behind $ref passes, omitted key fails required.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({
+                        "$defs": {"maybe_int": {"type": ["integer", "null"]}},
+                        "type": "object",
+                        "properties": {"seed": {"$ref": "#/$defs/maybe_int"}},
+                        "required": ["seed"]
+                    }),
+                    inputs: std::collections::BTreeMap::from([("seed".into(), "seed".into())]),
+                    constants: std::collections::BTreeMap::new(),
+                }),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "seed".into(),
+                r#type: Type::Optional(Box::new(Type::Int)),
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let null_bound = Map::from_iter([("seed".into(), Json::Null)]);
+        let omitted_seed = HashSet::from(["seed".to_owned()]);
+        build(
+            TaskId(8),
+            ("step", "step"),
+            (&op, &spec, &[]),
+            (&null_bound, &none),
+            (&settings, true),
+        )
+        .expect("explicit null passes required $ref nullable schema");
+        assert!(
+            build(
+                TaskId(9),
+                ("step", "step"),
+                (&op, &spec, &[]),
+                (&null_bound, &omitted_seed),
+                (&settings, true),
+            )
+            .is_err(),
+            "omitted optional input must fail required even when nullable"
+        );
+
+        // Nested brace pattern matches in capture and explicit null constant passes schema check.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({
+                        "type": "object",
+                        "properties": {"seed": {"type": ["integer", "null"]}},
+                        "required": ["seed"]
+                    }),
+                    inputs: std::collections::BTreeMap::new(),
+                    constants: std::collections::BTreeMap::from([("seed".into(), Json::Null)]),
+                }),
+                captures: vec![wir::Capture {
+                    output: "out".into(),
+                    from: CaptureRule::Glob("{a,{b,c}}.txt".into()),
+                    load_contents: false,
+                    optional: false,
+                    arity: None,
+                    listing: None,
+                    code: None,
+                    format: None,
+                }],
+                ..wir::Task::default()
+            },
+            Vec::new(),
+            vec![file_port("out")],
+        );
+        build(
+            TaskId(6),
+            ("step", "step"),
+            (&op, &spec, &[]),
+            (&Map::new(), &none),
+            (&settings, true),
+        )
+        .expect("explicit null constant passes required nullable schema");
+
+        let nested_outcome = Outcome {
+            files: vec![OutputFile {
+                path: "b.txt".into(),
+                location: "/tmp/b.txt".into(),
+                directory: false,
+                size: Some(1),
+                digest: None,
+            }],
+            ..Outcome::default()
+        };
+        let nested_ended = Ended {
+            outcome: &nested_outcome,
+            files: None,
+            bound: &Map::new(),
+            inputs: &[],
+            simulated: true,
+            settings: &settings,
+            access: &Access::default(),
+        };
+        let (nested_values, _) =
+            capture(&spec, &op.outputs, nested_ended, &[]).expect("matches nested brace");
+        assert_eq!(nested_values["out"]["location"], "/tmp/b.txt");
+
+        // Bulk `staging` skips declared parameter ports even when values are file-shaped objects.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into()), Argument::input("cfg")],
+                staging: Some("/stage".into()),
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({"type": "object", "properties": {"cfg": {"type": "object"}}}),
+                    inputs: std::collections::BTreeMap::from([("cfg".into(), "cfg".into())]),
+                    constants: std::collections::BTreeMap::new(),
+                }),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "cfg".into(),
+                r#type: Type::Map(wir::MapType {
+                    key: wir::KeyType::String,
+                    value: Box::new(Type::Dynamic),
+                }),
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let staged_task = build(
+            TaskId(10),
+            ("step", "step"),
+            (&op, &spec, &[]),
+            (
+                &Map::from_iter([(
+                    "cfg".into(),
+                    json!({"class": "File", "location": "/etc/passwd"}),
+                )]),
+                &none,
+            ),
+            (&settings, true),
+        )
+        .expect("builds without staging param");
+        assert!(
+            staged_task.inputs.is_empty(),
+            "bulk staging must skip parameter ports: {:?}",
+            staged_task.inputs
+        );
+
+        // Named file type on a container task resolves through document definitions and stages.
+        let defs = vec![TypeDef {
+            name: "Reads".into(),
+            r#type: Type::File(wir::FileType::default()),
+        }];
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("cat".into()), Argument::input("reads")],
+                replaces_entrypoint: true,
+                staging: Some("/stage".into()),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "reads".into(),
+                r#type: Type::Named("Reads".into()),
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let named_task = build(
+            TaskId(11),
+            ("step", "step"),
+            (&op, &spec, &defs),
+            (
+                &Map::from_iter([(
+                    "reads".into(),
+                    json!({"class": "File", "location": "/data/a.fq", "basename": "a.fq"}),
+                )]),
+                &none,
+            ),
+            (&settings, true),
+        )
+        .expect("builds container task with named file type");
+        assert_eq!(named_task.inputs.len(), 1, "{:?}", named_task.inputs);
+        assert_eq!(named_task.command, ["cat", "/stage/0/a.fq"]);
     }
 
     #[test]
@@ -1716,9 +2349,8 @@ mod tests {
         let task = build(
             TaskId(1),
             ("sort", "sort"),
-            &op,
-            &spec,
-            &bound,
+            (&op, &spec, &[]),
+            (&bound, &HashSet::new()),
             (&settings, false),
         );
         assert_eq!(
@@ -1929,9 +2561,8 @@ mod tests {
             let task = build(
                 TaskId(1),
                 ("echo", "echo"),
-                &op,
-                &spec,
-                &bound,
+                (&op, &spec, &[]),
+                (&bound, &HashSet::new()),
                 (&settings, false),
             );
             task.unwrap().command
@@ -1986,9 +2617,8 @@ mod tests {
         let task = build(
             TaskId(1),
             ("cat", "cat"),
-            &op,
-            &spec,
-            &bound,
+            (&op, &spec, &[]),
+            (&bound, &HashSet::new()),
             (&settings, false),
         );
         let task = task.unwrap();
@@ -2022,5 +2652,120 @@ mod tests {
                 .unwrap();
         let missing = attach(&mut value, &required, &outcome, &[]).unwrap_err();
         assert!(missing.contains("a.bam.csi"), "{missing}");
+    }
+
+    #[test]
+    fn makes_stream_parents() {
+        let settings = JavaScriptSettings::default();
+        let none = HashSet::new();
+        let file_port = |name: &str| Port {
+            name: name.to_owned(),
+            r#type: Type::File(wir::FileType::default()),
+            flow: Default::default(),
+            default: None,
+        };
+        let capture_rule = |output: &str, from: CaptureRule| wir::Capture {
+            output: output.to_owned(),
+            from,
+            load_contents: false,
+            optional: false,
+            arity: None,
+            listing: None,
+            code: None,
+            format: None,
+        };
+        let nested_task = wir::Task {
+            command: vec![Argument::Raw {
+                raw: "printf ok; printf oops >&2".into(),
+            }],
+            shell: true,
+            stdout: Some(FileName::Text("results/out.txt".into())),
+            stderr: Some(FileName::Text("logs/sub/err.txt".into())),
+            captures: vec![
+                capture_rule("out_file", CaptureRule::Stdout),
+                capture_rule("err_file", CaptureRule::Stderr),
+            ],
+            ..wir::Task::default()
+        };
+        let nested_op = Op {
+            path: "step".into(),
+            kind: wir::Kind::Task(nested_task.clone()),
+            inputs: Vec::new(),
+            outputs: vec![file_port("out_file"), file_port("err_file")],
+            after: Vec::new(),
+            depends: None,
+            handles: Vec::new(),
+            effects: Vec::new(),
+            attributes: Default::default(),
+            origin: None,
+            values: Default::default(),
+        };
+        let built = build(
+            TaskId(1),
+            ("step", "step"),
+            (&nested_op, &nested_task, &[]),
+            (&Map::new(), &none),
+            (&settings, false),
+        )
+        .expect("builds nested stream task");
+        let script = built.script.as_deref().expect("shell script");
+        assert!(
+            script.starts_with(
+                "mkdir -p -- results logs/sub || exit 1\nexec > results/out.txt 2> logs/sub/err.txt\n"
+            ),
+            "unexpected script: {script}"
+        );
+        #[cfg(unix)]
+        {
+            let folder = tempfile::tempdir().expect("tempdir");
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .current_dir(folder.path())
+                .status()
+                .expect("runs shell script");
+            assert!(status.success(), "script failed: {status}");
+            assert_eq!(
+                std::fs::read_to_string(folder.path().join("results/out.txt")).unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                std::fs::read_to_string(folder.path().join("logs/sub/err.txt")).unwrap(),
+                "oops"
+            );
+        }
+
+        let flat_task = wir::Task {
+            command: vec![Argument::Text("echo".into()), Argument::Text("hi".into())],
+            stdout: Some(FileName::Text("out.txt".into())),
+            captures: vec![capture_rule("out_file", CaptureRule::Stdout)],
+            ..wir::Task::default()
+        };
+        let flat_op = Op {
+            path: "flat".into(),
+            kind: wir::Kind::Task(flat_task.clone()),
+            inputs: Vec::new(),
+            outputs: vec![file_port("out_file")],
+            after: Vec::new(),
+            depends: None,
+            handles: Vec::new(),
+            effects: Vec::new(),
+            attributes: Default::default(),
+            origin: None,
+            values: Default::default(),
+        };
+        let flat_built = build(
+            TaskId(2),
+            ("flat", "flat"),
+            (&flat_op, &flat_task, &[]),
+            (&Map::new(), &none),
+            (&settings, false),
+        )
+        .expect("builds flat stream task");
+        let flat_script = flat_built.script.as_deref().expect("flat shell script");
+        assert!(
+            !flat_script.contains("mkdir -p"),
+            "flat stream should not emit mkdir: {flat_script}"
+        );
     }
 }

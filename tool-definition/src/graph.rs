@@ -2,14 +2,14 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::conditions::Fact;
 use crate::connection::{self, Check, FormatMatch, Supply};
-use crate::definition::{Definition, InputPort};
+use crate::definition::{Cardinality, Definition, InputPort, PortKind, SourceKind, ValueType};
 use crate::finding::{Aspect, Finding, Fit, worst};
 use crate::parameters;
 
@@ -34,6 +34,12 @@ pub struct Node {
     /// Inputs fed from outside the graph, like workflow inputs, by input name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Supply>,
+    /// Parameter names fed by optional null-only inputs that may be omitted or `null`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub null_params: BTreeSet<String>,
+    /// Extra command line arguments appended after the tool's bound options.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
 }
 
 /// A connection from an output of one node to an input of another.
@@ -126,22 +132,68 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
             Json::Null => Json::Object(Default::default()),
             values => values.clone(),
         };
-        findings.extend(parameters::check(&definition.parameters, &values));
-        let mut inputs = BTreeMap::new();
-        let mut over = Vec::new();
-        for (name, supply) in &node.given {
-            let Some(port) = declared(definition, name, &values) else {
-                let reason = format!("the tool has no input {name}");
-                findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
-                continue;
-            };
-            let given = connection::check(supply, port);
-            if given.scatter {
-                over.push(name.clone());
-            }
-            findings.extend(given.findings);
-            inputs.insert(name.clone(), supply.clone());
+        if !node.extra_args.is_empty() && !definition.runs_command() {
+            let reason = format!(
+                "extra_args requires a container tool with a command, which {} is not",
+                definition.id
+            );
+            findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, reason));
         }
+        let mut inputs = BTreeMap::new();
+        let mut dynamic = BTreeSet::new();
+        let mut over = Vec::new();
+        let nextflow = definition
+            .source
+            .as_ref()
+            .is_some_and(|source| matches!(source.kind, SourceKind::Nextflow | SourceKind::NfCore));
+        for (name, supply) in &node.given {
+            if let Some(port) = declared(definition, name, &values) {
+                let given = connection::check(supply, port);
+                if given.scatter {
+                    over.push(name.clone());
+                }
+                findings.extend(given.findings);
+                inputs.insert(name.clone(), supply.clone());
+                continue;
+            }
+            if let Some(schema) = parameter_property(&definition.parameters, name) {
+                if let Some(problem) =
+                    check_parameter_supply(name, supply, &definition.parameters, &schema)
+                {
+                    findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, problem));
+                }
+                dynamic.insert(name.clone());
+                continue;
+            }
+            if nextflow && name == "meta" {
+                continue;
+            }
+            let reason = format!("the tool has no input {name}");
+            findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
+        }
+        for name in &node.null_params {
+            if let Some(schema) = parameter_property(&definition.parameters, name) {
+                let resolved = parameters::resolve_ref(&definition.parameters, &schema);
+                if !matches_schema_type("null", resolved) {
+                    let reason = format!("parameter {name} does not accept a value of type null");
+                    findings.push(Finding::new(Aspect::Parameter, Fit::DoesNotFit, reason));
+                }
+                dynamic.insert(name.clone());
+                continue;
+            }
+            if nextflow && name == "meta" {
+                continue;
+            }
+            let reason = format!("the tool has no input {name}");
+            findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
+        }
+        let mut checked = values.clone();
+        parameters::apply_defaults(&definition.parameters, &mut checked, &dynamic);
+        findings.extend(parameters::check_with_dynamic(
+            &definition.parameters,
+            &checked,
+            &dynamic,
+        ));
         for (number, edge) in graph.edges.iter().enumerate() {
             if edge.to.node != node.id {
                 continue;
@@ -188,6 +240,76 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
         .max()
         .unwrap_or(Fit::Fits);
     Report { fit, nodes, edges }
+}
+
+fn parameter_property(schema: &Json, name: &str) -> Option<Json> {
+    parameters::properties(schema).remove(name)
+}
+
+fn check_parameter_supply(
+    name: &str,
+    supply: &Supply,
+    root: &Json,
+    schema: &Json,
+) -> Option<String> {
+    let (scope, schema) = parameters::resolve_ref_in(root, schema);
+    let given = match supply.shape.cardinality {
+        Cardinality::List | Cardinality::Pair => "array",
+        Cardinality::One => match supply.kind {
+            PortKind::Value(ValueType::Integer) => "integer",
+            PortKind::Value(ValueType::Number) => "number",
+            PortKind::Value(ValueType::Boolean) => "boolean",
+            PortKind::Value(ValueType::String) => "string",
+            PortKind::Value(ValueType::Array) => "array",
+            PortKind::Value(ValueType::Object) => "object",
+            PortKind::File => return Some(format!("parameter {name} cannot take a file")),
+            PortKind::Directory => {
+                return Some(format!("parameter {name} cannot take a directory"));
+            }
+        },
+    };
+    if !matches_schema_type(given, schema) {
+        return Some(format!(
+            "parameter {name} does not accept a value of type {given}"
+        ));
+    }
+    if given == "array"
+        && matches!(
+            supply.shape.cardinality,
+            Cardinality::List | Cardinality::Pair
+        )
+        && let Some(items) = schema.get("items")
+    {
+        let items = parameters::resolve_ref(scope, items);
+        let item = match supply.kind {
+            PortKind::Value(ValueType::Integer) => "integer",
+            PortKind::Value(ValueType::Number) => "number",
+            PortKind::Value(ValueType::Boolean) => "boolean",
+            PortKind::Value(ValueType::String) => "string",
+            PortKind::Value(ValueType::Array) => "array",
+            PortKind::Value(ValueType::Object) => "object",
+            PortKind::File | PortKind::Directory => {
+                return Some(format!(
+                    "parameter {name} cannot take file or directory items"
+                ));
+            }
+        };
+        if !matches_schema_type(item, items) {
+            return Some(format!(
+                "parameter {name} items do not accept values of type {item}"
+            ));
+        }
+    }
+    None
+}
+
+fn matches_schema_type(given: &str, schema: &Json) -> bool {
+    let allows = |wanted: &str| wanted == given || (given == "integer" && wanted == "number");
+    match schema.get("type") {
+        Some(Json::String(wanted)) => allows(wanted),
+        Some(Json::Array(wanted)) => wanted.iter().filter_map(Json::as_str).any(allows),
+        _ => true,
+    }
 }
 
 /// The node indexes with producers before consumers, then the nodes of cycles in graph order,

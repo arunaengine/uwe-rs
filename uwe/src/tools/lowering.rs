@@ -8,17 +8,20 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json, json};
-use tool_definition::{Cardinality, Definition, Fit, PortKind, Report, SourceKind, ValueType};
+use tool_definition::{
+    Cardinality, Definition, Fit, Graph as ToolGraph, PortKind, Report, SourceKind, Supply,
+    ValueType,
+};
 use wir::{
-    ArrayType, Document, Edge, Endpoint, Field, FileType, Graph, Kind, Language, Native, Op,
-    Origin, Port, Source, Type,
+    ArrayType, Document, Edge, Endpoint, Field, FileType, Graph, KeyType, Kind, Language, MapType,
+    Native, Op, Origin, Port, Source, Type,
 };
 
-use super::composed::ComposedWorkflow;
+use super::composed::{ComposedInput, ComposedWorkflow};
 use super::library::ToolLibrary;
 
 /// The EDAM namespace, for the formats that the schema of the inputs names.
-const EDAM: &str = "http://edamontology.org/";
+pub(super) const EDAM: &str = "http://edamontology.org/";
 
 /// A lowered workflow: its wir document, the files it needs that lowering made, and the JSON
 /// Schema keywords of the ports of its entry graph.
@@ -106,6 +109,8 @@ pub fn lower(
     let mut graphs = Vec::new();
     let mut annotations = BTreeMap::new();
     let fed = fed_ports(workflow);
+    let supplies = node_supplies(&graph, &tools);
+    let empty_supplies = BTreeMap::new();
     for (node, verdict) in workflow.graph.nodes.iter().zip(&report.nodes) {
         let refuse = |reason: String| LoweringError::Node {
             node: node.id.clone(),
@@ -119,6 +124,30 @@ pub fn lower(
         })?;
         let definition = &entry.definition;
         let path = name(&node.id);
+        let empty = BTreeSet::new();
+        let ports = fed.get(node.id.as_str()).unwrap_or(&empty);
+        if definition.runs_command() {
+            let input_supplies = supplies.get(&node.id).unwrap_or(&empty_supplies);
+            let lowered = super::container::lower_task(
+                (workflow, node, verdict, definition),
+                (ports, input_supplies, entry.origin.as_deref()),
+            )
+            .map_err(refuse)?;
+            let outputs = finish_node(
+                &path,
+                lowered.op,
+                (&lowered.inputs, lowered.outputs, &lowered.over),
+                (&mut ops, &mut graphs),
+            );
+            planned.push(Planned { path, outputs });
+            continue;
+        }
+        if !node.extra_args.is_empty() {
+            return Err(refuse(format!(
+                "extra_args requires a container tool with a command, which {} is not",
+                definition.id
+            )));
+        }
         let source = (definition.source.as_ref())
             .ok_or_else(|| refuse(format!("the tool {} names no source to run", definition.id)))?;
         // A tool of a packed CWL document names its process after the `#` of its address.
@@ -134,13 +163,15 @@ pub fn lower(
             SourceKind::Snakemake => (Language::Snakemake, Some(definition.id.clone())),
             SourceKind::Argo => (Language::Argo, None),
             SourceKind::NfCore | SourceKind::Nextflow => (Language::Nextflow, Some("node".into())),
-            SourceKind::Container | SourceKind::Other => {
+            SourceKind::Container => {
+                let reason = format!("the container tool {} has no command to run", definition.id);
+                return Err(refuse(reason));
+            }
+            SourceKind::Other => {
                 let reason = format!("the tool {} has no source that uwe runs", definition.id);
                 return Err(refuse(reason));
             }
         };
-        let empty = BTreeSet::new();
-        let ports = fed.get(node.id.as_str()).unwrap_or(&empty);
         let mut inputs = Vec::new();
         let mut over = Vec::new();
         // Inputs that nothing feeds stay out, so the block of the tool takes its defaults.
@@ -178,7 +209,7 @@ pub fn lower(
         for (key, value) in &values {
             inputs.push(Port {
                 name: name(key),
-                r#type: json_type(value),
+                r#type: json_type(value).map_err(refuse)?,
                 flow: Default::default(),
                 default: Some(value.clone()),
             });
@@ -188,10 +219,9 @@ pub fn lower(
             for end in input.to.iter().filter(|end| end.node == node.id) {
                 let parameter = definition.input(&end.port).is_none();
                 if parameter && !values.contains_key(&end.port) {
-                    let shape = input.supply.shape.cardinality;
                     inputs.push(Port {
                         name: name(&end.port),
-                        r#type: port_type(input.supply.kind, shape, true),
+                        r#type: input_wir_type(input),
                         flow: Default::default(),
                         default: None,
                     });
@@ -322,36 +352,12 @@ pub fn lower(
             }),
             values: Default::default(),
         };
-        let scatter = !over.is_empty();
-        if scatter {
-            let body = format!("{path}.round");
-            let items: Vec<Port> = (inputs.iter())
-                .map(|port| match over.contains(&port.name) {
-                    true => Port {
-                        r#type: item_of(&port.r#type),
-                        ..port.clone()
-                    },
-                    false => port.clone(),
-                })
-                .collect();
-            let inner = Op {
-                inputs: items.clone(),
-                ..op
-            };
-            graphs.push(body_graph(&body, inner, &items, &outputs));
-            ops.push(map_op(&path, &body, &inputs, &outputs, &over));
-        } else {
-            ops.push(op);
-        }
-        let outputs = (outputs.into_iter())
-            .map(|port| match scatter {
-                true => Port {
-                    r#type: array(port.r#type.clone()),
-                    ..port
-                },
-                false => port,
-            })
-            .collect();
+        let outputs = finish_node(
+            &path,
+            op,
+            (&inputs, outputs, &over),
+            (&mut ops, &mut graphs),
+        );
         planned.push(Planned { path, outputs });
     }
     let endpoint = |end: &tool_definition::End| Endpoint {
@@ -372,10 +378,7 @@ pub fn lower(
         .collect();
     let mut entry_inputs = Vec::new();
     for input in &workflow.inputs {
-        let shape = input.supply.shape.cardinality;
-        // An input with a default always has a value, so the ports it feeds may require one.
-        let required = input.required || input.default.is_some();
-        let mut r#type = port_type(input.supply.kind, shape, required);
+        let mut r#type = input_wir_type(input);
         // A file without a format of its own takes the one format that the input declares.
         if let [format] = input.supply.formats.as_slice() {
             let iri = format!("{EDAM}{}", tool_definition::edam::term_id(format));
@@ -529,7 +532,46 @@ pub fn name(text: &str) -> String {
     }
 }
 
-fn array(item: Type) -> Type {
+/// Adds `op` directly or wrapped in a `Map` op when `over` is non-empty; returns entry outputs.
+fn finish_node(
+    path: &str,
+    op: Op,
+    (inputs, outputs, over): (&[Port], Vec<Port>, &[String]),
+    (ops, graphs): (&mut Vec<Op>, &mut Vec<Graph>),
+) -> Vec<Port> {
+    let scatter = !over.is_empty();
+    if scatter {
+        let body = format!("{path}.round");
+        let items: Vec<Port> = (inputs.iter())
+            .map(|port| match over.contains(&port.name) {
+                true => Port {
+                    r#type: item_of(&port.r#type),
+                    ..port.clone()
+                },
+                false => port.clone(),
+            })
+            .collect();
+        let inner = Op {
+            inputs: items.clone(),
+            ..op
+        };
+        graphs.push(body_graph(&body, inner, &items, &outputs));
+        ops.push(map_op(path, &body, inputs, &outputs, over));
+    } else {
+        ops.push(op);
+    }
+    (outputs.into_iter())
+        .map(|port| match scatter {
+            true => Port {
+                r#type: array(port.r#type.clone()),
+                ..port
+            },
+            false => port,
+        })
+        .collect()
+}
+
+pub(super) fn array(item: Type) -> Type {
     Type::Array(ArrayType {
         items: Box::new(item),
         nonempty: false,
@@ -544,7 +586,7 @@ fn item_of(r#type: &Type) -> Type {
 }
 
 /// The wir type of a port of a tool definition.
-fn port_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
+pub(super) fn port_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
     let item = match kind {
         PortKind::File => Type::File(FileType::default()),
         PortKind::Directory => Type::Directory,
@@ -599,35 +641,195 @@ fn schema_type(schema: &Json) -> Option<Type> {
     })
 }
 
+/// Whether an optional composed input's wir port must permit JSON `null`.
+fn input_accepts_null(input: &ComposedInput) -> bool {
+    let non_null_default = input.default.as_ref().is_some_and(|value| !value.is_null());
+    input.nullable
+        || input.default.as_ref().is_some_and(Json::is_null)
+        || (!input.required && !non_null_default)
+}
+
+/// Maps a composed workflow input (single-, multi-, or null-type) to its wir port type,
+/// preserving required presence separately from nullability.
+pub(super) fn input_wir_type(input: &ComposedInput) -> Type {
+    let shape = input.supply.shape.cardinality;
+    let must_supply = input.required && input.default.is_none();
+    if input.kinds.is_empty() && input.nullable {
+        return match must_supply {
+            true => Type::Null,
+            false => Type::Optional(Box::new(Type::Null)),
+        };
+    }
+    if must_supply && input.nullable {
+        let mut members: Vec<Type> = match input.kinds.is_empty() {
+            true => vec![task_value_type(input.supply.kind, shape, true)],
+            false => input
+                .kinds
+                .iter()
+                .map(|kind| task_value_type(*kind, shape, true))
+                .collect(),
+        };
+        members.push(Type::Null);
+        return Type::Union(members);
+    }
+    let required = !input_accepts_null(input);
+    if input.kinds.len() > 1 {
+        let members: Vec<Type> = input
+            .kinds
+            .iter()
+            .map(|kind| task_value_type(*kind, shape, true))
+            .collect();
+        let union = Type::Union(members);
+        return match required {
+            true => union,
+            false => Type::Optional(Box::new(union)),
+        };
+    }
+    match input.supply.kind {
+        PortKind::Value(ValueType::Array | ValueType::Object) => {
+            task_value_type(input.supply.kind, shape, required)
+        }
+        _ => port_type(input.supply.kind, shape, required),
+    }
+}
+
+/// The wir type of a value port on entry graphs and container tasks, keeping arrays dynamic and
+/// objects as string-keyed maps so required object ports still reject missing values and scalars.
+pub(super) fn task_value_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
+    let item = match kind {
+        PortKind::Value(ValueType::Array) => array(Type::Dynamic),
+        PortKind::Value(ValueType::Object) => Type::Map(MapType {
+            key: KeyType::String,
+            value: Box::new(Type::Dynamic),
+        }),
+        _ => return port_type(kind, cardinality, required),
+    };
+    let shaped = match cardinality {
+        Cardinality::One => item,
+        Cardinality::List => array(item),
+        Cardinality::Pair => Type::Tuple(vec![item.clone(), item]),
+    };
+    match required {
+        true => shaped,
+        false => Type::Optional(Box::new(shaped)),
+    }
+}
+
+/// Resolves each node's incoming port supplies in topological order so followed output formats
+/// propagate through multi-step composed workflows.
+fn node_supplies(
+    graph: &ToolGraph,
+    tools: &[Definition],
+) -> BTreeMap<String, BTreeMap<String, Supply>> {
+    let count = graph.nodes.len();
+    let index: BTreeMap<&str, usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(at, node)| (node.id.as_str(), at))
+        .collect();
+    let mut waiting = vec![0usize; count];
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for edge in &graph.edges {
+        if let (Some(&from), Some(&to)) = (
+            index.get(edge.from.node.as_str()),
+            index.get(edge.to.node.as_str()),
+        ) {
+            waiting[to] += 1;
+            next[from].push(to);
+        }
+    }
+    let mut order: Vec<usize> = (0..count).filter(|at| waiting[*at] == 0).collect();
+    let mut done = 0;
+    while done < order.len() {
+        for &to in &next[order[done]] {
+            waiting[to] -= 1;
+            if waiting[to] == 0 {
+                order.push(to);
+            }
+        }
+        done += 1;
+    }
+    let mut outputs: Vec<BTreeMap<String, Supply>> = vec![BTreeMap::new(); count];
+    let mut resolved = BTreeMap::new();
+    for at in order {
+        let node = &graph.nodes[at];
+        let mut inputs = node.given.clone();
+        for edge in graph.edges.iter().filter(|edge| edge.to.node == node.id) {
+            if let Some(&from) = index.get(edge.from.node.as_str())
+                && let Some(supply) = outputs[from].get(&edge.from.port)
+            {
+                inputs.insert(edge.to.port.clone(), supply.clone());
+            }
+        }
+        if let Some(tool) = tools
+            .iter()
+            .find(|tool| tool.id == node.tool && tool.version == node.version)
+        {
+            for output in &tool.outputs {
+                if let Some(supply) = Supply::output(tool, &output.name, &inputs, false) {
+                    outputs[at].insert(output.name.clone(), supply);
+                }
+            }
+        }
+        resolved.insert(node.id.clone(), inputs);
+    }
+    resolved
+}
+
 /// Sets the format of the File of a type, also inside a list, a pair or an optional value.
-fn set_format(r#type: &mut Type, iri: &str) {
+pub(super) fn set_format(r#type: &mut Type, iri: &str) {
     match r#type {
         Type::File(file) => file.format = Some(iri.to_owned()),
         Type::Optional(inner) => set_format(inner, iri),
         Type::Array(array) => set_format(&mut array.items, iri),
-        Type::Tuple(items) => items.iter_mut().for_each(|item| set_format(item, iri)),
+        Type::Tuple(items) | Type::Union(items) => {
+            items.iter_mut().for_each(|item| set_format(item, iri));
+        }
         _ => {}
     }
 }
 
-/// The wir type of a parameter value, from the value itself.
-fn json_type(value: &Json) -> Type {
-    match value {
-        Json::Null => Type::Optional(Box::new(Type::String)),
+/// The wir type of a parameter value, from the value itself; rejects integers above `i64::MAX`.
+pub(super) fn json_type(value: &Json) -> Result<Type, String> {
+    Ok(match value {
+        Json::Null => Type::Null,
         Json::Bool(_) => Type::Bool,
-        Json::Number(number) if number.is_i64() || number.is_u64() => Type::Int,
+        Json::Number(number) if number.is_i64() => Type::Int,
+        Json::Number(number) if number.is_u64() => {
+            return Err(format!(
+                "integer {number} exceeds the signed 64-bit range of wir"
+            ));
+        }
         Json::Number(_) => Type::Float,
         Json::String(_) => Type::String,
-        Json::Array(items) => array(items.first().map_or(Type::String, json_type)),
+        Json::Array(items) => {
+            let mut types: Vec<Type> = Vec::new();
+            for item in items {
+                let kind = json_type(item)?;
+                if !types.contains(&kind) {
+                    types.push(kind);
+                }
+            }
+            let item_type = match types.as_slice() {
+                [] => Type::String,
+                [single] => single.clone(),
+                _ => Type::Union(types),
+            };
+            array(item_type)
+        }
         Json::Object(fields) => Type::Record(
-            (fields.iter())
-                .map(|(key, item)| Field {
-                    name: key.clone(),
-                    r#type: json_type(item),
+            fields
+                .iter()
+                .map(|(key, item)| {
+                    Ok(Field {
+                        name: key.clone(),
+                        r#type: json_type(item)?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, String>>()?,
         ),
-    }
+    })
 }
 
 /// The body graph of a map: one op with the ports of the graph, wired through.
@@ -866,7 +1068,8 @@ mod tests {
             "an object stays an object"
         );
         assert_eq!(schema_type(&json!({})), None, "any value has no wir type");
-        let record = json_type(&json!({"mode": "single", "count": 2, "keep": [0.5]}));
+        let record =
+            json_type(&json!({"mode": "single", "count": 2, "keep": [0.5]})).expect("types");
         assert_eq!(
             serde_json::to_value(&record).expect("JSON"),
             json!({"record": [{"name": "mode", "type": "string"}, {"name": "count", "type": "int"},

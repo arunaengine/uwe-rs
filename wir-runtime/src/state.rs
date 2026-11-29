@@ -39,7 +39,7 @@ enum Supply {
 enum Readiness {
     Wait,
     Omit,
-    Ready(Map<String, Json>),
+    Ready(Map<String, Json>, HashSet<String>),
     /// A `dynamic` value does not fit the type of the input it reaches.
     Refuse(String),
 }
@@ -50,6 +50,10 @@ pub struct Progress {
     pub states: Vec<State>,
     /// The values of the inputs of the entry graph.
     pub inputs: Map<String, Json>,
+    /// Optional entry inputs that the launch omitted without a default.
+    pub omitted_inputs: HashSet<String>,
+    /// Per-node input ports that arrived omitted without a default.
+    omitted: Vec<HashSet<String>>,
     /// Why ops failed, for those failures that no dependency waits for.
     pub failures: Vec<String>,
     defs: Vec<TypeDef>,
@@ -92,6 +96,8 @@ impl Progress {
             states: vec![State::Waiting; plan.nodes.len()],
             plan,
             inputs: Map::new(),
+            omitted_inputs: HashSet::new(),
+            omitted: Vec::new(),
             failures: Vec::new(),
             defs,
             candidates: HashMap::new(),
@@ -131,10 +137,16 @@ impl Progress {
         &self.plan.nodes[at]
     }
 
+    /// The input ports of `at` that arrived omitted without a default.
+    pub fn omitted(&self, at: usize) -> &HashSet<String> {
+        &self.omitted[at]
+    }
+
     /// Takes in the nodes added to the plan from `from` on, like the rounds of a map.
     pub fn adopt(&mut self, from: usize) {
         let count = self.plan.nodes.len();
         self.states.resize(count, State::Waiting);
+        self.omitted.resize(count, HashSet::new());
         self.children.resize(count, Vec::new());
         self.ended.resize(count, 0);
         self.dependents.resize(count, Vec::new());
@@ -247,18 +259,18 @@ impl Progress {
                 continue;
             }
             match self.readiness(at) {
-                Readiness::Ready(_) if matches!(self.node(at).op.kind, Kind::StatusGroup(_)) => {
+                Readiness::Ready(..) if matches!(self.node(at).op.kind, Kind::StatusGroup(_)) => {
                     if let Some(status) = self.group_status(at) {
                         self.end(at, status, Map::new(), None);
                     }
                 }
                 Readiness::Wait => {}
                 Readiness::Omit => self.end(at, Status::Omitted, Map::new(), None),
-                Readiness::Ready(bound) if !draining => {
-                    self.start(at, bound.clone());
+                Readiness::Ready(bound, omitted) if !draining => {
+                    self.start(at, bound.clone(), omitted);
                     return Some((at, bound));
                 }
-                Readiness::Ready(_) => _ = self.deferred.insert(at),
+                Readiness::Ready(..) => _ = self.deferred.insert(at),
                 Readiness::Refuse(why) => self.end(at, Status::Failed, Map::new(), Some(why)),
             }
         }
@@ -266,8 +278,9 @@ impl Progress {
     }
 
     /// Starts a node with its input values.
-    fn start(&mut self, at: usize, bound: Map<String, Json>) {
+    fn start(&mut self, at: usize, bound: Map<String, Json>, omitted: HashSet<String>) {
         self.states[at] = State::Running(bound);
+        self.omitted[at] = omitted;
         if let Some((map, _)) = self.limit(at) {
             *self.running.entry(map).or_insert(0) += 1;
         }
@@ -493,6 +506,7 @@ impl Progress {
             Some(Truth::True) | None => {}
         }
         let mut bound = Map::new();
+        let mut omitted = HashSet::new();
         for (port, source) in &node.inputs {
             let declared = node.op.inputs.iter().find(|item| item.name == *port);
             if declared.is_some_and(|item| !item.flow.is_value()) {
@@ -509,10 +523,14 @@ impl Progress {
                 Supply::Empty if takes_empty(&node.op.kind) => continue,
                 Supply::Empty | Supply::Never => return Readiness::Omit,
             };
+            let mut port_omitted = self.source_omitted(source);
             let value = match node.op.inputs.iter().find(|item| item.name == *port) {
                 Some(item) => {
                     let value = match (value, &item.default) {
-                        (Json::Null, Some(default)) => default.clone(),
+                        (Json::Null, Some(default)) => {
+                            port_omitted = false;
+                            default.clone()
+                        }
                         (value, _) => value,
                     };
                     let value = widen(value, &item.r#type, &self.defs);
@@ -528,14 +546,33 @@ impl Progress {
                 }
                 None => value,
             };
+            if port_omitted {
+                omitted.insert(port.clone());
+            }
             bound.insert(port.clone(), value);
         }
         for (port, default) in &node.defaults {
             if bound.get(port).is_none_or(Json::is_null) {
                 bound.insert(port.clone(), default.clone());
+                omitted.remove(port);
             }
         }
-        Readiness::Ready(bound)
+        Readiness::Ready(bound, omitted)
+    }
+
+    /// Whether a source carried no supplied value rather than an explicit value (including null).
+    fn source_omitted(&self, source: &Source) -> bool {
+        match source {
+            Source::Input(name) => {
+                self.omitted_inputs.contains(name) || !self.inputs.contains_key(name)
+            }
+            Source::Null => true,
+            Source::Value(_) | Source::Output(..) => false,
+            Source::Call(call, port) => self
+                .omitted
+                .get(*call)
+                .is_some_and(|ports| ports.contains(port)),
+        }
     }
 
     /// What a source supplies. An absent input of the entry graph, or of a running call, is

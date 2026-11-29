@@ -38,6 +38,8 @@ pub struct Tool {
     pub staged: Vec<String>,
     /// The container image of the `DockerRequirement` hint.
     pub image: Option<String>,
+    /// True when redirections were duplicate or incomplete and could not be preserved faithfully.
+    pub(crate) lossy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +63,7 @@ pub struct Input {
 pub enum Binding {
     Position(usize),
     Prefix(String),
+    Attached(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,7 +213,7 @@ impl Tool {
         } else {
             "inputs:\n"
         });
-        for input in &self.inputs {
+        for (order, input) in self.inputs.iter().enumerate() {
             let _ = writeln!(
                 text,
                 "  {}:\n    type: {}",
@@ -230,10 +233,19 @@ impl Tool {
                 None => {}
             }
             let _ = match &input.binding {
-                Binding::Position(at) => writeln!(text, "    inputBinding:\n      position: {at}"),
-                Binding::Prefix(flag) => {
-                    writeln!(text, "    inputBinding:\n      prefix: {}", scalar(flag))
+                Binding::Position(_) => {
+                    writeln!(text, "    inputBinding:\n      position: {order}")
                 }
+                Binding::Prefix(flag) => writeln!(
+                    text,
+                    "    inputBinding:\n      position: {order}\n      prefix: {}",
+                    scalar(flag)
+                ),
+                Binding::Attached(flag) => writeln!(
+                    text,
+                    "    inputBinding:\n      position: {order}\n      prefix: {}\n      separate: false",
+                    scalar(flag)
+                ),
             };
         }
         text.push_str(if self.outputs.is_empty() {

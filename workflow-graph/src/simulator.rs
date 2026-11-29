@@ -495,8 +495,18 @@ fn has_literal(pattern: &str) -> bool {
 /// `{html,zip}` or `[ab]` its first choice. `**/` is one directory, `simulated/`, as a Java glob
 /// needs one.
 pub fn file_name(pattern: &str) -> String {
+    let mut expanded = pattern.to_owned();
+    while let Some((open, close, choices)) = brace_group(&expanded) {
+        let chosen = choices
+            .iter()
+            .copied()
+            .find(|choice| !choice.is_empty())
+            .or_else(|| choices.first().copied())
+            .unwrap_or_default();
+        expanded = format!("{}{}{}", &expanded[..open], chosen, &expanded[close + 1..]);
+    }
     let mut name = String::new();
-    let mut characters = pattern.chars().peekable();
+    let mut characters = expanded.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
             '*' => {
@@ -508,10 +518,6 @@ pub fn file_name(pattern: &str) -> String {
                 name.push_str("simulated");
             }
             '?' => name.push('x'),
-            '{' => {
-                let group: String = characters.by_ref().take_while(|c| *c != '}').collect();
-                name.push_str(group.split(',').next().unwrap_or_default());
-            }
             '[' => {
                 let group: String = characters.by_ref().take_while(|c| *c != ']').collect();
                 let group = group.trim_start_matches(['!', '^']);
@@ -632,5 +638,22 @@ mod tests {
             assert_eq!(files.len(), usize::from(made));
             assert_eq!(root.path().join("cwl.output.json").exists(), made);
         }
+    }
+
+    #[test]
+    fn expands_nested_globs() {
+        for pattern in [
+            "{a,{b,c}}.txt",
+            "{{a,b},c}.txt",
+            "out.{html,zip}",
+            "{,x}.txt",
+        ] {
+            let generated = super::file_name(pattern);
+            assert!(
+                super::glob_matches(pattern, &generated),
+                "{pattern} -> {generated}"
+            );
+        }
+        assert_eq!(super::file_name("{a,{b,c}}.txt"), "a.txt");
     }
 }

@@ -123,6 +123,12 @@ impl Type {
             (Type::Map(want), Type::Map(found)) => {
                 want.key == found.key && want.value.accepts(&found.value, defs)
             }
+            (Type::Map(want), Type::Record(found)) => {
+                want.key == KeyType::String
+                    && found
+                        .iter()
+                        .all(|field| want.value.accepts(&field.r#type, defs))
+            }
             (Type::Tuple(want), Type::Tuple(found)) => {
                 want.len() == found.len() && want.iter().zip(found).all(|(a, b)| a.accepts(b, defs))
             }
@@ -285,6 +291,11 @@ mod tests {
         assert!(!sample.accepts(&extra, &defs));
         assert!(!short.accepts(&sample, &defs));
         assert!(!Type::Named("Missing".into()).accepts(&Type::Int, &defs));
+        let object_map = parse(json!({"map": {"key": "string", "value": "dynamic"}}));
+        assert!(object_map.accepts(&sample, &defs));
+        assert!(!object_map.accepts(&Type::String, &defs));
+        let int_map = parse(json!({"map": {"key": "string", "value": "int"}}));
+        assert!(!int_map.accepts(&sample, &defs));
     }
 
     #[test]

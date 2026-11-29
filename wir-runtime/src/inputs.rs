@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{Map, Value as Json};
@@ -76,9 +77,9 @@ pub fn file(launch: &Launch) -> Result<Option<Json>, DriverError> {
     }
 }
 
-/// The input values of a launch by port name: those of its inputs `file`, with File and
-/// Directory locations taken from its folder, then the values in memory, then the parameters,
-/// read by the type of their port.
+/// The input values of a launch by port name and the optional ports left omitted: those of its
+/// inputs `file`, with File and Directory locations taken from its folder, then the values in
+/// memory, then the parameters, read by the type of their port.
 pub fn read(
     (launch, file): (&Launch, Option<Json>),
     secret: &SecretInputs,
@@ -86,7 +87,7 @@ pub fn read(
     defs: &[TypeDef],
     remote: &cwl_parser::source::Remote,
     formats: Option<&crate::formats::FormatCheck>,
-) -> Result<Map<String, Json>, DriverError> {
+) -> Result<(Map<String, Json>, HashSet<String>), DriverError> {
     let access = cwl_runtime::files::Access {
         assume_present: launch.simulated,
         remote: remote.clone(),
@@ -120,6 +121,7 @@ pub fn read(
         };
         values.insert(name.to_owned(), parameter(&texts, &port.r#type, defs));
     }
+    let mut omitted = HashSet::new();
     for port in ports {
         let given = match values.remove(&port.name) {
             None | Some(Json::Null) if port.default.is_some() => port.default.clone(),
@@ -131,7 +133,10 @@ pub fn read(
                 discover(&mut value, &port.r#type, (defs, &access));
                 widen(value, &port.r#type, defs)
             }
-            None if port.r#type.is_optional(defs) => Json::Null,
+            None if port.r#type.is_optional(defs) => {
+                omitted.insert(port.name.clone());
+                Json::Null
+            }
             // A simulated run without an inputs file makes up what nothing gives, as uwe's CWL
             // driver gives placeholders without a job file.
             None if launch.simulated && launch.inputs.is_none() && secret.0.is_empty() => {
@@ -161,7 +166,7 @@ pub fn read(
     {
         return Err(DriverError::new(format!("the graph has no input {name}")));
     }
-    Ok(values)
+    Ok((values, omitted))
 }
 
 /// The values that a launch gives the ports, as its inputs `file` and the parameters give

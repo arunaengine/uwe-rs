@@ -101,9 +101,22 @@ impl<'d> Checker<'d> {
                 FileName::Input { input } => used.push(input),
             }
         }
-        if let (Some(FileName::Text(stdout)), Some(FileName::Text(stderr))) =
-            (&task.stdout, &task.stderr)
-            && normalize_relative(stdout) == normalize_relative(stderr)
+        let stream_file = |named: &Option<FileName>, rule: CaptureRule, suffix: &str| match named {
+            Some(FileName::Text(text)) if inside(text) => {
+                let normalized = normalize_relative(text);
+                (!normalized.is_empty()).then_some(normalized)
+            }
+            Some(_) => None,
+            None => task
+                .captures
+                .iter()
+                .find(|capture| capture.from == rule)
+                .map(|capture| normalize_relative(&format!("{}.{suffix}", capture.output))),
+        };
+        let stdout_file = stream_file(&task.stdout, CaptureRule::Stdout, "stdout");
+        let stderr_file = stream_file(&task.stderr, CaptureRule::Stderr, "stderr");
+        if let (Some(stdout), Some(stderr)) = (&stdout_file, &stderr_file)
+            && stdout == stderr
         {
             self.report(
                 at,

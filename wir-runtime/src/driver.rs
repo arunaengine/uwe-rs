@@ -599,7 +599,15 @@ impl WirDriver {
         let (spec, op) = task::patched(spec, &node.op, &patch);
         let script = (&self.settings.cwl.javascript, self.launch.simulated);
         let name = node.task_name();
-        let mut task = task::build(id, (&name, &node.step), &op, &spec, bound, script)?;
+        let omitted = self.progress.omitted(at);
+        let mut task = task::build(
+            id,
+            (&name, &node.step),
+            &op,
+            &spec,
+            (bound, omitted),
+            script,
+        )?;
         task.site = op.attributes.place.clone();
         // A task of a CWL tool keeps its output streams as files, as uwe's CWL driver does.
         let source = op.origin.as_ref().map(|origin| origin.source.as_str());
@@ -1415,7 +1423,7 @@ impl Driver for WirDriver {
             None => inputs::file(&self.launch)?,
         };
         let (secret, types) = (&self.settings.secret_inputs, &self.document.types);
-        let mut values = inputs::read(
+        let (mut values, omitted) = inputs::read(
             (&self.launch, file),
             secret,
             &given,
@@ -1431,6 +1439,7 @@ impl Driver for WirDriver {
         values.retain(|name, _| !streams.contains(name));
         self.given = values.clone();
         self.progress.inputs = values;
+        self.progress.omitted_inputs = omitted;
         self.progress.activate(None)?;
         self.advance()
     }

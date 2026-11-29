@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cwl_runtime::JavaScriptSettings;
 use cwl_runtime::files::Access;
@@ -31,7 +31,7 @@ pub fn build(
     (path, step): (&str, &str),
     op: &Op,
     spec: &wir::Task,
-    bound: &Map<String, Json>,
+    (bound, omitted): (&Map<String, Json>, &HashSet<String>),
     (settings, simulated): (&JavaScriptSettings, bool),
 ) -> Result<Task, String> {
     if let Some(check) = &spec.parameter_schema {
@@ -40,8 +40,8 @@ pub fn build(
             values.insert(raw.clone(), value.clone());
         }
         for (raw, port) in &check.inputs {
-            if let Some(value) = bound.get(port)
-                && (!value.is_null() || allows_null(&check.schema, raw))
+            if !omitted.contains(port)
+                && let Some(value) = bound.get(port)
             {
                 values.insert(raw.clone(), value.clone());
             }
@@ -89,7 +89,8 @@ pub fn build(
             } => {
                 let value = bound.get(input).unwrap_or(&Json::Null);
                 let texts = staging.texts(value, &format!("inputs/{input}"));
-                let binding = (prefix.as_deref(), *separate, separator.as_deref(), *each);
+                let mode = ArrayMode::Input { each: *each };
+                let binding = (prefix.as_deref(), *separate, separator.as_deref(), mode);
                 let raw = spec.shell && !quote;
                 words.extend(
                     bind(value, texts, binding)
@@ -129,7 +130,12 @@ pub fn build(
                     continue;
                 }
                 let texts = staging.words(&given, &value, &format!("arguments/{index}"));
-                let binding = (prefix.as_deref(), *separate, separator.as_deref(), false);
+                let binding = (
+                    prefix.as_deref(),
+                    *separate,
+                    separator.as_deref(),
+                    ArrayMode::ValueFrom,
+                );
                 let raw = spec.shell && !quote;
                 let bound = bind(&value, texts, binding).into_iter();
                 words.extend(bound.map(|word| (word, raw)));
@@ -852,12 +858,18 @@ fn entry(file: &OutputFile, format: Option<&str>) -> Json {
     value
 }
 
+#[derive(Clone, Copy)]
+enum ArrayMode {
+    Input { each: bool },
+    ValueFrom,
+}
+
 /// The arguments of an input value from its texts, after its prefix or joined, as CWL binds
 /// a value with a prefix or an item separator.
 fn bind(
     value: &Json,
     texts: Vec<String>,
-    (prefix, separate, separator, each): (Option<&str>, bool, Option<&str>, bool),
+    (prefix, separate, separator, mode): (Option<&str>, bool, Option<&str>, ArrayMode),
 ) -> Vec<String> {
     let prefixed = |text: String| match (prefix, separate) {
         (Some(prefix), true) => vec![prefix.to_owned(), text],
@@ -868,12 +880,20 @@ fn bind(
         (_, None, None) => texts,
         (Json::Null | Json::Bool(false), _, _) => Vec::new(),
         (Json::Bool(true), Some(prefix), _) => vec![prefix.to_owned()],
-        (Json::Array(items), _, _) if items.is_empty() => Vec::new(),
+        (Json::Array(items), Some(prefix), _) if items.is_empty() => match mode {
+            ArrayMode::ValueFrom => vec![prefix.to_owned()],
+            ArrayMode::Input { .. } => Vec::new(),
+        },
+        (Json::Array(items), None, _) if items.is_empty() => Vec::new(),
         (Json::Array(_), _, Some(separator)) => prefixed(texts.join(separator)),
-        (Json::Array(_), Some(prefix), None) if each && !separate => texts
-            .into_iter()
-            .map(|text| format!("{prefix}{text}"))
-            .collect(),
+        (Json::Array(_), Some(prefix), None)
+            if matches!(mode, ArrayMode::Input { each: true }) && !separate =>
+        {
+            texts
+                .into_iter()
+                .map(|text| format!("{prefix}{text}"))
+                .collect()
+        }
         (Json::Array(_), Some(prefix), None) => {
             [prefix.to_owned()].into_iter().chain(texts).collect()
         }
@@ -1207,9 +1227,21 @@ fn name(named: &Option<FileName>, bound: &Map<String, Json>) -> Option<String> {
     }
 }
 
-/// The names of the stdout and stderr files that a task names, from its input values.
-fn streams(spec: &wir::Task, bound: &Map<String, Json>) -> (Option<String>, Option<String>) {
-    (name(&spec.stdout, bound), name(&spec.stderr, bound))
+/// Resolves an explicit or dynamic stream filename, rejecting empty or non-string values.
+fn stream_declared(
+    label: &str,
+    named: &Option<FileName>,
+    bound: &Map<String, Json>,
+) -> Result<Option<String>, String> {
+    match named.as_ref() {
+        None => Ok(None),
+        Some(FileName::Text(text)) => Ok(Some(text.clone())),
+        Some(FileName::Input { input }) => match bound.get(input) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("{label} input {input} must be a string")),
+        },
+    }
 }
 
 /// The patterns of a glob capture, also from the value of a task input, relative to the
@@ -1313,54 +1345,15 @@ fn inside(pattern: &str) -> bool {
     wir::inside_workdir(pattern)
 }
 
-/// Whether a property in `schema` accepts JSON `null`.
-fn allows_null(schema: &Json, key: &str) -> bool {
-    let Some(property) = schema
-        .get("properties")
-        .and_then(Json::as_object)
-        .and_then(|map| map.get(key))
-    else {
-        return false;
-    };
-    property_accepts_null(property)
-}
-
-fn property_accepts_null(property: &Json) -> bool {
-    match property.get("type") {
-        Some(Json::String(kind)) if kind == "null" => return true,
-        Some(Json::Array(kinds)) if kinds.iter().any(|kind| kind.as_str() == Some("null")) => {
-            return true;
-        }
-        _ => {}
-    }
-    if property.get("const").is_some_and(Json::is_null) {
-        return true;
-    }
-    if property
-        .get("enum")
-        .and_then(Json::as_array)
-        .is_some_and(|items| items.iter().any(Json::is_null))
-    {
-        return true;
-    }
-    for branch in ["anyOf", "oneOf"] {
-        if property
-            .get(branch)
-            .and_then(Json::as_array)
-            .is_some_and(|items| items.iter().any(property_accepts_null))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Resolves and normalizes the single physical filename for stdout and stderr across captures.
 fn resolved_streams(
     spec: &wir::Task,
     bound: &Map<String, Json>,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let names = streams(spec, bound);
+    let names = (
+        stream_declared("stdout", &spec.stdout, bound)?,
+        stream_declared("stderr", &spec.stderr, bound)?,
+    );
     let resolve = |label: &str, rule: CaptureRule| -> Result<Option<String>, String> {
         let named = match rule {
             CaptureRule::Stderr => &names.1,
@@ -1425,34 +1418,50 @@ mod tests {
             let texts = Staging::default().texts(&value, "inputs/x");
             bind(&value, texts, binding)
         };
-        let flag = (Some("-v"), true, None, false);
+        let input = ArrayMode::Input { each: false };
+        let each = ArrayMode::Input { each: true };
+        let flag = (Some("-v"), true, None, input);
         assert_eq!(words(json!(true), flag), ["-v"]);
         assert!(words(json!(false), flag).is_empty(), "false gives nothing");
         assert!(words(Json::Null, flag).is_empty());
-        assert_eq!(words(json!(3), (Some("-n"), false, None, false)), ["-n3"]);
+        assert_eq!(words(json!(3), (Some("-n"), false, None, input)), ["-n3"]);
         assert_eq!(words(json!(["a", "b"]), flag), ["-v", "a", "b"]);
         assert_eq!(
-            words(json!(["a", "b"]), (Some("-I"), false, None, false)),
+            words(json!(["a", "b"]), (Some("-I"), false, None, input)),
             ["-I", "a", "b"]
         );
         assert_eq!(
-            words(json!(["a", "b"]), (Some("--in="), false, None, true)),
+            words(json!(["a", "b"]), (Some("--in="), false, None, each)),
             ["--in=a", "--in=b"]
         );
         assert_eq!(
-            words(json!([1, 2]), (Some("-l"), true, Some(","), false)),
+            words(json!([1, 2]), (Some("-l"), true, Some(","), input)),
             ["-l", "1,2"]
         );
         assert!(
             words(json!([]), flag).is_empty(),
             "an empty array gives nothing"
         );
-        assert_eq!(words(json!(true), (None, true, None, false)), ["true"]);
+        assert_eq!(
+            words(json!([]), (Some("-f"), true, None, ArrayMode::ValueFrom)),
+            ["-f"],
+            "CWL valueFrom keeps prefix on empty array"
+        );
+        assert_eq!(
+            words(
+                json!([]),
+                (Some("-f"), false, Some(","), ArrayMode::ValueFrom)
+            ),
+            ["-f"],
+            "CWL valueFrom with separator still keeps prefix on empty array"
+        );
+        assert_eq!(words(json!(true), (None, true, None, input)), ["true"]);
     }
 
     #[test]
     fn enforces_task_guards() {
         let settings = JavaScriptSettings::default();
+        let none = HashSet::new();
         let make_op = |spec: wir::Task, inputs: Vec<Port>, outputs: Vec<Port>| {
             let op = Op {
                 path: "step".into(),
@@ -1501,7 +1510,7 @@ mod tests {
                     ("step", "step"),
                     &op,
                     &spec,
-                    &Map::new(),
+                    (&Map::new(), &none),
                     (&settings, true)
                 )
                 .is_err(),
@@ -1522,7 +1531,7 @@ mod tests {
                 ("step", "step"),
                 &op,
                 &spec,
-                &Map::new(),
+                (&Map::new(), &none),
                 (&settings, true)
             )
             .is_err()
@@ -1559,7 +1568,7 @@ mod tests {
             ("step", "step"),
             &op,
             &spec,
-            &Map::from_iter([("threads".into(), json!(4))]),
+            (&Map::from_iter([("threads".into(), json!(4))]), &none),
             (&settings, true),
         )
         .expect("valid threads");
@@ -1569,7 +1578,7 @@ mod tests {
             ("step", "step"),
             &op,
             &spec,
-            &Map::from_iter([("threads".into(), json!(0))]),
+            (&Map::from_iter([("threads".into(), json!(0))]), &none),
             (&settings, true),
         )
         .expect_err("threads=0 violates minimum: 1");
@@ -1610,7 +1619,7 @@ mod tests {
             ("step", "step"),
             &op,
             &spec,
-            &Map::new(),
+            (&Map::new(), &none),
             (&settings, true),
         )
         .expect("builds");
@@ -1656,7 +1665,7 @@ mod tests {
                 ("step", "step"),
                 &op,
                 &spec,
-                &Map::new(),
+                (&Map::new(), &none),
                 (&settings, true)
             )
             .is_err()
@@ -1676,10 +1685,98 @@ mod tests {
                 ("step", "step"),
                 &op,
                 &spec,
-                &Map::new(),
+                (&Map::new(), &none),
                 (&settings, true)
             )
             .is_err()
+        );
+
+        // Empty dynamic stream name fails instead of falling back to capture-derived filename.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                stdout: Some(FileName::Input {
+                    input: "out_name".into(),
+                }),
+                captures: vec![wir::Capture {
+                    output: "out".into(),
+                    from: CaptureRule::Stdout,
+                    load_contents: false,
+                    optional: false,
+                    arity: None,
+                    listing: None,
+                    code: None,
+                    format: None,
+                }],
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "out_name".into(),
+                r#type: Type::String,
+                flow: Default::default(),
+                default: None,
+            }],
+            vec![file_port("out")],
+        );
+        assert!(
+            build(
+                TaskId(7),
+                ("step", "step"),
+                &op,
+                &spec,
+                (&Map::from_iter([("out_name".into(), json!(""))]), &none),
+                (&settings, true)
+            )
+            .is_err(),
+            "empty dynamic stdout filename must fail"
+        );
+
+        // Dynamic parameter presence: explicit null behind $ref passes, omitted key fails required.
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("echo".into())],
+                parameter_schema: Some(wir::ParameterSchema {
+                    schema: json!({
+                        "$defs": {"maybe_int": {"type": ["integer", "null"]}},
+                        "type": "object",
+                        "properties": {"seed": {"$ref": "#/$defs/maybe_int"}},
+                        "required": ["seed"]
+                    }),
+                    inputs: std::collections::BTreeMap::from([("seed".into(), "seed".into())]),
+                    constants: std::collections::BTreeMap::new(),
+                }),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "seed".into(),
+                r#type: Type::Optional(Box::new(Type::Int)),
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let null_bound = Map::from_iter([("seed".into(), Json::Null)]);
+        let omitted_seed = HashSet::from(["seed".to_owned()]);
+        build(
+            TaskId(8),
+            ("step", "step"),
+            &op,
+            &spec,
+            (&null_bound, &none),
+            (&settings, true),
+        )
+        .expect("explicit null passes required $ref nullable schema");
+        assert!(
+            build(
+                TaskId(9),
+                ("step", "step"),
+                &op,
+                &spec,
+                (&null_bound, &omitted_seed),
+                (&settings, true),
+            )
+            .is_err(),
+            "omitted optional input must fail required even when nullable"
         );
 
         // Nested brace pattern matches in capture and explicit null constant passes schema check.
@@ -1715,7 +1812,7 @@ mod tests {
             ("step", "step"),
             &op,
             &spec,
-            &Map::new(),
+            (&Map::new(), &none),
             (&settings, true),
         )
         .expect("explicit null constant passes required nullable schema");
@@ -2144,7 +2241,7 @@ mod tests {
             ("sort", "sort"),
             &op,
             &spec,
-            &bound,
+            (&bound, &HashSet::new()),
             (&settings, false),
         );
         assert_eq!(
@@ -2357,7 +2454,7 @@ mod tests {
                 ("echo", "echo"),
                 &op,
                 &spec,
-                &bound,
+                (&bound, &HashSet::new()),
                 (&settings, false),
             );
             task.unwrap().command
@@ -2414,7 +2511,7 @@ mod tests {
             ("cat", "cat"),
             &op,
             &spec,
-            &bound,
+            (&bound, &HashSet::new()),
             (&settings, false),
         );
         let task = task.unwrap();

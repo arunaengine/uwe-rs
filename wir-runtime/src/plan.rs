@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value as Json};
 use wir::{Call, Document, Effect, Endpoint, Graph, Kind, Op, Scatter, Status};
@@ -303,7 +303,14 @@ pub fn rounds(
             Some("") => positions,
             _ => Vec::new(),
         };
-        let node = round(document, nodes, (at, &place, shown, &shard), body, item)?;
+        let node = round_with(
+            document,
+            nodes,
+            (at, &place, shown, &shard),
+            body,
+            item,
+            &rounds.omitted,
+        )?;
         nodes[node].ordinal = Some(index as u64);
     }
     Ok(())
@@ -315,9 +322,20 @@ pub fn rounds(
 pub fn round(
     document: &Document,
     nodes: &mut Vec<Node>,
+    place: (usize, &str, Option<String>, &[usize]),
+    body: &str,
+    item: Map<String, Json>,
+) -> Result<usize, DriverError> {
+    round_with(document, nodes, place, body, item, &HashSet::new())
+}
+
+fn round_with(
+    document: &Document,
+    nodes: &mut Vec<Node>,
     (at, place, shown, shard): (usize, &str, Option<String>, &[usize]),
     body: &str,
     item: Map<String, Json>,
+    omitted: &HashSet<String>,
 ) -> Result<usize, DriverError> {
     let graph = self::graph(document, body)?;
     let (path, step) = (
@@ -344,7 +362,10 @@ pub fn round(
         name: name.clone(),
         op,
         inputs: (item.into_iter())
-            .map(|(port, value)| (port, Source::Value(value)))
+            .map(|(port, value)| match omitted.contains(&port) {
+                true => (port, Source::Null),
+                false => (port, Source::Value(value)),
+            })
             .collect(),
         after: Vec::new(),
         parent: Some(at),
@@ -373,6 +394,8 @@ pub struct Rounds {
     pub shape: Vec<usize>,
     /// The position of each round: its index, or in a cross product that of each input.
     pub positions: Vec<Vec<usize>>,
+    /// Broadcast input ports that arrived omitted without a default.
+    pub omitted: HashSet<String>,
 }
 
 /// The rounds of a map from its input values, or why it cannot make them.
@@ -424,6 +447,7 @@ pub fn items(map: &wir::Map, bound: &Map<String, Json>) -> Result<Rounds, String
         items: rounds,
         shape,
         positions,
+        omitted: HashSet::new(),
     })
 }
 

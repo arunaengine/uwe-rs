@@ -111,8 +111,12 @@ fn definition(
     let mut properties = Map::new();
     let mut bindings = BTreeMap::new();
     let mut required = Vec::new();
-    let mut bound_order: Vec<(i32, usize, String)> = Vec::new();
+    let mut bound_order: Vec<(i32, String)> = Vec::new();
     let mut representable = tool.stdin.is_none()
+        && !process
+            .inputs
+            .iter()
+            .any(|input| unwrapped(&input.value_type).0 == &Type::Stdin)
         && tool
             .stdout
             .as_ref()
@@ -131,11 +135,7 @@ fn definition(
         let binding = match &input.binding {
             Some(raw) => match input_binding(raw) {
                 Some(parsed) => {
-                    bound_order.push((
-                        parsed.position.unwrap_or(0),
-                        bound_order.len(),
-                        name.clone(),
-                    ));
+                    bound_order.push((parsed.position.unwrap_or(0), name.clone()));
                     Some(parsed)
                 }
                 None => {
@@ -360,22 +360,23 @@ fn input_binding(binding: &CommandLineBinding) -> Option<InputBinding> {
 /// Extracts a faithful command template; returns `None` if CWL arguments are dynamic or unquoted.
 fn extract_command(
     tool: &CommandLineTool,
-    bound_order: &[(i32, usize, String)],
+    bound_order: &[(i32, String)],
     bindings: BTreeMap<String, InputBinding>,
 ) -> Option<Command> {
     let mut arguments = Vec::new();
     if !tool.arguments.is_empty() {
-        // Group 0 = CWL arguments (matching CWL sort order ahead of inputs at equal position).
-        let mut items: Vec<(i32, u8, usize, Vec<CommandPart>)> = Vec::new();
+        // Group 0 = CWL arguments (by index); Group 1 = inputs (by name, matching native CWL).
+        let mut items: Vec<(i32, u8, usize, String, Vec<CommandPart>)> = Vec::new();
         for (index, argument) in tool.arguments.iter().enumerate() {
             let (position, parts) = literal_argument(argument)?;
-            items.push((position, 0, index, parts));
+            items.push((position, 0, index, String::new(), parts));
         }
-        for &(position, order, ref name) in bound_order {
+        for (position, name) in bound_order {
             items.push((
-                position,
+                *position,
                 1,
-                order,
+                0,
+                name.clone(),
                 vec![CommandPart::Input {
                     input: name.clone(),
                     prefix: None,
@@ -384,8 +385,10 @@ fn extract_command(
                 }],
             ));
         }
-        items.sort_by_key(|entry| (entry.0, entry.1, entry.2));
-        for (_, _, _, parts) in items {
+        items.sort_by(|left, right| {
+            (left.0, left.1, left.2, &left.3).cmp(&(right.0, right.1, right.2, &right.3))
+        });
+        for (_, _, _, _, parts) in items {
             arguments.extend(parts);
         }
     }

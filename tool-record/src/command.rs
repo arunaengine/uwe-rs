@@ -45,18 +45,42 @@ pub fn parse(words: &[String], folder: &Path) -> Tool {
         Some(at) => (&rest[..at], &rest[at + 1..]),
         None => (rest, &[][..]),
     };
-    let redirect = |operator: &str| {
-        let at = own.iter().position(|word| *word == operator)?;
-        Some((at, own.get(at + 1).map(|target| (*target).to_owned())))
-    };
-    let stdout = redirect(">");
-    let stderr = redirect("2>");
-    let end = [&stdout, &stderr]
-        .iter()
-        .filter_map(|found| found.as_ref().map(|(at, _)| *at))
-        .min()
-        .unwrap_or(own.len());
-    let inputs = inputs(&own[..end], folder);
+    let mut command_words = Vec::new();
+    let mut stdout = None;
+    let mut stderr = None;
+    let mut lossy = false;
+    let mut at = 0;
+    while at < own.len() {
+        match own[at] {
+            ">" => {
+                if stdout.is_some() || at + 1 >= own.len() {
+                    lossy = true;
+                }
+                if stdout.is_none()
+                    && let Some(target) = own.get(at + 1)
+                {
+                    stdout = Some((*target).to_owned());
+                }
+                at += 2;
+            }
+            "2>" => {
+                if stderr.is_some() || at + 1 >= own.len() {
+                    lossy = true;
+                }
+                if stderr.is_none()
+                    && let Some(target) = own.get(at + 1)
+                {
+                    stderr = Some((*target).to_owned());
+                }
+                at += 2;
+            }
+            word => {
+                command_words.push(word);
+                at += 1;
+            }
+        }
+    }
+    let inputs = inputs(&command_words, folder);
     let arguments = arguments(piped, inputs.len());
     let staged = script(&base_command)
         .filter(|script| folder.join(script).is_file())
@@ -66,10 +90,11 @@ pub fn parse(words: &[String], folder: &Path) -> Tool {
         arguments,
         inputs,
         outputs: Vec::new(),
-        stdout: stdout.and_then(|(_, target)| target),
-        stderr: stderr.and_then(|(_, target)| target),
+        stdout,
+        stderr,
         staged: staged.into_iter().collect(),
         image: None,
+        lossy,
     }
 }
 
@@ -150,6 +175,11 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
             Some(next) if !flag(next) => {
                 index += 1;
                 let (value, kind) = typed(next, folder);
+                // An option followed by `true` or `false` takes a literal value, not a bare flag.
+                let kind = match kind {
+                    Kind::Boolean => Kind::String,
+                    other => other,
+                };
                 Input {
                     id: slug(word),
                     kind,

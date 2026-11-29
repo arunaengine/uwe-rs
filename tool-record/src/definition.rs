@@ -18,7 +18,8 @@ impl Tool {
     /// Whether this recorded tool can be represented faithfully as a standalone `Command`
     /// without a CWL source (no shell pipeline, staged local scripts, or dynamic expressions).
     pub fn can_represent_command(&self) -> bool {
-        !self.base_command.is_empty()
+        !self.lossy
+            && !self.base_command.is_empty()
             && self.arguments.is_empty()
             && self.staged.is_empty()
             && !self

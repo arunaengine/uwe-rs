@@ -38,6 +38,8 @@ pub struct Tool {
     pub staged: Vec<String>,
     /// The container image of the `DockerRequirement` hint.
     pub image: Option<String>,
+    /// True when redirections were duplicate or incomplete and could not be preserved faithfully.
+    pub(crate) lossy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

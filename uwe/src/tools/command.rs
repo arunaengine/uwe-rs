@@ -450,20 +450,7 @@ fn workflow(tool: &Definition, origin: &Path, supplied: &[String]) -> Result<Str
         wired.insert(port.name.clone(), json!(port.name));
     }
     for (key, schema) in properties.iter().filter(|(key, _)| given(key)) {
-        let input = match schema.get("type").and_then(Value::as_str) {
-            Some("boolean") => json!({"type": "boolean"}),
-            Some("integer") => json!({"type": "integer"}),
-            Some("number") => json!({"type": "number"}),
-            Some("object") => json!({"type": "object"}),
-            Some("array") => match schema.pointer("/items/type").and_then(Value::as_str) {
-                Some(item @ ("boolean" | "integer" | "number" | "string")) => {
-                    json!({"type": item, "list": true})
-                }
-                _ => json!({"type": "array"}),
-            },
-            _ => json!({"type": "string"}),
-        };
-        inputs.insert(key.clone(), input);
+        inputs.insert(key.clone(), schema_input(schema));
         wired.insert(key.clone(), json!(key));
     }
     if nextflow && given("meta") {
@@ -611,6 +598,40 @@ pub fn suggest(arguments: &Arguments) -> Result<(), Failure> {
         );
     }
     Ok(())
+}
+
+/// Builds a composed workflow input declaration for a tool parameter schema, unwrapping nullable
+/// type arrays such as `["integer", "null"]`.
+fn schema_input(schema: &Value) -> Value {
+    let (primary, nullable) = match schema.get("type") {
+        Some(Value::String(kind)) => (Some(kind.as_str()), kind == "null"),
+        Some(Value::Array(kinds)) => {
+            let nullable = kinds.iter().any(|item| item.as_str() == Some("null"));
+            let primary = kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|kind| *kind != "null");
+            (primary, nullable)
+        }
+        _ => (None, false),
+    };
+    let mut input = match primary {
+        Some("boolean") => json!({"type": "boolean"}),
+        Some("integer") => json!({"type": "integer"}),
+        Some("number") => json!({"type": "number"}),
+        Some("object") => json!({"type": "object"}),
+        Some("array") => match schema.pointer("/items/type").and_then(Value::as_str) {
+            Some(item @ ("boolean" | "integer" | "number" | "string")) => {
+                json!({"type": item, "list": true})
+            }
+            _ => json!({"type": "array"}),
+        },
+        _ => json!({"type": "string"}),
+    };
+    if nullable {
+        input["required"] = json!(false);
+    }
+    input
 }
 
 #[cfg(test)]

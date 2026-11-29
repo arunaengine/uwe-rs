@@ -166,9 +166,11 @@ pub fn check(graph: &Graph, tools: &[Definition]) -> Report {
             let reason = format!("the tool has no input {name}");
             findings.push(Finding::new(Aspect::Connection, Fit::DoesNotFit, reason));
         }
+        let mut checked = values.clone();
+        parameters::apply_defaults(&definition.parameters, &mut checked, &dynamic);
         findings.extend(parameters::check_with_dynamic(
             &definition.parameters,
-            &values,
+            &checked,
             &dynamic,
         ));
         for (number, edge) in graph.edges.iter().enumerate() {

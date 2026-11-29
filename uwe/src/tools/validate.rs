@@ -140,15 +140,27 @@ fn validate_reference(reference: &str) -> Result<(), String> {
         }
         _ => (name_and_tag, None),
     };
-    if repo.is_empty()
-        || repo
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
+    let parts: Vec<&str> = repo.split('/').collect();
+    if parts.is_empty() {
+        return Err(format!("invalid container image reference {reference:?}"));
+    }
+    let components = match parts.as_slice() {
+        [first, rest @ ..]
+            if !rest.is_empty() && (first.contains(['.', ':']) || *first == "localhost") =>
+        {
+            if !valid_registry(first) {
+                return Err(format!("invalid registry in image reference {reference:?}"));
+            }
+            rest
+        }
+        all => all,
+    };
+    if components.is_empty() || !components.iter().all(|part| valid_component(part)) {
         return Err(format!("invalid container image reference {reference:?}"));
     }
     if let Some(tag) = tag {
         let valid_tag = !tag.is_empty()
+            && tag.len() <= 128
             && !tag.starts_with(['.', '-'])
             && tag
                 .chars()
@@ -158,6 +170,72 @@ fn validate_reference(reference: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn valid_registry(authority: &str) -> bool {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((addr, tail)) if tail.is_empty() => (addr, None),
+            Some((addr, tail)) => match tail.strip_prefix(':') {
+                Some(port) => (addr, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    if let Some(port) = port
+        && !port.parse::<u16>().is_ok_and(|number| number > 0)
+    {
+        return false;
+    }
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == ':')
+        })
+}
+
+/// OCI repository path component: `[a-z0-9]+(([._]|__|[-]*)[a-z0-9]+)*`.
+fn valid_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let is_word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    if bytes.is_empty() || !is_word(bytes[0]) || !is_word(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        if is_word(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        match bytes[index] {
+            b'.' => index += 1,
+            b'_' => {
+                index += 1;
+                if bytes.get(index) == Some(&b'_') {
+                    index += 1;
+                }
+            }
+            b'-' => {
+                while bytes.get(index) == Some(&b'-') {
+                    index += 1;
+                }
+            }
+            _ => return false,
+        }
+        if !bytes.get(index).is_some_and(|byte| is_word(*byte)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -308,11 +386,10 @@ pub(super) fn validate_parameters(
             }
         }
     }
-    let findings = tool_definition::parameters::check_with_dynamic(
-        &definition.parameters,
-        &Json::Object(values),
-        &dynamic,
-    );
+    let mut checked = Json::Object(values);
+    tool_definition::parameters::apply_defaults(&definition.parameters, &mut checked, &dynamic);
+    let findings =
+        tool_definition::parameters::check_with_dynamic(&definition.parameters, &checked, &dynamic);
     if let Some(problem) = findings
         .into_iter()
         .find(|item| item.fit == Fit::DoesNotFit)

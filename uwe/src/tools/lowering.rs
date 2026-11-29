@@ -13,8 +13,8 @@ use tool_definition::{
     ValueType,
 };
 use wir::{
-    ArrayType, Document, Edge, Endpoint, Field, FileType, Graph, Kind, Language, Native, Op,
-    Origin, Port, Source, Type,
+    ArrayType, Document, Edge, Endpoint, Field, FileType, Graph, KeyType, Kind, Language, MapType,
+    Native, Op, Origin, Port, Source, Type,
 };
 
 use super::composed::ComposedWorkflow;
@@ -650,12 +650,15 @@ fn schema_type(schema: &Json) -> Option<Type> {
     })
 }
 
-/// The wir type of a value port on entry graphs and container tasks, keeping arrays and objects
-/// dynamic so task parameter schemas can check full JSON Schema constraints at runtime.
+/// The wir type of a value port on entry graphs and container tasks, keeping arrays dynamic and
+/// objects as string-keyed maps so required object ports still reject missing values and scalars.
 pub(super) fn task_value_type(kind: PortKind, cardinality: Cardinality, required: bool) -> Type {
     let item = match kind {
         PortKind::Value(ValueType::Array) => array(Type::Dynamic),
-        PortKind::Value(ValueType::Object) => Type::Dynamic,
+        PortKind::Value(ValueType::Object) => Type::Map(MapType {
+            key: KeyType::String,
+            value: Box::new(Type::Dynamic),
+        }),
         _ => return port_type(kind, cardinality, required),
     };
     let shaped = match cardinality {

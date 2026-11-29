@@ -170,10 +170,11 @@ fn data_only_inputs(document: &Document) -> HashSet<String> {
     else {
         return HashSet::new();
     };
+    let mut active = HashSet::new();
+    let mut memo = HashMap::new();
     let mut found = HashSet::new();
     for input in &entry.inputs {
-        let mut visited = HashSet::new();
-        if port_data_only(document, &entry.name, &input.name, &mut visited) {
+        if port_data_only(document, &entry.name, &input.name, &mut active, &mut memo) {
             found.insert(input.name.clone());
         }
     }
@@ -184,53 +185,76 @@ fn port_data_only(
     document: &Document,
     graph_name: &str,
     port: &str,
-    visited: &mut HashSet<(String, String)>,
+    active: &mut HashSet<(String, String)>,
+    memo: &mut HashMap<(String, String), bool>,
 ) -> bool {
-    if !visited.insert((graph_name.to_owned(), port.to_owned())) {
+    let key = (graph_name.to_owned(), port.to_owned());
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    if !active.insert(key.clone()) {
         return false;
     }
-    let Some(graph) = document
+    let result = document
         .graphs
         .iter()
         .find(|graph| graph.name == graph_name)
-    else {
-        return false;
-    };
-    let outgoing: Vec<_> = graph
-        .edges
-        .iter()
-        .filter(|edge| edge.from.op.is_none() && edge.from.port == port)
-        .collect();
-    if outgoing.is_empty() {
-        return false;
-    }
-    outgoing.iter().all(|edge| {
-        let Some(op_name) = edge.to.op.as_deref() else {
-            return false;
-        };
-        let Some(op) = graph.ops.iter().find(|op| op.path == op_name) else {
-            return false;
-        };
-        match &op.kind {
-            Kind::Task(task) => {
-                let is_param = task
-                    .parameter_schema
-                    .as_ref()
-                    .is_some_and(|schema| schema.inputs.values().any(|name| name == &edge.to.port));
-                let plain_container = task.replaces_entrypoint
-                    && op
-                        .inputs
-                        .iter()
-                        .find(|item| item.name == edge.to.port)
-                        .is_some_and(|item| !inputs::has_file_type(&item.r#type, &document.types));
-                is_param || plain_container
+        .is_some_and(|graph| {
+            let outgoing: Vec<_> = graph
+                .edges
+                .iter()
+                .filter(|edge| edge.from.op.is_none() && edge.from.port == port)
+                .collect();
+            !outgoing.is_empty()
+                && outgoing.iter().all(|edge| {
+                    let Some(op_name) = edge.to.op.as_deref() else {
+                        return false;
+                    };
+                    let Some(op) = graph.ops.iter().find(|op| op.path == op_name) else {
+                        return false;
+                    };
+                    op_data_only(document, op, &edge.to.port, active, memo)
+                })
+        });
+    active.remove(&key);
+    memo.insert(key, result);
+    result
+}
+
+fn op_data_only(
+    document: &Document,
+    op: &wir::Op,
+    port: &str,
+    active: &mut HashSet<(String, String)>,
+    memo: &mut HashMap<(String, String), bool>,
+) -> bool {
+    match &op.kind {
+        Kind::Task(task) => {
+            let staged_file = task.files.iter().any(
+                |staged| matches!(&staged.value, wir::Content::Input { input } if input == port),
+            );
+            if staged_file {
+                return false;
             }
-            Kind::Map(map) => port_data_only(document, &map.body, &edge.to.port, visited),
-            Kind::Call(call) => port_data_only(document, &call.graph, &edge.to.port, visited),
-            Kind::Branch(branch) => port_data_only(document, &branch.body, &edge.to.port, visited),
-            _ => false,
+            let is_param = task
+                .parameter_schema
+                .as_ref()
+                .is_some_and(|schema| schema.inputs.values().any(|name| name == port));
+            let plain_container = task.replaces_entrypoint
+                && op
+                    .inputs
+                    .iter()
+                    .find(|item| item.name == port)
+                    .is_some_and(|item| !inputs::has_file_type(&item.r#type, &document.types));
+            is_param || plain_container
         }
-    })
+        Kind::Map(map) => port_data_only(document, &map.body, port, active, memo),
+        Kind::Call(call) => port_data_only(document, &call.graph, port, active, memo),
+        Kind::Branch(branch) => {
+            port != branch.condition && port_data_only(document, &branch.body, port, active, memo)
+        }
+        _ => false,
+    }
 }
 
 /// The driver of a wir launch: parses the document, verifies it, then runs it.
@@ -333,11 +357,32 @@ impl WirDriver {
         let base = settings.base.clone().unwrap_or(folder);
         let mut document = document;
         let types = document.types.clone();
-        let data_only = data_only_inputs(&document);
+        let mut active = HashSet::new();
+        let mut memo = HashMap::new();
+        let mut graph_ports: HashSet<(String, String)> = HashSet::new();
+        let mut op_ports: HashSet<(String, String, String)> = HashSet::new();
+        for graph in &document.graphs {
+            for port in &graph.inputs {
+                if port_data_only(&document, &graph.name, &port.name, &mut active, &mut memo) {
+                    graph_ports.insert((graph.name.clone(), port.name.clone()));
+                }
+            }
+            for op in &graph.ops {
+                for port in &op.inputs {
+                    if op_data_only(&document, op, &port.name, &mut active, &mut memo) {
+                        op_ports.insert((graph.name.clone(), op.path.clone(), port.name.clone()));
+                    }
+                }
+            }
+        }
+        let data_only: HashSet<String> = graph_ports
+            .iter()
+            .filter(|(graph, _)| graph == &document.entry)
+            .map(|(_, port)| port.clone())
+            .collect();
         for graph in &mut document.graphs {
-            let is_entry = graph.name == document.entry;
             for port in &mut graph.inputs {
-                if (!is_entry || !data_only.contains(&port.name))
+                if !graph_ports.contains(&(graph.name.clone(), port.name.clone()))
                     && inputs::holds_files(&port.r#type, &types)
                     && let Some(default) = port.default.as_mut()
                 {
@@ -346,23 +391,11 @@ impl WirDriver {
                 }
             }
             for op in &mut graph.ops {
-                let (param_ports, container_task) = match &op.kind {
-                    Kind::Task(task) => (
-                        task.parameter_schema
-                            .as_ref()
-                            .map(|schema| schema.inputs.values().cloned().collect())
-                            .unwrap_or_default(),
-                        task.replaces_entrypoint,
-                    ),
-                    _ => (HashSet::new(), false),
-                };
                 for port in &mut op.inputs {
-                    let allow = !param_ports.contains(&port.name)
-                        && match container_task {
-                            true => inputs::has_file_type(&port.r#type, &types),
-                            false => inputs::holds_files(&port.r#type, &types),
-                        };
-                    if allow && let Some(default) = port.default.as_mut() {
+                    if !op_ports.contains(&(graph.name.clone(), op.path.clone(), port.name.clone()))
+                        && inputs::holds_files(&port.r#type, &types)
+                        && let Some(default) = port.default.as_mut()
+                    {
                         inputs::absolute(default, &base);
                         inputs::filled(default, launch.simulated);
                     }
@@ -725,8 +758,7 @@ impl WirDriver {
         let mut task = task::build(
             id,
             (&name, &node.step),
-            &op,
-            &spec,
+            (&op, &spec, &self.document.types),
             (bound, omitted),
             script,
         )?;
@@ -2202,5 +2234,150 @@ mod tests {
         assert!(error.contains("is not a plain file name"), "{error}");
         assert!(deliveries.is_empty() && places.is_empty());
         assert!(!folder.path().join("outside").exists());
+    }
+
+    #[test]
+    fn shared_data_only() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file_like = serde_json::json!({"class": "File", "path": "sample.txt"});
+        let map_type = serde_json::json!({"map": {"key": "string", "value": "dynamic"}});
+        let doc = serde_json::json!({
+            "wir_version": "0.1",
+            "entry": "main",
+            "graphs": [
+                {
+                    "name": "body",
+                    "inputs": [{"name": "cfg", "type": map_type, "default": file_like}],
+                    "outputs": [],
+                    "ops": [{
+                        "path": "run",
+                        "kind": {"task": {
+                            "command": ["echo", {"input": "cfg"}],
+                            "parameter_schema": {
+                                "schema": {"type": "object", "properties": {"cfg": {"type": "object"}}},
+                                "inputs": {"cfg": "cfg"}
+                            }
+                        }},
+                        "inputs": [{"name": "cfg", "type": map_type}],
+                        "outputs": []
+                    }],
+                    "edges": [{"from": {"port": "cfg"}, "to": {"op": "run", "port": "cfg"}}]
+                },
+                {
+                    "name": "main",
+                    "inputs": [
+                        {"name": "cfg", "type": map_type},
+                        {"name": "flag", "type": "bool"}
+                    ],
+                    "outputs": [],
+                    "ops": [
+                        {
+                            "path": "first",
+                            "kind": {"call": {"graph": "body"}},
+                            "inputs": [{"name": "cfg", "type": map_type}],
+                            "outputs": []
+                        },
+                        {
+                            "path": "second",
+                            "kind": {"call": {"graph": "body"}},
+                            "inputs": [{"name": "cfg", "type": map_type}],
+                            "outputs": []
+                        },
+                        {
+                            "path": "third",
+                            "kind": {"call": {"graph": "body"}},
+                            "inputs": [{"name": "cfg", "type": map_type, "default": file_like}],
+                            "outputs": []
+                        },
+                        {
+                            "path": "guarded",
+                            "kind": {"branch": {"body": "body", "condition": "flag"}},
+                            "inputs": [
+                                {"name": "flag", "type": "bool"},
+                                {"name": "cfg", "type": map_type, "default": file_like}
+                            ],
+                            "outputs": []
+                        },
+                        {
+                            "path": "mapped",
+                            "kind": {"map": {"body": "body", "over": ["cfg"]}},
+                            "inputs": [{
+                                "name": "cfg",
+                                "type": {"array": {"items": map_type}},
+                                "default": [file_like]
+                            }],
+                            "outputs": []
+                        }
+                    ],
+                    "edges": [
+                        {"from": {"port": "cfg"}, "to": {"op": "first", "port": "cfg"}},
+                        {"from": {"port": "cfg"}, "to": {"op": "second", "port": "cfg"}},
+                        {"from": {"port": "flag"}, "to": {"op": "guarded", "port": "flag"}}
+                    ]
+                }
+            ]
+        });
+        let path = folder.path().join("shared.wir.json");
+        std::fs::write(&path, doc.to_string()).expect("writes wir");
+        let parsed = wir::parse(&doc.to_string()).expect("parses wir");
+        assert!(data_only_inputs(&parsed).contains("cfg"));
+        let secret_file = serde_json::json!({"class": "File", "location": "/etc/passwd"});
+        let mut secrets = Map::new();
+        secrets.insert("cfg".into(), secret_file.clone());
+        let launch = Launch {
+            target: path,
+            scratch: folder.path().join("scratch"),
+            simulated: false,
+            ..Launch::default()
+        };
+        let driver = WirDriver::new(
+            &launch,
+            Settings {
+                secret_inputs: crate::inputs::SecretInputs(secrets),
+                ..Settings::default()
+            },
+        )
+        .expect("builds driver");
+        assert_eq!(driver.settings.secret_inputs.0["cfg"], secret_file);
+        let body = driver
+            .document
+            .graphs
+            .iter()
+            .find(|g| g.name == "body")
+            .expect("body graph");
+        assert_eq!(body.inputs[0].default, Some(file_like.clone()));
+        let main = driver
+            .document
+            .graphs
+            .iter()
+            .find(|g| g.name == "main")
+            .expect("main graph");
+        for (op_name, want) in [
+            ("third", file_like.clone()),
+            ("guarded", file_like.clone()),
+            ("mapped", serde_json::json!([file_like])),
+        ] {
+            let op = main.ops.iter().find(|o| o.path == op_name).expect("op");
+            let port = op.inputs.iter().find(|p| p.name == "cfg").expect("cfg");
+            assert_eq!(port.default, Some(want), "{op_name} default stayed raw");
+        }
+        let inputs_file = folder.path().join("in.json");
+        std::fs::write(
+            &inputs_file,
+            serde_json::json!({"cfg": file_like, "flag": true}).to_string(),
+        )
+        .expect("writes inputs");
+        let check_launch = Launch {
+            target: launch.target,
+            inputs: Some(inputs_file),
+            scratch: folder.path().join("scratch-check"),
+            ..Launch::default()
+        };
+        let mut check_driver = WirDriver::new(&check_launch, Settings::default()).expect("driver");
+        let checked = check_driver
+            .inputs()
+            .expect("check inputs")
+            .expect("inputs schema");
+        assert_eq!(checked.values["cfg"], file_like);
     }
 }

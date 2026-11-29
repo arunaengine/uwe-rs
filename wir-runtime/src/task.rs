@@ -29,8 +29,7 @@ const CONTENTS_LIMIT: usize = 64 * 1024;
 pub fn build(
     id: TaskId,
     (path, step): (&str, &str),
-    op: &Op,
-    spec: &wir::Task,
+    (op, spec, defs): (&Op, &wir::Task, &[TypeDef]),
     (bound, omitted): (&Map<String, Json>, &HashSet<String>),
     (settings, simulated): (&JavaScriptSettings, bool),
 ) -> Result<Task, String> {
@@ -65,9 +64,9 @@ pub fn build(
         !param_ports.contains(input)
             && match op.inputs.iter().find(|port| port.name == input) {
                 Some(port) if spec.replaces_entrypoint => {
-                    crate::inputs::has_file_type(&port.r#type, &[])
+                    crate::inputs::has_file_type(&port.r#type, defs)
                 }
-                Some(port) => holds_files(&port.r#type),
+                Some(port) => crate::inputs::holds_files(&port.r#type, defs),
                 None => true,
             }
     };
@@ -216,7 +215,8 @@ pub fn build(
     // Code may name any file it made, so a real run takes them all, as uwe's CWL driver.
     let named = (spec.captures.iter()).any(|capture| {
         let port = op.outputs.iter().find(|port| port.name == capture.output);
-        capture.code.is_some() && port.is_some_and(|port| holds_files(&port.r#type))
+        capture.code.is_some()
+            && port.is_some_and(|port| crate::inputs::holds_files(&port.r#type, defs))
     });
     if named && !simulated && !outputs.iter().any(|output| output == "*") {
         outputs.push("*".into());
@@ -1367,19 +1367,6 @@ fn plain_texts(value: &Json) -> Vec<String> {
     }
 }
 
-/// Whether a type may hold Files or Directories; a named type counts.
-fn holds_files(r#type: &Type) -> bool {
-    match r#type {
-        Type::File(_) | Type::Directory | Type::Dynamic | Type::Named(_) => true,
-        Type::Optional(inner) => holds_files(inner),
-        Type::Array(array) => holds_files(&array.items),
-        Type::Map(map) => holds_files(&map.value),
-        Type::Union(members) | Type::Tuple(members) => members.iter().any(holds_files),
-        Type::Record(fields) => fields.iter().any(|field| holds_files(&field.r#type)),
-        _ => false,
-    }
-}
-
 /// Whether a pattern is relative and stays inside the working folder.
 fn inside(pattern: &str) -> bool {
     wir::inside_workdir(pattern)
@@ -1548,8 +1535,7 @@ mod tests {
                 build(
                     TaskId(1),
                     ("step", "step"),
-                    &op,
-                    &spec,
+                    (&op, &spec, &[]),
                     (&Map::new(), &none),
                     (&settings, true)
                 )
@@ -1569,8 +1555,7 @@ mod tests {
             build(
                 TaskId(1),
                 ("step", "step"),
-                &op,
-                &spec,
+                (&op, &spec, &[]),
                 (&Map::new(), &none),
                 (&settings, true)
             )
@@ -1606,8 +1591,7 @@ mod tests {
         let ok = build(
             TaskId(1),
             ("step", "step"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&Map::from_iter([("threads".into(), json!(4))]), &none),
             (&settings, true),
         )
@@ -1616,8 +1600,7 @@ mod tests {
         let rejected = build(
             TaskId(2),
             ("step", "step"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&Map::from_iter([("threads".into(), json!(0))]), &none),
             (&settings, true),
         )
@@ -1657,8 +1640,7 @@ mod tests {
         let built = build(
             TaskId(3),
             ("step", "step"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&Map::new(), &none),
             (&settings, true),
         )
@@ -1703,8 +1685,7 @@ mod tests {
             build(
                 TaskId(4),
                 ("step", "step"),
-                &op,
-                &spec,
+                (&op, &spec, &[]),
                 (&Map::new(), &none),
                 (&settings, true)
             )
@@ -1723,8 +1704,7 @@ mod tests {
             build(
                 TaskId(5),
                 ("step", "step"),
-                &op,
-                &spec,
+                (&op, &spec, &[]),
                 (&Map::new(), &none),
                 (&settings, true)
             )
@@ -1762,8 +1742,7 @@ mod tests {
             build(
                 TaskId(7),
                 ("step", "step"),
-                &op,
-                &spec,
+                (&op, &spec, &[]),
                 (&Map::from_iter([("out_name".into(), json!(""))]), &none),
                 (&settings, true)
             )
@@ -1800,8 +1779,7 @@ mod tests {
         build(
             TaskId(8),
             ("step", "step"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&null_bound, &none),
             (&settings, true),
         )
@@ -1810,8 +1788,7 @@ mod tests {
             build(
                 TaskId(9),
                 ("step", "step"),
-                &op,
-                &spec,
+                (&op, &spec, &[]),
                 (&null_bound, &omitted_seed),
                 (&settings, true),
             )
@@ -1850,8 +1827,7 @@ mod tests {
         build(
             TaskId(6),
             ("step", "step"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&Map::new(), &none),
             (&settings, true),
         )
@@ -1906,8 +1882,7 @@ mod tests {
         let staged_task = build(
             TaskId(10),
             ("step", "step"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (
                 &Map::from_iter([(
                     "cfg".into(),
@@ -1923,6 +1898,43 @@ mod tests {
             "bulk staging must skip parameter ports: {:?}",
             staged_task.inputs
         );
+
+        // Named file type on a container task resolves through document definitions and stages.
+        let defs = vec![TypeDef {
+            name: "Reads".into(),
+            r#type: Type::File(wir::FileType::default()),
+        }];
+        let (op, spec) = make_op(
+            wir::Task {
+                command: vec![Argument::Text("cat".into()), Argument::input("reads")],
+                replaces_entrypoint: true,
+                staging: Some("/stage".into()),
+                ..wir::Task::default()
+            },
+            vec![Port {
+                name: "reads".into(),
+                r#type: Type::Named("Reads".into()),
+                flow: Default::default(),
+                default: None,
+            }],
+            Vec::new(),
+        );
+        let named_task = build(
+            TaskId(11),
+            ("step", "step"),
+            (&op, &spec, &defs),
+            (
+                &Map::from_iter([(
+                    "reads".into(),
+                    json!({"class": "File", "location": "/data/a.fq", "basename": "a.fq"}),
+                )]),
+                &none,
+            ),
+            (&settings, true),
+        )
+        .expect("builds container task with named file type");
+        assert_eq!(named_task.inputs.len(), 1, "{:?}", named_task.inputs);
+        assert_eq!(named_task.command, ["cat", "/stage/0/a.fq"]);
     }
 
     #[test]
@@ -2324,8 +2336,7 @@ mod tests {
         let task = build(
             TaskId(1),
             ("sort", "sort"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&bound, &HashSet::new()),
             (&settings, false),
         );
@@ -2537,8 +2548,7 @@ mod tests {
             let task = build(
                 TaskId(1),
                 ("echo", "echo"),
-                &op,
-                &spec,
+                (&op, &spec, &[]),
                 (&bound, &HashSet::new()),
                 (&settings, false),
             );
@@ -2594,8 +2604,7 @@ mod tests {
         let task = build(
             TaskId(1),
             ("cat", "cat"),
-            &op,
-            &spec,
+            (&op, &spec, &[]),
             (&bound, &HashSet::new()),
             (&settings, false),
         );

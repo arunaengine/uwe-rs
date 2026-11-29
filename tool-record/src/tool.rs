@@ -63,6 +63,7 @@ pub struct Input {
 pub enum Binding {
     Position(usize),
     Prefix(String),
+    Attached(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,6 +237,11 @@ impl Tool {
                 Binding::Prefix(flag) => {
                     writeln!(text, "    inputBinding:\n      prefix: {}", scalar(flag))
                 }
+                Binding::Attached(flag) => writeln!(
+                    text,
+                    "    inputBinding:\n      prefix: {}\n      separate: false",
+                    scalar(flag)
+                ),
             };
         }
         text.push_str(if self.outputs.is_empty() {

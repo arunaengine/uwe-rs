@@ -139,7 +139,7 @@ impl ComposedWorkflow {
                                 node.parameters = json!({});
                             }
                             if let Json::Object(values) = &mut node.parameters {
-                                values.entry(end.port.clone()).or_insert(Json::Null);
+                                values.insert(end.port.clone(), Json::Null);
                             }
                         } else {
                             node.null_params.insert(end.port.clone());

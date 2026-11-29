@@ -391,12 +391,14 @@ pub(super) fn validate_parameters(
                 continue;
             }
             dynamic.insert(end.port.clone());
-            if let Some(default) = &input.default {
+            if input.kinds.is_empty() && input.nullable {
+                if input.required || input.default.is_some() {
+                    values.insert(end.port.clone(), Json::Null);
+                }
+            } else if let Some(default) = &input.default {
                 values
                     .entry(end.port.clone())
                     .or_insert_with(|| default.clone());
-            } else if input.kinds.is_empty() && input.nullable && input.required {
-                values.entry(end.port.clone()).or_insert(Json::Null);
             }
         }
     }

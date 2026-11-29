@@ -2729,4 +2729,61 @@ outputs:
         tool_definition::Fit::DoesNotFit,
         "required null-only marker without reason fails dependentRequired statically"
     );
+
+    // Required null-only input overrides a step parameter fallback during static validation.
+    let cond_tool: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "condnull",
+        "version": "1",
+        "title": "Conditional fallback guard",
+        "source": {"kind": "container", "address": "oci://condnull", "revision": "1"},
+        "image": {"name": "alpine:3.20"},
+        "command": {
+            "base": ["run"],
+            "bindings": {
+                "marker": {"prefix": "--mark", "position": 1},
+                "reason": {"prefix": "--reason", "position": 2}
+            }
+        },
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "marker": {"type": ["string", "null"]},
+                "reason": {"type": "string"}
+            },
+            "if": {"properties": {"marker": {"const": "manual"}}, "required": ["marker"]},
+            "then": {"required": ["reason"]}
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    }))
+    .expect("cond tool");
+    library.add(cond_tool, None);
+    let override_yaml = "\
+uwe_version: \"1\"
+name: override_null
+inputs:
+  marker:
+    type: \"null\"
+    required: true
+steps:
+  run:
+    tool: condnull
+    version: \"1\"
+    in:
+      marker: marker
+    parameters:
+      marker: manual
+outputs:
+  out: run/out
+";
+    let mut ov_wf = composed::parse(override_yaml).expect("parses override");
+    ov_wf.resolve(&mut library, None).expect("resolves");
+    let ov_used = ov_wf.used_tools(&library);
+    let ov_report = tool_definition::graph::check(&ov_wf.graph_with(&ov_used), &ov_used);
+    assert_eq!(
+        ov_report.fit,
+        tool_definition::Fit::Fits,
+        "guaranteed null overrides step fallback manual in graph check: {ov_report:?}"
+    );
+    lower(&ov_wf, &library, (root, &root.join("gen-override")))
+        .expect("guaranteed null overrides step fallback manual during lowering");
 }

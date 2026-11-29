@@ -160,9 +160,7 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
         let input = match words.get(index + 1) {
             _ if !flag(word) => {
                 let (value, kind) = typed(word, folder);
-                let secret = SECRETS
-                    .iter()
-                    .any(|part| value.to_lowercase().contains(part));
+                let secret = has_secret(value);
                 secrets += usize::from(secret);
                 Input {
                     id: match secret {
@@ -174,6 +172,20 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
                     binding: Binding::Position(index),
                 }
             }
+            _ if let Some((option, raw)) = split_attached(word) => {
+                let (value, kind) = typed(raw, folder);
+                let kind = match kind {
+                    Kind::Boolean => Kind::String,
+                    other => other,
+                };
+                let secret = credential(option) || has_secret(value);
+                Input {
+                    id: slug(option),
+                    kind,
+                    default: (!secret).then(|| default(value, kind)),
+                    binding: Binding::Attached(format!("{option}=")),
+                }
+            }
             Some(next) if !flag(next) => {
                 index += 1;
                 let (value, kind) = typed(next, folder);
@@ -182,10 +194,11 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
                     Kind::Boolean => Kind::String,
                     other => other,
                 };
+                let secret = credential(word) || has_secret(value);
                 Input {
                     id: slug(word),
                     kind,
-                    default: (!credential(word)).then(|| default(value, kind)),
+                    default: (!secret).then(|| default(value, kind)),
                     binding: Binding::Prefix(word.to_owned()),
                 }
             }
@@ -200,6 +213,18 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
         index += 1;
     }
     inputs
+}
+
+fn has_secret(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    SECRETS.iter().any(|part| lower.contains(part))
+}
+
+/// Splits an attached `--option=value` argument before credential checks and slug generation.
+fn split_attached(word: &str) -> Option<(&str, &str)> {
+    let (option, raw) = word.split_once('=')?;
+    let name = option.trim_start_matches('-');
+    (!name.is_empty() && flag(option)).then_some((option, raw))
 }
 
 /// Whether an option names a credential, like `--password`, `--api-key` or `--auth_token`.

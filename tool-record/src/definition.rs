@@ -54,6 +54,12 @@ impl Tool {
                         prefix: Some(flag.clone()),
                         ..InputBinding::default()
                     },
+                    Binding::Attached(flag) => InputBinding {
+                        position,
+                        prefix: Some(flag.clone()),
+                        separate: false,
+                        ..InputBinding::default()
+                    },
                 }
             });
             match port_kind(input.kind) {

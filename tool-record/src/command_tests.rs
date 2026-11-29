@@ -153,6 +153,31 @@ fn hides_credential_options() {
         assert!(!text.contains(secret), "{text}");
         assert!(!definition.contains(secret), "{definition}");
     }
+
+    // Inline `--option=value` credentials split before slugging, binding, and default hiding.
+    let inline = parsed(
+        "tool --api-key=inline_secret_xyz --dsn=postgres://u:pw@db/app --threads=4 input.txt",
+    );
+    let summary: Vec<(&str, bool, &Binding)> = (inline.inputs.iter())
+        .map(|input| (input.id.as_str(), input.default.is_some(), &input.binding))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("api_key", false, &Binding::Attached("--api-key=".into())),
+            ("dsn", false, &Binding::Attached("--dsn=".into())),
+            ("threads", true, &Binding::Attached("--threads=".into())),
+            ("input_txt", true, &Binding::Position(3)),
+        ]
+    );
+    let inline_cwl = inline.render();
+    let inline_tool = serde_json::to_string(&inline.to_definition()).unwrap();
+    for secret in ["inline_secret_xyz", "postgres://u:pw@db/app"] {
+        assert!(!inline_cwl.contains(secret), "{inline_cwl}");
+        assert!(!inline_tool.contains(secret), "{inline_tool}");
+    }
+    assert!(inline_cwl.contains("separate: false"), "{inline_cwl}");
+    assert!(inline_tool.contains("\"separate\":false"), "{inline_tool}");
 }
 
 #[test]

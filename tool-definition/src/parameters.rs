@@ -130,7 +130,7 @@ fn scoped_property(root: &Json, base: &Json, property: &Json) -> Json {
         return property.clone();
     }
     let mut wrapped = property.clone();
-    embed_resource(base, &mut wrapped, false);
+    embed_resource(base, &mut wrapped, None);
     if let (Some(id), Some(map)) = (base.get("$id").cloned(), wrapped.as_object_mut()) {
         map.insert("$id".into(), id);
     }
@@ -266,24 +266,28 @@ fn errors_of(validator: &jsonschema::Validator, values: &Json) -> Vec<Finding> {
 fn project_static(schema: &Json, values: &Json, absent: &BTreeSet<&str>) -> Json {
     let mut stack = BTreeSet::new();
     let mut counter = 0usize;
-    let root_id = schema.get("$id").and_then(Json::as_str);
+    let root_id = schema
+        .get("$id")
+        .and_then(Json::as_str)
+        .map(|id| resolve_uri(Some("/"), id));
+    let parent_uri = root_id.as_deref().unwrap_or("/");
     let mut out = project_node(
         (schema, schema, true),
-        (root_id, values, absent),
+        (Some(parent_uri), values, absent),
         (&mut stack, &mut counter),
     );
     if let Some(id) = root_id {
-        embed_resource(schema, &mut out, true);
+        embed_resource(schema, &mut out, Some(id.as_str()));
         if let Some(map) = out.as_object_mut() {
-            map.insert("$id".into(), Json::String(projected_id(id, &mut counter)));
+            map.insert("$id".into(), Json::String(projected_id(&id, &mut counter)));
         }
     } else {
-        embed_resource(schema, &mut out, false);
+        embed_resource(schema, &mut out, None);
     }
     out
 }
 
-fn embed_resource(source: &Json, target: &mut Json, keep_id: bool) {
+fn embed_resource(source: &Json, target: &mut Json, keep_id: Option<&str>) {
     if !target.is_object() {
         return;
     }
@@ -297,13 +301,20 @@ fn embed_resource(source: &Json, target: &mut Json, keep_id: bool) {
         root_key.push('_');
     }
     let prefix = format!("#/$defs/{root_key}");
-    rewrite_refs(target, &prefix, true, true);
+    rewrite_refs(target, (&prefix, keep_id), (true, true, true));
     let mut embedded = source.clone();
-    if !keep_id {
-        if let Some(map) = embedded.as_object_mut() {
-            map.remove("$id");
+    match keep_id {
+        Some(id) => {
+            if let Some(map) = embedded.as_object_mut() {
+                map.insert("$id".into(), Json::String(id.to_owned()));
+            }
         }
-        rewrite_refs(&mut embedded, &prefix, true, true);
+        None => {
+            if let Some(map) = embedded.as_object_mut() {
+                map.remove("$id");
+            }
+            rewrite_refs(&mut embedded, (&prefix, None), (true, true, false));
+        }
     }
     defs.insert(root_key, embedded);
     if let Some(object) = target.as_object_mut() {
@@ -408,11 +419,19 @@ fn projected_id(resolved: &str, counter: &mut usize) -> String {
     }
 }
 
-fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) {
+fn rewrite_refs(
+    value: &mut Json,
+    (prefix, anchor_base): (&str, Option<&str>),
+    (in_schema, is_root, strip_anchors): (bool, bool, bool),
+) {
     match value {
         Json::Array(items) => {
             for item in items {
-                rewrite_refs(item, prefix, in_schema, false);
+                rewrite_refs(
+                    item,
+                    (prefix, anchor_base),
+                    (in_schema, false, strip_anchors),
+                );
             }
         }
         Json::Object(map) => {
@@ -420,11 +439,18 @@ fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) 
             if !is_root && in_schema && map.get("$id").and_then(Json::as_str).is_some() {
                 return;
             }
+            if in_schema && strip_anchors {
+                map.remove("$anchor");
+            }
             if in_schema && let Some(Json::String(target)) = map.get_mut("$ref") {
                 if target == "#" {
                     *target = prefix.to_owned();
                 } else if let Some(rest) = target.strip_prefix("#/") {
                     *target = format!("{prefix}/{rest}");
+                } else if target.starts_with('#')
+                    && let Some(base) = anchor_base
+                {
+                    *target = format!("{base}{target}");
                 }
             }
             for (key, child) in map.iter_mut() {
@@ -443,12 +469,16 @@ fn rewrite_refs(value: &mut Json, prefix: &str, in_schema: bool, is_root: bool) 
                 {
                     if let Json::Object(entries) = child {
                         for entry in entries.values_mut() {
-                            rewrite_refs(entry, prefix, true, false);
+                            rewrite_refs(
+                                entry,
+                                (prefix, anchor_base),
+                                (true, false, strip_anchors),
+                            );
                         }
                     }
                     continue;
                 }
-                rewrite_refs(child, prefix, true, false);
+                rewrite_refs(child, (prefix, anchor_base), (true, false, strip_anchors));
             }
         }
         _ => {}
@@ -550,7 +580,7 @@ fn project_node(
     }
     let mut projected = Json::Object(own);
     if let Some(id) = resolved_id {
-        embed_resource(node, &mut projected, false);
+        embed_resource(node, &mut projected, None);
         if let Some(map) = projected.as_object_mut() {
             map.insert("$id".into(), Json::String(projected_id(&id, counter)));
         }
@@ -766,6 +796,71 @@ mod tests {
         });
         assert!(check_with_dynamic(&bare_relative, &json!({"count": 6}), &dynamic).is_empty());
         assert!(!check_with_dynamic(&bare_relative, &json!({"count": 2}), &dynamic).is_empty());
+
+        // Two nested relative `$id` branches without a root `$id` do not double the parent path.
+        let deep_relative = json!({
+            "$defs": {
+                "shared": {"$id": "shared", "type": "integer", "minimum": 5}
+            },
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "allOf": [
+                {
+                    "$id": "parts/options",
+                    "allOf": [
+                        {
+                            "$id": "nested/check",
+                            "properties": {"count": {"$ref": "../../shared"}},
+                            "if": {"properties": {"mode": {"const": "fast"}}},
+                            "then": {"required": ["extra"]}
+                        }
+                    ]
+                }
+            ]
+        });
+        assert!(
+            check_with_dynamic(&deep_relative, &json!({"count": 6}), &dynamic).is_empty(),
+            "two nested relative $id branches must resolve ../../shared to shared"
+        );
+        let bad_deep = check_with_dynamic(&deep_relative, &json!({"count": 2}), &dynamic);
+        assert_eq!(bad_deep.len(), 1, "{bad_deep:?}");
+        assert_eq!(bad_deep[0].fit, Fit::DoesNotFit);
+
+        // Named `$anchor` references under a root `$id` stay valid after static projection.
+        let anchored_root = json!({
+            "$id": "https://example.com/schemas/root.json",
+            "$defs": {
+                "min_five": {"$anchor": "limit", "type": "integer", "minimum": 5}
+            },
+            "type": "object",
+            "properties": {
+                "count": {"$ref": "#limit"},
+                "mode": {"type": "string"}
+            },
+            "if": {"properties": {"mode": {"const": "fast"}}},
+            "then": {"required": ["extra"]}
+        });
+        assert!(
+            check_with_dynamic(&anchored_root, &json!({"count": 6}), &dynamic).is_empty(),
+            "root $id named $anchor #limit must pass valid values"
+        );
+        let bad_anchor = check_with_dynamic(&anchored_root, &json!({"count": 2}), &dynamic);
+        assert_eq!(bad_anchor.len(), 1, "{bad_anchor:?}");
+        assert_eq!(bad_anchor[0].fit, Fit::DoesNotFit);
+
+        // Property `$anchor` without a root `$id` also projects without duplicate anchor clashes.
+        let bare_anchor = json!({
+            "type": "object",
+            "properties": {
+                "base": {"$anchor": "base_lim", "type": "integer", "minimum": 5},
+                "copy": {"$ref": "#base_lim"},
+                "mode": {"type": "string"}
+            },
+            "if": {"properties": {"mode": {"const": "fast"}}},
+            "then": {"required": ["extra"]}
+        });
+        assert!(check_with_dynamic(&bare_anchor, &json!({"copy": 6}), &dynamic).is_empty());
+        assert!(!check_with_dynamic(&bare_anchor, &json!({"copy": 2}), &dynamic).is_empty());
 
         // Deep `$ref` chains beyond 16 hops resolve defaults; cycles terminate cleanly.
         let mut defs = Map::new();

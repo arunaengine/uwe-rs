@@ -612,3 +612,64 @@ pub fn suggest(arguments: &Arguments) -> Result<(), Failure> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_cli_types() {
+        let definition: Definition = serde_json::from_value(json!({
+            "id": "demo",
+            "version": "1",
+            "title": "Demo",
+            "command": {"base": ["demo"]},
+            "inputs": [
+                {"name": "count", "kind": {"value": "integer"}, "required": true},
+                {
+                    "name": "config",
+                    "kind": "file",
+                    "required": true,
+                    "default": {"class": "File", "location": "default.conf"}
+                }
+            ],
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tags": {"type": "array", "items": {"type": "integer"}},
+                    "extra": {"type": "object"}
+                }
+            },
+            "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+        }))
+        .expect("definition");
+        let supplied = vec!["count".into(), "tags".into(), "extra".into()];
+        let text = workflow(&definition, Path::new("/tmp/demo.tool.json"), &supplied)
+            .expect("generates workflow");
+        let parsed = composed::parse(&text).expect("parses generated workflow");
+        assert!(
+            parsed.inputs.iter().all(|input| input.name != "config"),
+            "omitted defaulted port stays unwired: {text}"
+        );
+        let by_name = |key: &str| {
+            parsed
+                .inputs
+                .iter()
+                .find(|input| input.name == key)
+                .expect("input present")
+        };
+        assert_eq!(
+            by_name("count").supply.kind,
+            PortKind::Value(ValueType::Integer)
+        );
+        assert_eq!(
+            by_name("tags").supply.kind,
+            PortKind::Value(ValueType::Integer)
+        );
+        assert_eq!(by_name("tags").supply.shape.cardinality, Cardinality::List);
+        assert_eq!(
+            by_name("extra").supply.kind,
+            PortKind::Value(ValueType::Object)
+        );
+    }
+}

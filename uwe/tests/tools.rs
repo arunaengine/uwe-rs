@@ -1408,4 +1408,299 @@ fn refuses_invalid_container() {
         plain_yaml,
         "must be a file or directory",
     );
+    // Brace-expanded glob escaping working directory, newline glob, and colliding streams.
+    for bad in ["{a,/etc/passwd}", "{a,../secret}", "a\n/etc/passwd"] {
+        check_err(
+            json!({
+                "id": "t", "version": "1", "title": "T",
+                "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+                "image": {"name": "debian:stable-slim"},
+                "command": {"base": ["cat"]},
+                "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+                "outputs": [{"name": "o", "kind": "file", "capture": {"glob": bad}}]
+            }),
+            plain_yaml,
+            "stay inside the working folder",
+        );
+    }
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"], "stdout": "same.log", "stderr": "same.log"},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "same file",
+    );
+    // Empty command cannot receive extra_args, and NUL bytes / bad image / duplicate input fail.
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {},
+            "inputs": [{"name": "f", "kind": "file"}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        "uwe_version: \"1\"\nname: t\ninputs:\n  f: {type: file}\nsteps:\n  s:\n    tool: t\n    in: {f: f}\n    extra_args: [sh]\n",
+        "extra_args",
+    );
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "https://example.org/debian:1"},
+            "command": {"base": ["cat"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "invalid container image",
+    );
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat\0x"]},
+            "inputs": [{"name": "f", "kind": "file", "binding": {"position": 1}}],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "NUL bytes",
+    );
+    check_err(
+        json!({
+            "id": "t", "version": "1", "title": "T",
+            "source": {"kind": "container", "address": "oci://x", "revision": "1"},
+            "image": {"name": "debian:stable-slim"},
+            "command": {"base": ["cat"]},
+            "inputs": [
+                {"name": "f", "kind": "file", "binding": {"position": 1}},
+                {"name": "f", "kind": "file", "binding": {"position": 2}}
+            ],
+            "outputs": [{"name": "o", "kind": "file", "capture": "stdout"}]
+        }),
+        plain_yaml,
+        "duplicate input port",
+    );
+}
+
+#[test]
+fn verifies_container_semantics() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let tool_dir = root.join("catalog");
+    std::fs::create_dir_all(&tool_dir).expect("makes tool dir");
+    std::fs::write(tool_dir.join("ref.txt"), "ref\n").expect("writes tool default");
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "align",
+        "version": "1.0",
+        "title": "Align",
+        "source": {"kind": "container", "address": "oci://align", "revision": "1.0"},
+        "image": {"name": "registry:5000/org/align:1.0"},
+        "command": {
+            "base": ["align"],
+            "bindings": {"threads": {"prefix": "-t", "position": 1}}
+        },
+        "inputs": [
+            {
+                "name": "reads",
+                "kind": "file",
+                "cardinality": "list",
+                "formats": ["format_2330"],
+                "binding": {"prefix": "-i", "position": 2}
+            },
+            {
+                "name": "reference",
+                "kind": "file",
+                "required": false,
+                "default": {"class": "File", "location": "ref.txt"},
+                "binding": {"prefix": "-r", "position": 3}
+            }
+        ],
+        "parameters": {
+            "type": "object",
+            "properties": {"threads": {"type": "integer", "minimum": 1}},
+            "required": ["threads"]
+        },
+        "outputs": [
+            {
+                "name": "aligned",
+                "kind": "file",
+                "format": {"follows": "reads"},
+                "capture": "stdout"
+            },
+            {
+                "name": "copy",
+                "kind": "file",
+                "capture": "stdout"
+            },
+            {
+                "name": "maybe",
+                "kind": "file",
+                "optional": true,
+                "capture": {"glob": "missing.txt"}
+            }
+        ]
+    }))
+    .expect("definition");
+    let yaml = r#"
+uwe_version: "1"
+name: align_run
+inputs:
+  read:
+    type: file
+    format: format_2330
+  ref_file:
+    type: file
+    required: false
+  threads:
+    type: integer
+steps:
+  run:
+    tool: align
+    version: "1.0"
+    in:
+      reads: read
+      reference: ref_file
+      threads: threads
+outputs:
+  aligned: run/aligned
+  copy: run/copy
+  maybe: run/maybe
+"#;
+    let mut library = ToolLibrary::new();
+    library.add(definition, Some(tool_dir.join("align.tool.json")));
+    let mut workflow = composed::parse(yaml).expect("parses");
+    workflow.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
+    wir::verify(&lowered.document).expect("verifies");
+    let op = &lowered.document.graphs[0].ops[0];
+    let wir::Kind::Task(task) = &op.kind else {
+        panic!("expected Kind::Task");
+    };
+    assert!(task.replaces_entrypoint, "container replaces entrypoint");
+    assert!(task.parameter_schema.is_some(), "carries parameter schema");
+    assert_eq!(
+        task.stdout,
+        Some(wir::FileName::Text("aligned.stdout".into()))
+    );
+    assert!(
+        task.captures.iter().all(|capture| !capture.optional),
+        "optional outputs yield null instead of empty channel"
+    );
+    // Relative file default resolves against the tool definition directory.
+    let reference = op
+        .inputs
+        .iter()
+        .find(|port| port.name == "reference")
+        .expect("reference port");
+    let expected_ref = std::path::absolute(tool_dir.join("ref.txt")).expect("abs");
+    assert_eq!(
+        reference
+            .default
+            .as_ref()
+            .and_then(|value| value["location"].as_str()),
+        Some(expected_ref.to_string_lossy().as_ref())
+    );
+    // Followed EDAM format propagates onto the output File port.
+    let aligned = op
+        .outputs
+        .iter()
+        .find(|port| port.name == "aligned")
+        .expect("aligned output");
+    assert_eq!(
+        aligned.r#type,
+        wir::Type::File(wir::FileType {
+            format: Some("http://edamontology.org/format_2330".into()),
+            secondary_files: Vec::new(),
+        })
+    );
+    // Dynamic parameter schema passes for threads=4 and fails before dispatch for threads=0.
+    std::fs::write(root.join("r.txt"), "reads\n").expect("writes input");
+    std::fs::write(
+        root.join("align.wir.json"),
+        serde_json::to_string_pretty(&lowered.document).expect("json"),
+    )
+    .expect("writes wir");
+    for (threads, expect_ok) in [(4, true), (0, false)] {
+        let inputs_path = root.join(format!("inputs-{threads}.json"));
+        std::fs::write(
+            &inputs_path,
+            json!({
+                "read": {"class": "File", "location": "r.txt", "format": "http://edamontology.org/format_2330"},
+                "threads": threads
+            })
+            .to_string(),
+        )
+        .expect("writes inputs");
+        let launch = Launch {
+            target: root.join("align.wir.json"),
+            inputs: Some(inputs_path),
+            scratch: root.join(format!("scratch-{threads}")),
+            output_dir: Some(root.join(format!("out-{threads}"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        )
+        .expect("driver");
+        let mut simulator = Simulator::new(root.join(format!("sim-{threads}")));
+        let outcome = execute("align_run", &mut driver, &mut simulator).into_result();
+        assert_eq!(outcome.is_ok(), expect_ok, "threads={threads}: {outcome:?}");
+    }
+}
+
+#[test]
+fn checks_cwl_commands() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let static_path = folder.path().join("static.cwl");
+    std::fs::write(
+        &static_path,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [echo]\n\
+         arguments:\n  - position: 1\n    prefix: -n\n    valueFrom: hello\n\
+         inputs:\n  item:\n    type: string\n    inputBinding:\n      position: 2\n\
+         outputs:\n  out:\n    type: stdout\nstdout: out.txt\n",
+    )
+    .expect("writes static cwl");
+    let defs = uwe::tools::extract(&static_path).expect("extracts static");
+    let command = defs[0].command.as_ref().expect("faithful command");
+    assert_eq!(command.base, ["echo"]);
+    assert_eq!(
+        command.arguments,
+        vec![
+            tool_definition::CommandPart::Text("-n".into()),
+            tool_definition::CommandPart::Text("hello".into()),
+            tool_definition::CommandPart::Input {
+                input: "item".into(),
+                prefix: None,
+                separate: None,
+                separator: None,
+            },
+        ]
+    );
+
+    let dynamic_path = folder.path().join("dynamic.cwl");
+    std::fs::write(
+        &dynamic_path,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [echo]\n\
+         inputs:\n  item:\n    type: string\n    inputBinding:\n      valueFrom: $(self)\n\
+         outputs:\n  out:\n    type: File\n    outputBinding:\n      glob: a.txt\n      outputEval: $(self)\n",
+    )
+    .expect("writes dynamic cwl");
+    let defs = uwe::tools::extract(&dynamic_path).expect("extracts dynamic");
+    assert!(defs[0].command.is_none(), "omits dynamic CWL command");
+    assert!(
+        defs[0].outputs[0].capture.is_none(),
+        "omits outputEval capture"
+    );
 }

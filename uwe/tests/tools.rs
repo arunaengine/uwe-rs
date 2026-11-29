@@ -1763,6 +1763,36 @@ fn checks_cwl_commands() {
     .expect("writes stdin cwl");
     let stdin_defs = uwe::tools::extract(&stdin_path).expect("extracts stdin");
     assert!(stdin_defs[0].command.is_none(), "omits type: stdin command");
+
+    // Equal-position inputs without `arguments` still emit name-sorted command.arguments.
+    let input_only = folder.path().join("input_only.cwl");
+    std::fs::write(
+        &input_only,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [tool]\n\
+         inputs:\n  zeta:\n    type: File\n    inputBinding:\n      position: 1\n  \
+         alpha:\n    type: string\n    inputBinding:\n      position: 1\n\
+         outputs:\n  out:\n    type: stdout\n",
+    )
+    .expect("writes input_only cwl");
+    let extracted = uwe::tools::extract(&input_only).expect("extracts input_only");
+    let command = extracted[0].command.as_ref().expect("command");
+    assert_eq!(
+        command.arguments,
+        vec![
+            tool_definition::CommandPart::Input {
+                input: "alpha".into(),
+                prefix: None,
+                separate: None,
+                separator: None,
+            },
+            tool_definition::CommandPart::Input {
+                input: "zeta".into(),
+                prefix: None,
+                separate: None,
+                separator: None,
+            },
+        ]
+    );
 }
 
 #[test]
@@ -1873,4 +1903,219 @@ outputs:
         let result = execute("cond_run", &mut driver, &mut simulator).into_result();
         assert_eq!(result.is_ok(), expect_ok, "{label}: {result:?}");
     }
+}
+
+#[test]
+fn tracks_parameter_presence() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let definition: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "pres",
+        "version": "1",
+        "title": "Presence",
+        "source": {"kind": "container", "address": "oci://pres", "revision": "1"},
+        "image": {"name": "[::1]:5000/team/tool:1"},
+        "command": {
+            "base": ["run"],
+            "bindings": {
+                "seed": {"prefix": "--seed", "position": 1},
+                "choice": {"prefix": "--choice", "position": 2}
+            }
+        },
+        "inputs": [{
+            "name": "item",
+            "kind": "file",
+            "required": true,
+            "binding": {"position": 3}
+        }],
+        "parameters": {
+            "$defs": {"maybe_int": {"type": ["integer", "null"]}},
+            "type": "object",
+            "properties": {
+                "seed": {"$ref": "#/$defs/maybe_int"},
+                "choice": {"type": ["integer", "string", "null"]}
+            },
+            "required": ["seed"]
+        },
+        "outputs": [{"name": "out", "kind": "file", "capture": {"glob": "{a,{b,c}}.txt"}}]
+    }))
+    .expect("definition");
+    let yaml = r#"
+uwe_version: "1"
+name: pres_run
+inputs:
+  items: {type: file, list: true}
+  seed: {type: integer, required: false}
+  choice: {type: [integer, string], required: false}
+steps:
+  run:
+    tool: pres
+    version: "1"
+    in:
+      item: items
+      seed: seed
+      choice: choice
+outputs:
+  out: run/out
+"#;
+    let mut library = ToolLibrary::new();
+    library.add(definition.clone(), None);
+    let mut workflow = composed::parse(yaml).expect("parses");
+    workflow.resolve(&mut library, None).expect("resolves");
+    let lowered = lower(&workflow, &library, (root, &root.join("generated"))).expect("lowers");
+    wir::verify(&lowered.document).expect("verifies");
+    std::fs::write(
+        root.join("pres.wir.json"),
+        serde_json::to_string_pretty(&lowered.document).expect("json"),
+    )
+    .expect("writes wir");
+    let sample = root.join("sample.txt");
+    std::fs::write(&sample, "hello\n").expect("writes sample");
+    let files = json!([{"class": "File", "location": sample.to_string_lossy()}]);
+    let cases = [
+        (
+            "explicit-null-string",
+            json!({"items": files, "seed": null, "choice": "fast"}),
+            true,
+        ),
+        (
+            "explicit-int-int",
+            json!({"items": files, "seed": 7, "choice": 3}),
+            true,
+        ),
+        ("omitted-required-nullable", json!({"items": files}), false),
+        (
+            "wrong-union-type",
+            json!({"items": files, "seed": 1, "choice": true}),
+            false,
+        ),
+    ];
+    for (label, inputs, expect_ok) in cases {
+        let inputs_path = root.join(format!("{label}.json"));
+        std::fs::write(&inputs_path, inputs.to_string()).expect("writes inputs");
+        let launch = Launch {
+            target: root.join("pres.wir.json"),
+            inputs: Some(inputs_path),
+            scratch: root.join(format!("scratch-{label}")),
+            output_dir: Some(root.join(format!("out-{label}"))),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = match WirDriver::new(
+            &launch,
+            Settings {
+                print: false,
+                ..Settings::default()
+            },
+        ) {
+            Ok(driver) => driver,
+            Err(error) => {
+                assert!(!expect_ok, "{label}: unexpected init error {error}");
+                continue;
+            }
+        };
+        let mut simulator = Simulator::new(root.join(format!("sim-{label}")));
+        let result = execute("pres_run", &mut driver, &mut simulator).into_result();
+        assert_eq!(result.is_ok(), expect_ok, "{label}: {result:?}");
+    }
+
+    // Malformed parameter schema and malformed registry authorities fail lowering.
+    for (label, image, schema) in [
+        ("bad-schema", "debian:stable-slim", json!({"type": "bogus"})),
+        (
+            "bad-registry-colons",
+            "registry:bad:5000/team/tool:1",
+            Json::Null,
+        ),
+        (
+            "bad-registry-plus",
+            "registry:+5000/team/tool:1",
+            Json::Null,
+        ),
+        (
+            "bad-registry-ipv6",
+            "[not-ipv6]:5000/team/tool:1",
+            Json::Null,
+        ),
+    ] {
+        let mut bad = definition.clone();
+        bad.id = label.into();
+        bad.image = Some(tool_definition::Image {
+            name: image.into(),
+            digest: None,
+        });
+        bad.parameters = schema;
+        let bad_yaml = format!(
+            "uwe_version: \"1\"\nname: bad\ninputs:\n  item: {{type: file}}\n\
+             steps:\n  run:\n    tool: {label}\n    version: \"1\"\n    in:\n      item: item\n\
+             outputs:\n  out: run/out\n"
+        );
+        let mut bad_lib = ToolLibrary::new();
+        bad_lib.add(bad, None);
+        let mut bad_wf = composed::parse(&bad_yaml).expect("parses bad");
+        bad_wf.resolve(&mut bad_lib, None).expect("resolves bad");
+        assert!(
+            lower(&bad_wf, &bad_lib, (root, &root.join("generated"))).is_err(),
+            "{label} must fail lowering"
+        );
+    }
+
+    // CWL record output feeds a container required object input cleanly.
+    let producer_cwl = root.join("producer.cwl");
+    std::fs::write(&producer_cwl, "cwlVersion: v1.2\nclass: CommandLineTool\n").expect("cwl");
+    let producer: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "make_rec",
+        "version": "1",
+        "title": "Producer",
+        "source": {"kind": "cwl", "address": "producer.cwl", "revision": "1"},
+        "outputs": [{
+            "name": "meta",
+            "kind": {"value": "object"},
+            "schema": {
+                "type": "object",
+                "properties": {"sample": {"type": "string"}},
+                "required": ["sample"]
+            }
+        }]
+    }))
+    .expect("producer");
+    let consumer: tool_definition::Definition = serde_json::from_value(json!({
+        "id": "use_obj",
+        "version": "1",
+        "title": "Consumer",
+        "source": {"kind": "container", "address": "oci://use", "revision": "1"},
+        "image": {"name": "debian:stable-slim"},
+        "command": {"base": ["echo"]},
+        "inputs": [{
+            "name": "meta",
+            "kind": {"value": "object"},
+            "required": true,
+            "binding": {"prefix": "--meta", "position": 1}
+        }],
+        "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+    }))
+    .expect("consumer");
+    let rec_yaml = r#"
+uwe_version: "1"
+name: rec_pipe
+steps:
+  make:
+    tool: make_rec
+    version: "1"
+  use:
+    tool: use_obj
+    version: "1"
+    in:
+      meta: make/meta
+outputs:
+  out: use/out
+"#;
+    let mut rec_lib = ToolLibrary::new();
+    rec_lib.add(producer, Some(producer_cwl));
+    rec_lib.add(consumer, None);
+    let mut rec_wf = composed::parse(rec_yaml).expect("parses rec");
+    rec_wf.resolve(&mut rec_lib, None).expect("resolves rec");
+    let rec_lowered =
+        lower(&rec_wf, &rec_lib, (root, &root.join("generated"))).expect("lowers record->object");
+    wir::verify(&rec_lowered.document).expect("verifies record->object");
 }

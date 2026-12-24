@@ -171,12 +171,6 @@ fn admit(job: Job<'_>, spec: &TaskSpec) -> Result<(), ExecutorError> {
     if spec.run_as.is_some() {
         return refuse("Azure Batch runs a task as a user of its pool; set run_as of the pool");
     }
-    let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-        .chain(&job.staging.directories)
-        .any(|path| path.starts_with('/'));
-    if absolute {
-        return refuse("Azure Batch cannot place inputs at absolute paths in the container");
-    }
     Ok(())
 }
 

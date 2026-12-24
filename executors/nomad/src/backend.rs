@@ -177,12 +177,6 @@ impl NomadBackend {
         if spec.run_as.is_some() {
             return refuse("the Nomad executor runs a task as the user of uwe or of its image");
         }
-        let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-            .chain(&job.staging.directories)
-            .any(|path| path.starts_with('/'));
-        if absolute && self.stage.is_some() {
-            return refuse("Nomad object-store staging cannot place inputs at absolute paths");
-        }
         Ok(())
     }
 

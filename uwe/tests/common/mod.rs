@@ -113,8 +113,8 @@ pub fn without_display(output: &str) -> String {
     kept.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// A wir document whose task shows a note and the File `text` from the work folder that it
-/// names, `place` below `folder`, as compiled CWL tools name theirs.
+/// A wir document whose task shows a note in the work folder that it names and the File `text`
+/// at an absolute path, both below `folder`, as compiled CWL tools name theirs.
 pub fn named_folder(folder: &std::path::Path) -> String {
     let folder = folder.display();
     let digest = "0123456789abcdef".repeat(4);
@@ -133,6 +133,7 @@ graphs:
             image: ubuntu@sha256:{digest}
             network: true
             workdir: {folder}/place
+            staging: {folder}/given
             files: [{{path: note.txt, value: "noted\n"}}]
             command: [cat, note.txt, {{input: text}}]
             captures: [{{output: shown, from: stdout}}]

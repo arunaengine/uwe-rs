@@ -159,12 +159,6 @@ fn admit(job: Job<'_>, spec: &TaskSpec) -> Result<(), ExecutorError> {
     if spec.run_as.is_some() {
         return refuse("Google Batch runs a task as the user of its image; it cannot set one");
     }
-    let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-        .chain(&job.staging.directories)
-        .any(|path| path.starts_with('/'));
-    if absolute {
-        return refuse("Google Batch cannot place inputs at absolute paths in the container");
-    }
     Ok(())
 }
 

@@ -202,7 +202,8 @@ inputs: []
 outputs: {shown: File}
 "#;
 
-/// A task that names its work folder finds its inputs there, and its outputs come back.
+/// A task finds its inputs in the work folder that it names and at absolute paths, and its
+/// outputs come back.
 #[test]
 fn stages_named_folders() {
     let folder = tempfile::tempdir().expect("a folder");

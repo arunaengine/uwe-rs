@@ -166,22 +166,26 @@ async fn runs_snowflake_jobs() {
     let backend = backend(folder.path(), &fake, key_pair(), settings);
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let mut upper = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut upper = spec(&script);
     upper.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let finished = run(&backend, "run-UPPER-1-1", &upper, &staging)
         .await
         .expect("the job ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     let submitted = fake.requests("POST /api/v2/statements?async=true&requestId=");
     assert!(
         submitted

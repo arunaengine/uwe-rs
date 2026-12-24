@@ -50,8 +50,8 @@ pub struct Plan {
     /// than the helper.
     #[serde(default)]
     pub open: bool,
-    /// The work folder of a task that names one, for a helper in the container of the task,
-    /// where nothing is mounted: what goes to `work/` goes there.
+    /// The work folder of the task, for a helper in its container, where nothing is mounted:
+    /// what goes to `work/` goes there, and what goes to `mounts/` to its absolute path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,15 +466,18 @@ fn inside(folder: &Path, relative: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Where stage-in puts `relative`: in `folder`, or in the work folder that the task names.
+/// Where stage-in puts `relative`: in `folder`, or where the task looks in its container.
 fn placed(folder: &Path, plan: &Plan, relative: &str) -> Result<PathBuf, String> {
     let path = inside(folder, relative)?;
-    Ok(
-        match (&plan.work, path.strip_prefix(folder.join(crate::WORK))) {
-            (Some(work), Ok(rest)) => Path::new(work).join(rest),
-            _ => path,
-        },
-    )
+    let Some(work) = &plan.work else {
+        return Ok(path);
+    };
+    let places = [(crate::WORK, work.as_str()), (crate::job::MOUNTS, "/")];
+    let found = (places.iter()).find_map(|(name, place)| {
+        let rest = path.strip_prefix(folder.join(name)).ok()?;
+        Some(Path::new(place).join(rest))
+    });
+    Ok(found.unwrap_or(path))
 }
 
 /// Makes the folders from `folder` down to `path`, refusing links and files on the way.

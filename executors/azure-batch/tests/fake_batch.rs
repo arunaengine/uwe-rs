@@ -134,15 +134,19 @@ async fn runs_staged_tasks() {
     let backend = backend(folder.path(), &fake, shared_key());
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let mut spec = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut spec = spec(&script);
     spec.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let placement = placement();
     let job = Job {
@@ -157,7 +161,7 @@ async fn runs_staged_tasks() {
         .expect("the task ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     assert_eq!(
         fake.unsigned(),
         Vec::<String>::new(),

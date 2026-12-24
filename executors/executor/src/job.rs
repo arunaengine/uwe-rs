@@ -3,13 +3,14 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use task_model::{Digest, Placement, TaskSpec};
 
 use crate::manifest::{Collected, ManifestError, parse};
-use crate::wrapper::{END, EXIT, MANIFEST, ROOT, START, STDERR, STDOUT, USAGE};
+use crate::wrapper::{ACCEPTED, END, EXIT, MANIFEST, ROOT, START, STDERR, STDOUT, USAGE};
 
 /// The folders of a task's scratch directory: the work directory, the control files of the
 /// wrapper, the home folder of the task, and copies of inputs at absolute paths, which are
@@ -167,6 +168,15 @@ impl Usage {
         }
         (usage != Usage::default()).then_some(usage)
     }
+
+    /// The same, with a kill for lack of memory that the backend itself saw.
+    pub fn with_kill(root: &std::path::Path, killed: bool) -> Option<Usage> {
+        let mut usage = Usage::of(root)?;
+        if killed {
+            usage.oom_kills = usage.oom_kills.max(Some(1));
+        }
+        Some(usage)
+    }
 }
 
 impl Finished {
@@ -179,11 +189,42 @@ impl Finished {
         if self.exit_code == Some(0)
             && let Some(discovery) = crate::manifest::Discovery::of(spec, staging)
         {
-            discovery
-                .collect_staged(&self.root, &mut self.files, staging)
-                .map_err(ExecutorError::Unsupported)?;
+            let collected = discovery.collect_staged(&self.root, &mut self.files, staging);
+            let kills = self.usage.and_then(|usage| usage.oom_kills);
+            // The manifest may be cut short by a kill for lack of memory, which failed the task.
+            if collected.is_err() && kills.is_some_and(|kills| kills > 0) {
+                self.exit_code = Some(137);
+                self.files.clear();
+                return Ok(());
+            }
+            collected.map_err(ExecutorError::Unsupported)?;
         }
         Ok(())
+    }
+
+    /// Puts back the code of a tool that ended with one of the `accepted` codes, for which the
+    /// wrapper recorded 0. Another end with such a code, like one that the backend reports or one
+    /// after a kill for lack of memory, is no success, so it leaves no code or 137.
+    pub fn restore_code(&mut self, accepted: &BTreeSet<i32>) {
+        if accepted.is_empty() {
+            return;
+        }
+        if self.exit_code == Some(0) {
+            let text = std::fs::read_to_string(self.root.join(CONTROL).join(USAGE));
+            let Some(code) = (text.unwrap_or_default().lines())
+                .find_map(|line| line.strip_prefix(ACCEPTED)?.trim().parse().ok())
+            else {
+                return;
+            };
+            let kills = self.usage.and_then(|usage| usage.oom_kills);
+            if kills.unwrap_or(0) == 0 {
+                self.exit_code = Some(code);
+                return;
+            }
+            self.exit_code = Some(137);
+            self.files.clear();
+        }
+        self.exit_code = self.exit_code.filter(|code| !accepted.contains(code));
     }
 
     /// When the tool of the task started and ended, as the wrapper wrote it in the control
@@ -376,6 +417,53 @@ mod usage_tests {
         std::fs::write(control.join(EXIT), "1\n").expect("writes");
         let failed = read(root.path()).expect("a result");
         assert!(failed.receipts.is_empty());
+    }
+
+    /// A kill can cut the output manifest short; the task then failed for lack of memory, and is
+    /// not one that the executor does not support.
+    #[test]
+    fn kills_cut_manifests() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        for folder in [CONTROL, WORK] {
+            std::fs::create_dir_all(root.path().join(folder)).expect("makes the folder");
+        }
+        std::fs::write(root.path().join(WORK).join("out.json"), "{\"a\": ").expect("writes");
+        let spec = TaskSpec {
+            format: task_model::FORMAT,
+            image: None,
+            arguments: Vec::new(),
+            workdir: None,
+            environment: Default::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            stdin: None,
+            output_manifest: Some("out.json".into()),
+            containers: Vec::new(),
+            namespace: String::new(),
+            replaces_entrypoint: false,
+            run_as: None,
+            success_codes: Default::default(),
+        };
+        let collect = |oom_kills| {
+            let mut finished = Finished {
+                address: None,
+                exit_code: Some(0),
+                files: Vec::new(),
+                root: root.path().to_owned(),
+                usage: Some(Usage {
+                    oom_kills,
+                    ..Usage::default()
+                }),
+                receipts: Vec::new(),
+            };
+            let collected = finished.collect_outputs(&spec, &Staging::default());
+            collected.map(|()| finished.exit_code)
+        };
+        assert_eq!(collect(Some(1)).expect("a failed task"), Some(137));
+        for kills in [Some(0), None] {
+            let error = collect(kills).expect_err("a bad manifest").to_string();
+            assert!(error.contains("invalid output JSON manifest"), "{error}");
+        }
     }
 
     #[test]

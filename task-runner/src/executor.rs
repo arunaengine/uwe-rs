@@ -398,12 +398,27 @@ async fn outcome<B: Backend>(
         .execute_inner(&prepared, cancel, true)
         .await
         .map_err(failed)?;
+    let lowered = !result.reused && prepared.request.placement.memory_bytes < prepared.asked_memory;
+    let killed = match result.usage.and_then(|usage| usage.oom_kills) {
+        Some(kills) => kills > 0,
+        // Nobody counted, as when the wrapper was killed too; then SIGKILL is the only sign, and
+        // a task that accepts 137 has no code after such a kill.
+        None => matches!(result.exit_code, None | Some(137)),
+    };
     let mut outcome = outcome_of(&runner.store, task, attempt, result, image)
         .await
         .map_err(failed)?;
     outcome.inputs = (prepared.request.spec.inputs.iter())
         .map(|input| (input.path.clone(), input.digest.to_string()))
         .collect();
+    if lowered && killed {
+        // Even a task that ended well may have lost a part of its work with a killed process.
+        outcome.files.clear();
+        return Err(ExecuteError::Memory {
+            task: task.name.clone(),
+            outcome: Box::new(outcome),
+        });
+    }
     Ok((outcome, candidate))
 }
 

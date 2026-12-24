@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,10 @@ pub struct Task {
     /// site refuses the task. `None` lets the run choose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// Exit codes besides 0 that the workflow takes as a success, so that the executor keeps
+    /// the outputs, like `successCodes` of CWL and `returnCodes` of WDL.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub success_codes: BTreeSet<i32>,
 }
 
 /// The user and group that a container runs as, like `runAsUser` and `runAsGroup` of a

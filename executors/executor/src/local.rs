@@ -1400,6 +1400,7 @@ mod tests {
             containers: Vec::new(),
             replaces_entrypoint: false,
             run_as: None,
+            success_codes: Default::default(),
         };
         let staging = crate::job::Staging::default();
         let placement = task_model::Placement {
@@ -1654,6 +1655,7 @@ mod flag_tests {
             containers: Vec::new(),
             replaces_entrypoint: false,
             run_as: None,
+            success_codes: Default::default(),
         };
         let flags = Flags::of(&spec).unwrap();
         let mut config = HostConfig::default();

@@ -208,6 +208,8 @@ The resources of a job, as Snakemake gives them to jobs that run on a remote exe
 the defaults for memory, disk and the temporary folder, under the `default-resources` of the
 workflow profile, under the rule's `resources:`, under the profile's `set-resources`. Memory
 and disk are kept in megabytes, and shown also as a human-readable size and in mebibytes.
+A local job for which none of them but the defaults names memory runs without a memory limit;
+its commands still see the default.
 
 ## src/scheduling.rs
 

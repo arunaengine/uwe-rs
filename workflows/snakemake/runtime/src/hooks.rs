@@ -56,6 +56,7 @@ pub fn run(
             containers: Vec::new(),
             replaces_entrypoint: true,
             run_as: None,
+            success_codes: Default::default(),
         };
         let mut staging = Staging::default();
         for folder in [Path::new(task.workdir.as_deref().unwrap_or("/")), scratch] {

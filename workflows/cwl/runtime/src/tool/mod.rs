@@ -60,6 +60,9 @@ pub struct Options {
     pub javascript: JavaScriptSettings,
     /// The local task engine; remote callers leave this unset.
     pub local_engine: Option<String>,
+    /// Whether all tasks run on this machine, where no scheduler reserves their memory limit: a
+    /// tool may then use its `ramMax`, and all memory when it states none.
+    pub on_machine: bool,
     /// For remote executors: the repository, like `host/team/cwl`, that images which
     /// DockerRequirement builds, loads or imports go to, made with the JavaScript engine.
     pub registry: Option<String>,
@@ -83,6 +86,7 @@ impl Default for Options {
             remote: Remote::default(),
             javascript: JavaScriptSettings::default(),
             local_engine: None,
+            on_machine: false,
             registry: None,
             archives: None,
             software: false,
@@ -191,8 +195,12 @@ pub fn task(
     let mut runtime = Map::new();
     runtime.insert("outdir".into(), Value::string(outdir.as_str()));
     runtime.insert("tmpdir".into(), Value::string(TMPDIR));
-    let (resources, sizes) = resources(scope, &evaluator, &job, &runtime, process.version)
-        .map_err(|error| format!("the ResourceRequirement: {error}"))?;
+    let (mut resources, sizes, most) =
+        resources(scope, &evaluator, &job, &runtime, process.version)
+            .map_err(|error| format!("the ResourceRequirement: {error}"))?;
+    if options.on_machine {
+        resources.memory_bytes = most;
+    }
     for (key, value) in sizes {
         runtime.insert(key.into(), value);
     }
@@ -587,6 +595,10 @@ pub fn task(
             true => Reuse::Allowed,
             false => Reuse::Denied,
         },
+        success_codes: (tool.iter())
+            .flat_map(|tool| &tool.success_codes)
+            .filter_map(|code| i32::try_from(*code).ok().filter(|code| *code != 0))
+            .collect(),
     };
     // Outputs at the path of an input file get its location back, as with cwltool's path
     // mapper, which holds the files of the input object but not literals or writable copies.
@@ -653,14 +665,15 @@ fn literal(expression: &Expression) -> String {
 type Runtime = Vec<(&'static str, Value)>;
 
 /// The resources of a task, and the `runtime` fields they give: `cores`, `ram`,
-/// `outdirSize` and `tmpdirSize`, with cwltool's defaults.
+/// `outdirSize` and `tmpdirSize`, with cwltool's defaults. Last the bytes of memory that the
+/// tool may use at most, where it states any.
 fn resources(
     scope: &Scope,
     evaluator: &Evaluator,
     job: &Value,
     runtime: &Map,
     version: Version,
-) -> Result<(Resources, Runtime), String> {
+) -> Result<(Resources, Runtime, Option<u64>), String> {
     let requirement = scope.find(|class| match class {
         RequirementClass::Resource(resource) => Some(resource.as_ref()),
         _ => None,
@@ -693,6 +706,7 @@ fn resources(
     };
     let mut cores = 1.0;
     let mut ram = ram_default;
+    let mut most = None;
     let mut tmpdir = 1024.0;
     let mut outdir = 1024.0;
     if let Some((resource, _)) = requirement {
@@ -714,7 +728,9 @@ fn resources(
             amount(&resource.cores_max)?,
             cores,
         )?;
-        ram = pick(amount(&resource.ram_min)?, amount(&resource.ram_max)?, ram)?;
+        let (least, limit) = (amount(&resource.ram_min)?, amount(&resource.ram_max)?);
+        ram = pick(least, limit, ram)?;
+        most = limit.or(least);
         tmpdir = pick(
             amount(&resource.tmpdir_min)?,
             amount(&resource.tmpdir_max)?,
@@ -751,7 +767,8 @@ fn resources(
         ("outdirSize", Value::Integer(outdir.ceil() as i64)),
         ("tmpdirSize", Value::Integer(tmpdir.ceil() as i64)),
     ];
-    Ok((resources, sizes))
+    let most = most.and_then(|most| mebibytes(most).ok());
+    Ok((resources, sizes, most))
 }
 
 /// The file name of `stdout` or `stderr`: evaluated, or a name made from the tool when an

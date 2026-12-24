@@ -58,6 +58,7 @@ fn fastqc() -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     }
 }
 
@@ -114,6 +115,15 @@ fn manifest_changes_identity() {
     assert_ne!(spec.cache_key().unwrap(), original);
     spec.output_manifest = Some("../outside.json".into());
     assert!(matches!(spec.validate(), Err(SpecError::Path(_))));
+}
+
+#[test]
+fn codes_change_identity() {
+    let mut spec = fastqc();
+    let text = String::from_utf8(spec.canonical().unwrap()).unwrap();
+    assert!(!text.contains("success_codes"));
+    spec.success_codes = [1].into();
+    assert_ne!(spec.cache_key(), fastqc().cache_key());
 }
 
 #[test]

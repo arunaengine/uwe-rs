@@ -134,7 +134,7 @@ pub async fn finish(
         address: None,
         exit_code: Some(exit_code),
         files,
-        usage: executor::Usage::of(&root),
+        usage: executor::Usage::with_kill(&root, ended.memory),
         root,
         receipts: Vec::new(),
     })
@@ -267,5 +267,25 @@ mod tests {
         assert_eq!(unplaceable(busy.as_array().expect("a list")), None);
         let placed = json!([{"Status": "complete"}]);
         assert_eq!(unplaceable(placed.as_array().expect("a list")), None);
+    }
+    #[tokio::test]
+    async fn reports_memory_kill() {
+        let root = tempfile::tempdir().expect("a folder");
+        let control = root.path().join(CONTROL);
+        std::fs::create_dir_all(&control).expect("makes the folder");
+        // The wrapper ended, and no cgroup counted the kill.
+        std::fs::write(control.join("exit"), "0\n").expect("writes");
+        std::fs::write(control.join("usage"), "vmem 4096\n").expect("writes");
+        let spec = serde_json::from_value(json!({
+            "format": task_model::FORMAT, "namespace": "", "image": null, "arguments": ["true"],
+            "workdir": null, "environment": {}, "inputs": [], "outputs": [], "stdin": null,
+        }));
+        let spec: TaskSpec = spec.expect("a specification");
+        let ended = ended(false, Some(0), true);
+        let finished = finish(&ended, root.path().to_owned(), None, &spec)
+            .await
+            .expect("a result");
+        assert_eq!(finished.exit_code, Some(0));
+        assert_eq!(finished.usage.and_then(|usage| usage.oom_kills), Some(1));
     }
 }

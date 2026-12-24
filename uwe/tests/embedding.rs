@@ -376,6 +376,7 @@ async fn records_target_controls() {
     request.settings.forcerun = vec!["make".into()];
     request.settings.forceall = true;
     request.settings.no_cache_steps = vec!["make".into()];
+    request.settings.strict_provenance = true;
     request.settings.cache_folder = Some(cache_folder());
     request.settings.setup = Some(Setup::default());
     let run = request.run().await.unwrap();
@@ -390,7 +391,9 @@ async fn records_target_controls() {
     ] {
         assert!(recorded.arguments.windows(2).any(|words| words == pair));
     }
-    assert!(recorded.arguments.iter().any(|word| word == "-forceall"));
+    for flag in ["-forceall", "-strict-provenance"] {
+        assert!(recorded.arguments.iter().any(|word| word == flag), "{flag}");
+    }
 }
 
 #[tokio::test]

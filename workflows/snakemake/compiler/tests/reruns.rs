@@ -1,0 +1,183 @@
+//! Runs compiled Snakemake workflows whose jobs share the working directory, as on the local
+//! executor, and ends each task by hand to check which jobs start after it.
+// Copyright (c) 2026 The uwe Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use snakemake_runtime::{RunSettings, Settings};
+use workflow_graph::{Driver, Launch, Outcome, OutputFile, Task};
+
+/// A folder and the working directory in it, where `raw.txt` is two hours old.
+fn working() -> (tempfile::TempDir, PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let work = folder.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    aged(&work, "raw.txt", "raw", 2);
+    (folder, work)
+}
+
+/// Writes a file of the working directory that last changed `hours` ago.
+fn aged(work: &Path, name: &str, text: &str, hours: u64) {
+    std::fs::write(work.join(name), text).unwrap();
+    let opened = std::fs::File::options().write(true).open(work.join(name));
+    let time = SystemTime::now() - Duration::from_secs(hours * 3600);
+    opened.unwrap().set_modified(time).unwrap();
+}
+
+/// The driver of a run of `snakefile` in `work`, which compiles it as a whole.
+fn driver(folder: &Path, work: &Path, snakefile: &str) -> Box<dyn Driver> {
+    let target = work.join("Snakefile");
+    std::fs::write(&target, snakefile).unwrap();
+    let run = RunSettings {
+        workdir: Some(work.to_owned()),
+        shared_workdir: true,
+        ..RunSettings::default()
+    };
+    let scratch = folder.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let launch = Launch {
+        target,
+        scratch: scratch.clone(),
+        ..Launch::default()
+    };
+    let settings = Settings::default();
+    let compiled = snakemake_compiler::compile(&launch, settings, run.clone(), &scratch).unwrap();
+    assert!(compiled.full(), "{:?}", compiled.kept);
+    let target = scratch.join("compiled.wir.json");
+    let text = serde_json::to_string(&compiled.document).unwrap();
+    std::fs::write(&target, text).unwrap();
+    let mut settings = wir_runtime::Settings::default();
+    settings.snakemake.run = run;
+    wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
+    wir_runtime::driver(&Launch { target, ..launch }, settings).unwrap()
+}
+
+/// Writes `text` into the outputs of the running task of `step` and ends the task well; the
+/// next tasks join `tasks`.
+fn end(driver: &mut dyn Driver, tasks: &mut Vec<Task>, step: &str, text: &str) {
+    let position = tasks.iter().position(|task| task.step == step);
+    let task = tasks.remove(position.expect("a running task"));
+    let files = (task.outputs.iter()).map(|output| {
+        std::fs::write(output, text).unwrap();
+        OutputFile {
+            path: output.clone(),
+            location: output.clone(),
+            ..OutputFile::default()
+        }
+    });
+    let outcome = Outcome {
+        id: task.id,
+        attempt: 1,
+        files: files.collect(),
+        ..Outcome::default()
+    };
+    tasks.extend(driver.complete(outcome).unwrap());
+    while driver.wake_at().is_some() {
+        tasks.extend(driver.wake().unwrap());
+    }
+}
+
+/// The steps of the running tasks in the order of their names.
+fn steps(tasks: &[Task]) -> Vec<&str> {
+    let mut steps: Vec<_> = tasks.iter().map(|task| task.step.as_str()).collect();
+    steps.sort_unstable();
+    steps
+}
+
+/// A checkpoint that runs while another one ends is not up to date: the jobs after it read
+/// its whole output, not the part that was there when the run planned again.
+#[test]
+fn reads_whole_checkpoints() {
+    let snakefile = r#"
+rule all:
+    input: "other.txt", "agg.txt"
+def chosen(wildcards):
+    return open(checkpoints.pick.get().output[0]).read().split()
+checkpoint pick:
+    output: "choice.txt"
+    shell: "unused"
+rule agg:
+    input: chosen
+    output: "agg.txt"
+    shell: "unused"
+def listed(wildcards):
+    return open(checkpoints.second.get().output[0]).read().split()
+checkpoint second:
+    input: "raw.txt"
+    output: "list.txt"
+    shell: "unused"
+rule other:
+    input: listed
+    output: "other.txt"
+    shell: "unused"
+"#;
+    let (folder, work) = working();
+    aged(&work, "more.txt", "more", 2);
+    let mut driver = driver(folder.path(), &work, snakefile);
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(steps(&tasks), ["pick", "second"]);
+    std::fs::write(work.join("list.txt"), "raw.txt\n").unwrap();
+    end(driver.as_mut(), &mut tasks, "pick", "raw.txt");
+    assert_eq!(steps(&tasks), ["agg", "second"]);
+    end(driver.as_mut(), &mut tasks, "second", "raw.txt\nmore.txt");
+    assert_eq!(steps(&tasks), ["agg", "other"]);
+    let other = tasks.iter().find(|task| task.step == "other").unwrap();
+    let read = |name: &str| (other.inputs.iter()).any(|input| input.path.ends_with(name));
+    assert!(read("raw.txt") && read("more.txt"), "{:?}", other.inputs);
+}
+
+/// A result `x.vcf` whose temporary input `x.bam` goes once the run made it.
+const TEMPORARY: &str = r#"
+rule all:
+    input: "x.vcf"
+rule map:
+    input: "raw.txt"
+    output: temp("x.bam")
+    shell: "unused"
+rule call:
+    input: "x.bam"
+    output: "x.vcf"
+    resources: size=lambda wildcards, input: input.size
+    shell: "first {resources.size}"
+"#;
+
+/// Snakemake 9.27 makes the temporary input of a changed rule again (`update_needrun`), and
+/// finds nothing to do while no rule changed, whatever the size of the removed file was.
+#[test]
+fn remakes_temporary_inputs() {
+    let (folder, work) = working();
+    let changed = TEMPORARY.replace("first", "second");
+    let runs = [
+        (TEMPORARY, &["map", "call", "all"][..]),
+        (TEMPORARY, &[]),
+        (&changed, &["map", "call", "all"]),
+    ];
+    for (snakefile, expected) in runs {
+        let mut driver = driver(folder.path(), &work, snakefile);
+        let mut tasks = driver.start().unwrap();
+        for step in expected {
+            assert_eq!(steps(&tasks), [*step]);
+            end(driver.as_mut(), &mut tasks, step, "made");
+        }
+        assert!(tasks.is_empty(), "{:?}", steps(&tasks));
+        driver.finish().unwrap();
+        assert!(!work.join("x.bam").exists());
+    }
+}
+
+/// New raw data makes a result again also when the temporary file between them is gone.
+#[test]
+fn follows_new_sources() {
+    let (folder, work) = working();
+    aged(&work, "x.vcf", "old", 3);
+    let mut driver = driver(folder.path(), &work, TEMPORARY);
+    let mut tasks = driver.start().unwrap();
+    for step in ["map", "call", "all"] {
+        assert_eq!(steps(&tasks), [step]);
+        end(driver.as_mut(), &mut tasks, step, "made");
+    }
+    driver.finish().unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("x.vcf")).unwrap(), "made");
+}

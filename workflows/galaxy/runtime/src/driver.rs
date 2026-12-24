@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use cheetah_evaluator::{DataFile, Job, values};
 use serde_json::{Map, Value as Json, json};
 use workflow_graph::{
     Delivery, DeliveryMode, Driver, DriverError, Inputs, Language, Launch, Outcome, Task, TaskId,
@@ -240,6 +241,33 @@ impl GalaxyDriver {
         }
     }
 
+    /// Checks the inputs of every node with the files known at the start, so that a node that
+    /// cannot run is refused before others have run for hours.
+    fn check_nodes(&self) -> Result<(), DriverError> {
+        for node in &self.nodes {
+            let mut job = Job {
+                parameters: Json::Object(node.parameters.clone()),
+                ..Job::default()
+            };
+            for (path, sources) in &node.links {
+                for source in sources {
+                    let Source::Files(files) = source else {
+                        continue;
+                    };
+                    let files = files.iter().map(|file| DataFile {
+                        path: file.location.clone(),
+                        ext: file.ext.clone(),
+                        name: file.name.clone(),
+                    });
+                    job.datasets.entry(path.clone()).or_default().extend(files);
+                }
+            }
+            values::raw(&self.tools()[node.tool].tool, &job)
+                .map_err(|error| DriverError::new(format!("{}: {error}", node.label)))?;
+        }
+        Ok(())
+    }
+
     /// The tasks of the nodes that can start now; nodes after a failed one fail too.
     fn ready(&mut self) -> Result<Vec<Task>, DriverError> {
         let mut tasks = Vec::new();
@@ -342,6 +370,7 @@ impl Driver for GalaxyDriver {
     fn start(&mut self) -> Result<Vec<Task>, DriverError> {
         let values = self.values()?;
         self.nodes = self.plan_nodes(&values)?;
+        self.check_nodes()?;
         self.ready()
     }
 

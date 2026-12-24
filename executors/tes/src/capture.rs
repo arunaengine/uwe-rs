@@ -138,6 +138,7 @@ mod tests {
             containers: Vec::new(),
             replaces_entrypoint: true,
             run_as: None,
+            success_codes: Default::default(),
         };
         let digest = Digest::sha256(b"reads");
         let staging = Staging {
@@ -186,6 +187,7 @@ mod tests {
                 containers: Vec::new(),
                 replaces_entrypoint: true,
                 run_as: None,
+                success_codes: Default::default(),
             };
             let staging = Staging::default();
             let placement = Placement::default();

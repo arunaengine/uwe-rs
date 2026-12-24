@@ -6,3 +6,5 @@
 mod conformance;
 #[path = "lowering.rs"]
 mod lowering;
+#[path = "staging.rs"]
+mod staging;

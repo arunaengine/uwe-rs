@@ -8,26 +8,56 @@ use std::path::PathBuf;
 use workflow_graph::render::{Direction, Format, View};
 use workflow_graph::{Language, Order};
 
+use super::groups::ungroup;
 use super::options::{COMMANDS, OPTIONS, WORKFLOW};
 use super::{Arguments, Resume};
 
 /// Reads the options after the command name.
+#[cfg(test)]
 pub fn parse(arguments: &[String]) -> Result<Arguments, String> {
-    parse_for(None, arguments)
+    parse_for(None, arguments, false)
 }
 
 pub fn parse_command(command: &str, arguments: &[String]) -> Result<Arguments, String> {
     if !COMMANDS.contains(&command) {
         return Err(format!("unknown command `{command}`"));
     }
-    let parsed = parse_for(Some(command), arguments)?;
+    let parsed = parse_for(Some(command), arguments, false)?;
     if matches!(command, "version" | "presets") && parsed.target.is_some() {
         return Err(format!("`uwe {command}` takes no target"));
     }
     Ok(parsed)
 }
 
-fn parse_for(command: Option<&str>, arguments: &[String]) -> Result<Arguments, String> {
+/// Whether an option names a place in a storage, like `s3://bucket/results`, and no local path.
+pub(crate) fn is_address(path: &std::path::Path) -> bool {
+    path.to_string_lossy().contains("://")
+}
+
+/// Reads the command line that a run recorded, from its command on, as the run read it.
+pub(crate) fn parse_recorded(words: &[String]) -> Result<Arguments, String> {
+    // Runs asked for wir with `-lowered` before every run compiled into it.
+    let words: Vec<String> = (words.iter())
+        .filter(|word| *word != "-lowered")
+        .cloned()
+        .collect();
+    let Some((first, rest)) = words.split_first() else {
+        return Err("it is empty".into());
+    };
+    let (command, rest) = ungroup(first, rest)?;
+    if !COMMANDS.contains(&command.as_str()) {
+        return Err(format!("unknown command `{command}`"));
+    }
+    parse_for(Some(&command), &rest, true)
+}
+
+/// A `recorded` line may hold what no user can type: uwe writes the line of a repeat as one of
+/// `uwe run`, with the options of any command and every parameter as `--name=value`.
+fn parse_for(
+    command: Option<&str>,
+    arguments: &[String],
+    recorded: bool,
+) -> Result<Arguments, String> {
     let mut parsed = Arguments::default();
     let mut parameter_options = Vec::new();
     let (words, delimiter) = posix(command, arguments);
@@ -75,7 +105,7 @@ fn parse_for(command: Option<&str>, arguments: &[String]) -> Result<Arguments, S
             }
             continue;
         }
-        if let Some(command) = command {
+        if let Some(command) = command.filter(|_| !recorded) {
             let option = OPTIONS.iter().find(|(names, _)| {
                 names
                     .split_whitespace()
@@ -413,7 +443,7 @@ fn parse_for(command: Option<&str>, arguments: &[String]) -> Result<Arguments, S
     // The params of `uwe tool run` are the inputs of one tool, never options of an engine.
     for option in parameter_options
         .iter()
-        .filter(|_| command != Some("tool run"))
+        .filter(|_| !recorded && command != Some("tool run"))
     {
         if let Some(help) = engine_option(option, language) {
             return Err(format!("engine option `{option}` is unsupported; {help}"));

@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
-use python_evaluator::{Args, Error, Interpreter, Value};
+use python_evaluator::{Args, Error, Host, Interpreter, Value};
 use sha2::Digest;
 use snakemake_parser::keyword::GlobalKeyword;
 use storage::Storage;
@@ -511,6 +511,9 @@ impl Session {
             .as_mut()
             .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
         planner.reset();
+        planner.running = (self.tasks.keys().copied())
+            .filter(|job| !self.done.contains(job))
+            .collect();
         let prioritize = self.state.borrow().profile.prioritize.clone();
         let [until, mut omit_from, forcerun, prioritize] = [
             &self.launch.until,
@@ -595,44 +598,57 @@ impl Session {
                 pending.extend(planner.jobs[job].dependencies.iter().map(|(_, job)| *job));
             }
         }
-        // Snakemake's `check_incomplete` when it first plans: outputs that are there with an
-        // incomplete record of a job that ran in place, of uwe or of Snakemake, stop the
-        // run unless the profile sets `rerun-incomplete`, which makes them again.
-        if self.tasks.is_empty() && self.done.is_empty() {
-            let mut incomplete = Vec::new();
-            for job in &self.order {
-                let outputs = (planner.jobs[*job].output.values.iter())
-                    .filter(|value| value.tag("service").is_none())
-                    .filter_map(Value::as_str);
-                for output in outputs {
-                    let marked =
-                        crate::metadata::snakemake_incomplete(&self.workdir, output).is_file();
-                    let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
-                    if marked && std::fs::symlink_metadata(path).is_ok() {
-                        incomplete.push((*job, output.to_owned()));
-                    }
+        // Snakemake's `check_incomplete`: outputs that are there with an incomplete record of a
+        // job that ran in place, of uwe or of Snakemake, stop the run unless the profile sets
+        // `rerun-incomplete`, which also counts for jobs that wait when the run plans again.
+        let started = |job: &usize| self.tasks.contains_key(job);
+        let runs = |job: usize| planner.runs(planner.jobs[job].rule);
+        let rerun = self.state.borrow().profile.rerun_incomplete;
+        let mut incomplete = Vec::new();
+        for job in self.order.iter().filter(|job| !started(job)) {
+            if runs(*job) && !rerun && !self.tasks.is_empty() {
+                continue;
+            }
+            let outputs = (planner.jobs[*job].output.values.iter())
+                .filter(|value| value.tag("service").is_none())
+                .filter_map(Value::as_str);
+            for output in outputs {
+                // An allowed job makes an output again whose delivery did not end, see below.
+                let marked = crate::metadata::snakemake_incomplete(&self.workdir, output).is_file()
+                    || !runs(*job)
+                        && crate::metadata::incomplete_path(&self.workdir, output).is_file();
+                let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
+                if marked && std::fs::symlink_metadata(path).is_ok() {
+                    incomplete.push((*job, output.to_owned()));
                 }
             }
-            if !incomplete.is_empty() && !self.state.borrow().profile.rerun_incomplete {
-                let files: Vec<&str> = incomplete.iter().map(|(_, file)| file.as_str()).collect();
-                let message = format!(
-                    "IncompleteFilesException: The files below seem to be incomplete. If you are \
-                     sure that certain files are not incomplete, mark them as complete by \
-                     removing their records in .snakemake/incomplete. To re-generate the \
-                     files, set \
-                     `rerun-incomplete: true` in a profile.\nIncomplete files:\n{}",
-                    files.join("\n")
-                );
-                return Err(DriverError::new(message));
-            }
-            for (job, _) in incomplete {
-                self.needrun.insert(job, true);
-            }
+        }
+        // `rerun-incomplete` cannot help where `allowed-rules` keeps the job from running.
+        let files: Vec<&str> = (incomplete.iter())
+            .filter(|(job, _)| !rerun || !runs(*job))
+            .map(|(_, file)| file.as_str())
+            .collect();
+        if !files.is_empty() {
+            let message = format!(
+                "IncompleteFilesException: The files below seem to be incomplete. If you are \
+                 sure that certain files are not incomplete, mark them as complete by \
+                 removing their records in .snakemake/incomplete and .snakemake/uwe-incomplete. \
+                 To re-generate the files, set `rerun-incomplete: true` in a profile that does \
+                 not exclude their rules with `allowed-rules`.\nIncomplete files:\n{}",
+                files.join("\n")
+            );
+            return Err(DriverError::new(message));
+        }
+        for (job, _) in incomplete {
+            self.needrun.insert(job, true);
         }
         self.prepared.clear();
         if !self.launch.simulated {
             for job in &self.order {
                 let entry = &planner.jobs[*job];
+                if !planner.runs(entry.rule) {
+                    continue;
+                }
                 if entry
                     .dependencies
                     .iter()
@@ -669,10 +685,9 @@ impl Session {
                 {
                     continue;
                 }
-                if !outputs
-                    .iter()
-                    .any(|output| crate::metadata::signature_path(&self.workdir, output).exists())
-                {
+                let recorded =
+                    |output: &&str| crate::metadata::signature_path(&self.workdir, output).exists();
+                if !outputs.iter().any(recorded) {
                     continue;
                 }
                 let state = self.state.borrow();
@@ -685,31 +700,50 @@ impl Session {
                 };
                 let id = TaskId(self.next_task.get());
                 self.next_task.set(id.0 + 1);
+                let rule = &planner.rules[entry.rule];
+                let built = crate::task::build(&mut self.interpreter, &setting, rule, entry, id, 1);
+                let changed = |signature: &serde_json::Value| {
+                    outputs.iter().any(|output| {
+                        crate::metadata::signature_changed(
+                            &self.workdir,
+                            output,
+                            signature,
+                            state.profile.rerun_triggers.as_deref(),
+                        )
+                    })
+                };
+                let needed = !matches!(&built, Ok(built) if !changed(&built.signature));
+                // Pipes and services are never there after a run, so they hide nothing.
+                let stream = |value: &Value, file: &str| {
+                    let flagged = value.tag("pipe").or(value.tag("service")).is_some();
+                    flagged && value.as_str() == Some(file)
+                };
+                let gone = |file: &str| {
+                    let makers = entry.dependencies.iter().filter(|(input, _)| input == file);
+                    let mut made = makers.flat_map(|(_, job)| &planner.jobs[*job].output.values);
+                    self.files.stat(&self.files.resolve(file)).is_none()
+                        && !made.any(|value| stream(value, file))
+                };
+                let mut inputs = entry.input.values.iter().filter_map(Value::as_str);
+                // Without an input only what is known without it counts, and the job is built
+                // once the input is there. One that cannot be built now runs again in doubt.
+                if needed && inputs.any(gone) {
+                    let known = built.map(|built| crate::task::known(rule, built.signature));
+                    if !known.is_ok_and(|known| !changed(&known)) {
+                        self.needrun.insert(*job, true);
+                    }
+                    continue;
+                }
                 let crate::task::Built {
                     task,
                     signature,
                     usage,
                     cwl,
                     priority,
-                } = crate::task::build(
-                    &mut self.interpreter,
-                    &setting,
-                    &planner.rules[entry.rule],
-                    entry,
-                    id,
-                    1,
-                )
-                .map_err(|error| driver_error(&error, &self.workdir))?;
+                } = built.map_err(|error| driver_error(&error, &self.workdir))?;
                 self.usages.insert(*job, usage);
                 self.priorities.insert(*job, priority);
-                if outputs.iter().any(|output| {
-                    crate::metadata::signature_changed(
-                        &self.workdir,
-                        output,
-                        &signature,
-                        state.profile.rerun_triggers.as_deref(),
-                    )
-                }) {
+                if needed {
                     self.needrun.insert(*job, true);
                     self.signatures.insert(*job, signature);
                     self.prepared.insert(*job, task);
@@ -719,6 +753,12 @@ impl Session {
                     }
                 }
             }
+            planner.spread_needrun(&self.interpreter, &roots, &mut self.needrun);
+            // A job that waits after all is built again once its inputs are there.
+            self.prepared.retain(|job, _| {
+                !(planner.jobs[*job].dependencies.iter())
+                    .any(|(_, producer)| self.needrun[producer])
+            });
         }
         // Snakemake's `check_directory_outputs`: no output of a job lies in a directory
         // output of another job. Logs and benchmarks do not count, as in Snakemake.
@@ -764,7 +804,7 @@ impl Session {
         // may not write, other than a link, stops the run, whatever its flags.
         if !self.launch.simulated {
             for job in &self.order {
-                if !self.needrun.get(job).copied().unwrap_or(false) {
+                if !self.needrun.get(job).copied().unwrap_or(false) || started(job) {
                     continue;
                 }
                 let protected: Vec<&str> = (planner.jobs[*job].output.values.iter())
@@ -820,6 +860,9 @@ impl Session {
             ));
         }
         for job in &self.order {
+            if !planner.runs(planner.jobs[*job].rule) {
+                continue;
+            }
             if planner.jobs[*job]
                 .dependencies
                 .iter()
@@ -1114,7 +1157,10 @@ impl Session {
             simulated: self.launch.simulated,
             ..Launch::default()
         };
-        let mut options = cwl_runtime::Options::default();
+        let mut options = cwl_runtime::Options {
+            on_machine: self.embedded.on_machine,
+            ..Default::default()
+        };
         if let Some(image) = self.state.borrow().default_image.clone() {
             options.image = image;
         }
@@ -1748,11 +1794,18 @@ impl Session {
     }
 
     /// Whether a job updates a file in the shared directory that another job still has to
-    /// read as it was before, which Snakemake runs first (`handle_update_flags`).
+    /// read as it was before, which Snakemake runs first (`handle_update_flags`), or would
+    /// remove a file that a running job reads, when a checkpoint made it run again.
     fn updates_read(&self, job: usize) -> bool {
         let Some(planner) = self.planner.as_ref().filter(|_| self.shared) else {
             return false;
         };
+        let running = |reader: &usize| {
+            (self.tasks.get(reader)).is_some_and(|task| self.placed.contains_key(task))
+        };
+        if (self.dependents.get(&job)).is_some_and(|readers| readers.iter().any(running)) {
+            return true;
+        }
         let updated: Vec<&str> = (planner.jobs[job].output.values.iter())
             .filter(|value| value.tag("update").is_some())
             .filter_map(Value::as_str)
@@ -3182,6 +3235,9 @@ pub struct RunSettings {
     pub shared_workdir: bool,
     /// Whether jobs run on this machine, as Snakemake's local runs, which form no group jobs.
     pub local: bool,
+    /// Whether no site of another executor takes a job either, so that no scheduler needs the
+    /// memory of a job that states none.
+    pub on_machine: bool,
     /// The folder that the run starts in, as if launched there: the working directory of a
     /// Snakefile, and where relative config files and profiles start. Else the process's.
     pub workdir: Option<PathBuf>,
@@ -3374,6 +3430,7 @@ pub fn spawn_driver(
                 session.shared = options.shared_workdir && !launch.simulated;
                 session.local = options.local;
                 session.embedded.local = options.local;
+                session.embedded.on_machine = options.on_machine;
                 session.embedded.shared = session.shared;
                 session.state.borrow_mut().conda_enabled = options.conda;
                 session.state.borrow_mut().default_image = options.image.clone();

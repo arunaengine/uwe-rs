@@ -80,6 +80,10 @@ pub(crate) fn signature_changed(
         return true;
     };
     let mut current = current.clone();
+    // What the current signature leaves out is not known, and so no change.
+    if let Some(fields) = recorded.as_object_mut() {
+        fields.retain(|name, _| current.get(name).is_some());
+    }
     let (Some(old), Some(new)) = (
         recorded
             .get_mut("params")

@@ -140,14 +140,14 @@ fn subshell(task: &Task, before: &str) -> String {
 /// What a group asks for: the CPUs and memory of all its jobs, which run at once, and the
 /// consumer critical path or service budget, whichever is longer.
 pub(crate) fn resources(members: &[Task]) -> Resources {
-    let mut sum = Resources::default();
+    let mut sum = Resources {
+        // A job without a memory limit, as in a local run, leaves the group without one.
+        memory_bytes: members.iter().map(|task| task.resources.memory_bytes).sum(),
+        ..Resources::default()
+    };
     for task in members {
         let own = &task.resources;
         sum.cpus = Some(sum.cpus.unwrap_or(0.0) + own.cpus.unwrap_or(1.0));
-        sum.memory_bytes = match (sum.memory_bytes, own.memory_bytes) {
-            (None, None) => None,
-            (sum, own) => Some(sum.unwrap_or(0) + own.unwrap_or(0)),
-        };
         sum.disk_bytes = sum.disk_bytes.max(own.disk_bytes);
         sum.time_seconds = sum.time_seconds.max(own.time_seconds);
         sum.gpus = sum.gpus.max(own.gpus);

@@ -92,6 +92,7 @@ impl ObjectStage {
         let shell = shell
             || shell_command(&spec.arguments)
             || spec.output_manifest.is_some()
+            || !spec.success_codes.is_empty()
             || !job.staging.direct.is_empty();
         let helper = usize::from(spec.output_manifest.is_some());
         if shell

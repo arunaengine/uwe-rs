@@ -111,6 +111,36 @@ fn runs_cwl_tools() {
     assert_eq!(job, expected);
 }
 
+/// The tool of a `cwl:` rule states no memory, so only a job of a scheduler gets the default.
+#[test]
+fn frees_local_tools() {
+    for (local, memory) in [(true, None), (false, Some(1 << 30))] {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("sort.cwl"), TOOL).expect("a tool");
+        std::fs::write(folder.path().join("test.txt"), "b 2\na 1\n").expect("an input");
+        std::fs::write(
+            folder.path().join("Snakefile"),
+            "rule a:\n    input: input=['test.txt']\n    output: output='sorted.txt'\n    params: key=['2']\n    cwl: 'sort.cwl'\n",
+        )
+        .expect("a Snakefile");
+        let launch = Launch {
+            target: folder.path().to_path_buf(),
+            scratch: folder.path().join("scratch"),
+            simulated: true,
+            ..Launch::default()
+        };
+        let options = snakemake_runtime::RunSettings {
+            local,
+            on_machine: local,
+            ..Default::default()
+        };
+        let mut driver =
+            snakemake_runtime::driver_with_options(&launch, Default::default(), options).unwrap();
+        let task = driver.start().expect("starts").remove(0);
+        assert_eq!(task.resources.memory_bytes, memory, "local {local}");
+    }
+}
+
 /// A `cwl:` rule in a group runs its tool as tasks of its own, and the other jobs of the
 /// group, here `copy`, run after it as a group job, as Snakemake runs them in one.
 #[test]

@@ -13,7 +13,7 @@ use crate::workflow::State;
 use crate::workflow::workflow_error;
 
 /// Snakemake's default resources for remote execution (`Resources.DEFAULTS["full"]`). uwe
-/// sends tasks to executors like TES, so its jobs get them.
+/// sends tasks to executors like TES, so its jobs get them; see [`states_memory`] for local ones.
 const DEFAULTS: &[(&str, &str)] = &[
     ("mem", "min(max(2*input.size_mb, 1000), 8000)"),
     ("disk", "max(2*input.size_mb, 1000) if input else 50000"),
@@ -136,6 +136,19 @@ pub fn evaluate(
     }
     constrain(&mut resources, state, &rule.name)?;
     expand_sized(interpreter, resources)
+}
+
+/// Whether the rule or the profile says how much memory a job gets, and not only [`DEFAULTS`],
+/// which must not limit a local job, as Snakemake gives it no default there.
+pub fn states_memory(rule: &Rule, state: &State) -> bool {
+    let memory = |name: &str| name == "mem_gb" || family(name) == Some("mem");
+    let profile = &state.profile;
+    (rule.resources.iter()).any(|(name, _)| memory(name))
+        || (profile.default_resources.iter()).any(|(name, _)| memory(name))
+        || (profile.set_resources.iter())
+            .any(|(target, name, _)| *target == rule.name && memory(name))
+        || (rule.handover && rule.resources.is_empty())
+            && state.global_resources.keys().any(|name| memory(name))
 }
 
 /// Caps each integer resource at the global resource of its name, as Snakemake's

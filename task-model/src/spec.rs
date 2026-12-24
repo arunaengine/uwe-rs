@@ -49,6 +49,10 @@ pub struct TaskSpec {
     /// Omitted when `None`: runs as the uwe user in the task's work directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<RunAs>,
+    /// Exit codes besides 0 that keep the outputs of a task of one container.
+    /// Empty is omitted to preserve existing cache keys.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub success_codes: BTreeSet<i32>,
 }
 
 /// The user and group that a container runs as, like `runAsUser` and `runAsGroup` of a

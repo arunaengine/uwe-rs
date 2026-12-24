@@ -276,6 +276,7 @@ impl Run {
                     // A mounted host file is read, not written.
                     let mut file = host.as_ref().is_some_and(|host| host.file);
                     let host_input = host.as_ref().is_some_and(|host| !host.path.is_empty());
+                    let declared = host.as_ref().map(|host| PathBuf::from(&host.path));
                     let mut host_folder = None;
                     if let Some(host) = host.filter(|host| !host.path.is_empty()) {
                         let selected = if sub_path.is_empty() {
@@ -425,8 +426,10 @@ impl Run {
                             hidden,
                         });
                     }
-                    if let Some(host) = host_folder.filter(|_| !self.options.assume_inputs) {
-                        self.note_private(&host, start.as_deref());
+                    if let (Some(host), Some(folder)) = (declared, host_folder)
+                        && !self.options.assume_inputs
+                    {
+                        self.note_private(&host, &folder, start.as_deref());
                     }
                 }
                 Source::ConfigMap { reference, items } => {
@@ -552,15 +555,18 @@ impl Run {
         Ok(folder)
     }
 
-    /// Notes which files of a host path not everybody may read, with the folders above them in
-    /// the path counted in. A task got them as they are in `start`, or as they are there.
-    fn note_private(&mut self, host: &Path, start: Option<&Path>) {
+    /// Notes which files of a `folder` of a `host` path not everybody may read, with all folders
+    /// up to that path counted in. A task got them as they are in `start`, or as they are there.
+    fn note_private(&mut self, host: &Path, folder: &Path, start: Option<&Path>) {
+        let (Ok(host), Ok(folder)) = (host.canonicalize(), folder.canonicalize()) else {
+            return;
+        };
         let mut files = Vec::new();
-        if walk(host, host, &mut files).is_err() {
-            files.push((String::new(), host.to_owned()));
+        if walk(&folder, &folder, &mut files).is_err() {
+            files.push((String::new(), folder));
         }
         for (inside, file) in files {
-            let ways = (file.ancestors()).take(Path::new(&inside).components().count().max(1));
+            let ways = (file.ancestors()).take_while(|way| way.starts_with(&host));
             let open = (ways.filter_map(|way| way.metadata().ok())).fold(0o777, |open, found| {
                 let bits = found.mode() >> if found.is_dir() { 0 } else { 2 };
                 open & (0o700 | (7 * (bits & 0o011)))

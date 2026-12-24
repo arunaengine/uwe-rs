@@ -561,7 +561,7 @@ fn keeps_renamed_private() {
     let host = tempfile::tempdir().unwrap();
     shell(
         host.path(),
-        "echo s > secret; cp secret twin; echo p > public; : > empty; chmod 600 secret empty; chmod 640 twin",
+        "chmod 755 .; echo s > secret; cp secret twin; echo p > public; : > empty; chmod 600 secret empty; chmod 640 twin",
     );
     let first =
         "mv secret renamed; cp twin copy; cp twin tool; chmod +x tool; cp public other; : > none";
@@ -587,6 +587,7 @@ fn keeps_content_private() {
     let through = format!("{both}, {{name: claim, mountPath: /claim}}");
     let reading = both.replace("/data", "/data, readOnly: true");
     let below = both.replace("/data", "/data, subPath: closed");
+    let deeper = both.replace("/data", "/data, subPath: closed/deep");
     let twice = format!("{DATA}, {{name: data, mountPath: /second, readOnly: true}}");
     let cases: &[(&str, &[&str], &str, u32)] = &[
         (DATA, &["mv -f secret public"], "in/public", 0o600),
@@ -602,7 +603,8 @@ fn keeps_content_private() {
         ),
         (&both, &["cp secret ../out/s"], "out/s", 0o600),
         (&reading, &["cp -r closed ../out/c"], "out/c/deep/a", 0o600),
-        (&below, &["cp deep/a ../out/a"], "out/a", 0o644),
+        (&below, &["cp deep/a ../out/a"], "out/a", 0o600),
+        (&deeper, &["cp a ../out/a"], "out/a", 0o600),
         (
             &through,
             &["mv secret ../claim/s", "cp ../claim/s ../out/s"],
@@ -633,6 +635,13 @@ fn keeps_content_private() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A folder that is private itself, mounted as a whole.
+    let folder = tempfile::tempdir().unwrap();
+    let setup = "mkdir -m 700 in; mkdir -m 755 out; echo c > in/a; chmod 644 in/a";
+    shell(folder.path(), setup);
+    run_steps(&folder.path().join("in"), &both, &["cp a ../out/a"], ":");
+    let found = std::fs::metadata(folder.path().join("out/a")).unwrap();
+    assert_eq!(found.permissions().mode() & 0o777, 0o600);
 }
 
 /// Of two tasks that change or remove one file at the same time the last one wins, and uwe

@@ -12,7 +12,7 @@ use workflow_graph::{Edge, ExecutionGraph, Outcome, Task, TaskId};
 use crate::{
     Attempt, Comparison, Database, DatabaseError, Delivered, EdgeRow, Event, FileRow, ImagePin,
     Log, MarkerRow, Owner, RemoteFile, Reusable, Run, RunInputs, RunStart, Source, TaskDetail,
-    TaskRow, TimeSpent, Why,
+    TaskRow, TimeSpent, Why, now,
 };
 
 /// One change that a [`crate::Recorder`] makes to its run, as a [`RunStore`] receives it.
@@ -180,6 +180,36 @@ impl SqliteStore {
     pub fn lock(&self) -> MutexGuard<'_, Database> {
         self.database.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Adds a run that started at `time`, in milliseconds since the Unix epoch. A host replays
+    /// a run that it kept with the times that it knows; [`RunStore::begin`] takes the clock.
+    pub fn begin_at(&self, run: &RunStart, time: i64) -> Result<(), DatabaseError> {
+        crate::recorder::begin(&self.lock().connection, run, time)
+    }
+
+    /// Applies one change that was made at `time`, in milliseconds since the Unix epoch. The
+    /// times that an [`Outcome`] has itself win.
+    pub fn apply_at(&self, run: &str, change: Change<'_>, time: i64) -> Result<(), DatabaseError> {
+        let database = self.lock();
+        // Another connection may write the file too: taking the write lock before the reads
+        // waits for it, where upgrading a read lock later fails at once.
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &database.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let stopped: bool = transaction.query_row(
+            "SELECT state = 'stopped' FROM runs WHERE id = ?1",
+            [run],
+            |row| row.get(0),
+        )?;
+        if stopped {
+            return Err(DatabaseError::Stopped(run.to_owned()));
+        }
+        let sequence = Database::last_event(&database, run)? + 1;
+        crate::recorder::write(&transaction, run, sequence, &change, time)?;
+        transaction.commit()?;
+        Ok(())
+    }
 }
 
 /// Runs in the memory of this process only, for tests and hosts that keep no runs. It uses
@@ -196,6 +226,16 @@ impl MemoryStore {
 
     pub fn lock(&self) -> MutexGuard<'_, Database> {
         self.store.lock()
+    }
+
+    /// Adds a run as [`SqliteStore::begin_at`] does.
+    pub fn begin_at(&self, run: &RunStart, time: i64) -> Result<(), DatabaseError> {
+        self.store.begin_at(run, time)
+    }
+
+    /// Applies one change as [`SqliteStore::apply_at`] does.
+    pub fn apply_at(&self, run: &str, change: Change<'_>, time: i64) -> Result<(), DatabaseError> {
+        self.store.apply_at(run, change, time)
     }
 }
 
@@ -360,29 +400,11 @@ reader!(MemoryStore, this => this.lock());
 
 impl RunStore for SqliteStore {
     fn begin(&self, run: &RunStart) -> Result<(), DatabaseError> {
-        crate::recorder::begin(&self.lock().connection, run)
+        self.begin_at(run, now())
     }
 
     fn apply(&self, run: &str, change: Change<'_>) -> Result<(), DatabaseError> {
-        let database = self.lock();
-        // Another connection may write the file too: taking the write lock before the reads
-        // waits for it, where upgrading a read lock later fails at once.
-        let transaction = rusqlite::Transaction::new_unchecked(
-            &database.connection,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let stopped: bool = transaction.query_row(
-            "SELECT state = 'stopped' FROM runs WHERE id = ?1",
-            [run],
-            |row| row.get(0),
-        )?;
-        if stopped {
-            return Err(DatabaseError::Stopped(run.to_owned()));
-        }
-        let sequence = Database::last_event(&database, run)? + 1;
-        crate::recorder::write(&transaction, run, sequence, &change)?;
-        transaction.commit()?;
-        Ok(())
+        self.apply_at(run, change, now())
     }
 
     fn reconcile(&self, owner: &Owner, reason: &str) -> Result<bool, DatabaseError> {

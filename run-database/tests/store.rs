@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use run_database::{
-    Database, DatabaseError, MemoryStore, Recorder, RunReader, RunStart, RunStore, SqliteStore,
+    Change, Database, DatabaseError, MemoryStore, Recorder, RunReader, RunStart, RunStore,
+    SqliteStore,
 };
 use workflow_graph::{Edge, EdgeKind, Language, Outcome, Task, TaskId};
 
@@ -135,6 +137,62 @@ fn store_notifies_commits() {
     assert!(store.apply("missing", change).is_err(), "an unknown run");
     recorder.close().unwrap();
     assert!(commits.recv().is_err(), "closing ends the notifications");
+}
+
+#[test]
+fn replay_keeps_times() {
+    let store = MemoryStore::new().unwrap();
+    let (first, second) = (task(1), task(2));
+    let edges = [Edge {
+        from: first.id,
+        to: second.id,
+        kind: EdgeKind::Order,
+    }];
+    let untimed = Outcome {
+        id: TaskId(1),
+        ..Outcome::default()
+    };
+    // The executor measured the second task itself, a little beside the times of its changes.
+    let timed = Outcome {
+        id: TaskId(2),
+        started: Some(UNIX_EPOCH + Duration::from_millis(1_127)),
+        ended: Some(UNIX_EPOCH + Duration::from_millis(1_200)),
+        ..Outcome::default()
+    };
+    let requested = |task, edges| Change::Requested { task, edges };
+    let started = |task| Change::Started { task, attempt: 1 };
+    let finished = |outcome| Change::Finished {
+        outcome,
+        attempt: 1,
+        retried: false,
+    };
+    let ended = Change::Ended {
+        error: None,
+        stopped: false,
+    };
+    let changes = [
+        (1_010, requested(&first, &[])),
+        (1_015, started(first.id)),
+        (1_100, finished(&untimed)),
+        (1_120, requested(&second, &edges)),
+        (1_130, started(second.id)),
+        (1_210, finished(&timed)),
+        (1_230, ended),
+    ];
+    store.begin_at(&start("run-1", None), 1_000).unwrap();
+    for (time, change) in changes {
+        store.apply_at("run-1", change, time).unwrap();
+    }
+    let spent = store.time_spent("run-1").unwrap().expect("the run");
+    assert_eq!((spent.started, spent.ended), (1_000, 1_230));
+    assert_eq!((spent.before, spent.after), (10, 30));
+    let path: Vec<_> = (spent.critical_path.iter())
+        .map(|task| (task.task, task.gap, task.waited, task.ran))
+        .collect();
+    assert_eq!(path, [(1, 0, 5, 85), (2, 20, 7, 73)]);
+    let events = store.events("run-1", 0, 10).unwrap();
+    let times: Vec<_> = events.iter().map(|event| event.time).collect();
+    assert_eq!(times, changes.map(|(time, _)| time));
 }
 
 #[test]

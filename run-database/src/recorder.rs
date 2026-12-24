@@ -92,7 +92,7 @@ struct Writer {
 
 impl Recorder {
     pub(crate) fn start(connection: Connection, run: &RunStart) -> Result<Self, DatabaseError> {
-        begin(&connection, run)?;
+        begin(&connection, run, now())?;
         let writer = Arc::new(Mutex::new(Writer {
             connection,
             sequence: 0,
@@ -279,13 +279,13 @@ impl Recorder {
             Target::Sqlite(writer) if change.event() => {
                 let mut writer = lock(writer);
                 writer.write(&self.run, |connection, run, sequence| {
-                    write(connection, run, sequence, &change)
+                    write(connection, run, sequence, &change, now())
                 });
                 writer.ended |= ending && writer.error.is_none();
             }
             Target::Sqlite(writer) => {
                 lock(writer).update(&self.run, |connection, run| {
-                    write(connection, run, 0, &change)
+                    write(connection, run, 0, &change, now())
                 });
             }
             Target::Store {
@@ -465,8 +465,12 @@ impl Observer for Recorder {
     }
 }
 
-/// Adds the row of a new run, in the lineage of the run it resumes.
-pub(crate) fn begin(connection: &Connection, run: &RunStart) -> Result<(), DatabaseError> {
+/// Adds the row of a new run that started at `time`, in the lineage of the run it resumes.
+pub(crate) fn begin(
+    connection: &Connection,
+    run: &RunStart,
+    time: i64,
+) -> Result<(), DatabaseError> {
     let lineage = match &run.resumes {
         Some(resumed) => connection
             .query_row("SELECT lineage FROM runs WHERE id = ?1", [resumed], |row| {
@@ -496,7 +500,7 @@ pub(crate) fn begin(connection: &Connection, run: &RunStart) -> Result<(), Datab
             run.simulated,
             run.store,
             std::process::id(),
-            now(),
+            time,
             run.program,
             run.launch,
             run.workflow_folder,
@@ -508,18 +512,18 @@ pub(crate) fn begin(connection: &Connection, run: &RunStart) -> Result<(), Datab
     )?;
     Ok(())
 }
-/// Writes one change of the run `run` on the connection; an event of the engine takes the
-/// number `sequence`.
+/// Writes one change of the run `run`, made at `time`, on the connection; an event of the
+/// engine takes the number `sequence`.
 pub(crate) fn write(
     connection: &Connection,
     run: &str,
     sequence: i64,
     change: &Change<'_>,
+    time: i64,
 ) -> rusqlite::Result<()> {
     match *change {
         Change::Requested { task, edges } => {
             let states = input_states(task);
-            let time = now();
             connection
                 .prepare_cached(
                     "INSERT INTO tasks (run, id, step, name, description, fingerprint, requested,
@@ -581,14 +585,22 @@ pub(crate) fn write(
                 };
                 insert.execute(params![run, edge.from.0, edge.to.0, kind, path])?;
             }
-            event(connection, run, sequence, "requested", Some(task.id), None)
+            event(
+                connection,
+                run,
+                sequence,
+                time,
+                "requested",
+                Some(task.id),
+                None,
+            )
         }
         Change::Started { task, attempt } => {
             connection
                 .prepare_cached(
                     "INSERT INTO attempts (run, task, number, started) VALUES (?1, ?2, ?3, ?4)",
                 )?
-                .execute(params![run, task.0, attempt, now()])?;
+                .execute(params![run, task.0, attempt, time])?;
             connection
                 .prepare_cached("UPDATE tasks SET state = 'running' WHERE run = ?1 AND id = ?2")?
                 .execute(params![run, task.0])?;
@@ -596,6 +608,7 @@ pub(crate) fn write(
                 connection,
                 run,
                 sequence,
+                time,
                 "started",
                 Some(task),
                 Some(attempt),
@@ -608,7 +621,6 @@ pub(crate) fn write(
         } => {
             let task = outcome.id.0;
             // The executor knows the times best; a result from the cache ran nowhere.
-            let time = |at: Option<SystemTime>| at.map(milliseconds);
             let reused = outcome.cached.then_some("cache");
             let usage = outcome.usage.unwrap_or_default();
             // SQLite keeps whole numbers as signed 64 bits.
@@ -625,12 +637,12 @@ pub(crate) fn write(
                     run,
                     task,
                     attempt,
-                    time(outcome.ended).unwrap_or_else(now),
+                    outcome.ended.map_or(time, milliseconds),
                     outcome.exit_code,
                     retried,
                     outcome.image,
                     reused,
-                    time(outcome.started),
+                    outcome.started.map(milliseconds),
                     usage.cpu_usec.map(clamp),
                     usage.memory_peak.map(clamp),
                     usage.read_bytes.map(clamp),
@@ -754,6 +766,7 @@ pub(crate) fn write(
                 connection,
                 run,
                 sequence,
+                time,
                 "finished",
                 Some(outcome.id),
                 Some(attempt),
@@ -787,6 +800,7 @@ pub(crate) fn write(
                 connection,
                 run,
                 sequence,
+                time,
                 "validated",
                 Some(task),
                 Some(attempt),
@@ -806,6 +820,7 @@ pub(crate) fn write(
                 connection,
                 run,
                 sequence,
+                time,
                 "reused",
                 Some(task),
                 Some(attempt),
@@ -817,7 +832,7 @@ pub(crate) fn write(
                     "INSERT INTO markers (run, task, kind, reason) VALUES (?1, ?2, ?3, ?4)",
                 )?
                 .execute(params![run, task.0, kind, reason])?;
-            event(connection, run, sequence, "marked", Some(task), None)
+            event(connection, run, sequence, time, "marked", Some(task), None)
         }
         Change::Inputs { schema, values } => {
             connection.execute(
@@ -906,14 +921,14 @@ pub(crate) fn write(
             };
             connection.execute(
                 "UPDATE runs SET ended = ?2, state = ?3, error = ?4 WHERE id = ?1",
-                params![run, now(), state, error],
+                params![run, time, state, error],
             )?;
             connection.execute(
                 "UPDATE tasks SET state = 'stopped'
              WHERE run = ?1 AND state IN ('waiting', 'running')",
                 [run],
             )?;
-            event(connection, run, sequence, "ended", None, None)
+            event(connection, run, sequence, time, "ended", None, None)
         }
     }
 }
@@ -922,6 +937,7 @@ fn event(
     connection: &Connection,
     run: &str,
     sequence: i64,
+    time: i64,
     kind: &str,
     task: Option<TaskId>,
     attempt: Option<u32>,
@@ -934,7 +950,7 @@ fn event(
         .execute(params![
             run,
             sequence,
-            now(),
+            time,
             kind,
             task.map(|id| id.0),
             attempt

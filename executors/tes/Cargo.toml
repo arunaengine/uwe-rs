@@ -30,7 +30,7 @@ tokio-util.workspace = true
 [dev-dependencies]
 opendal.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "test-util"] }
 
 [[test]]
 name = "integration"

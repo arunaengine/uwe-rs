@@ -1194,32 +1194,36 @@ mod tests {
         assert!(root.join("remote.json").exists());
     }
 
-    #[test]
-    fn termination_preserves_journal() {
+    #[tokio::test]
+    async fn termination_preserves_journal() {
+        use std::io::{BufRead, Read};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let folder = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = format!("http://{address}");
+        let done = Arc::new(AtomicBool::new(false));
+        let stop_flag = done.clone();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
-            use std::io::{BufRead, Read};
-            let until = std::time::Instant::now() + Duration::from_millis(300);
+            let mut seen = Some(seen_tx);
             let mut calls = Vec::new();
-            while std::time::Instant::now() < until {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(2));
-                    continue;
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(100)))
-                    .unwrap();
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 let mut reader = std::io::BufReader::new(&mut stream);
                 let mut first = String::new();
-                reader.read_line(&mut first).unwrap();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
                 let mut length = 0;
                 loop {
                     let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header.trim().is_empty() {
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
                         break;
                     }
                     if let Some((key, value)) = header.split_once(':')
@@ -1228,16 +1232,20 @@ mod tests {
                         length = value.trim().parse().unwrap();
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                if reader.read_exact(&mut vec![0; length]).is_err() {
+                    continue;
+                }
                 calls.push(first.clone());
                 if first.starts_with("POST ") {
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                        )
-                        .unwrap();
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
                 } else {
-                    std::thread::sleep(Duration::from_millis(150));
+                    if let Some(tx) = seen.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = hold_rx.recv();
+                    break;
                 }
             }
             calls
@@ -1251,23 +1259,35 @@ mod tests {
             settings: Settings::default(),
         };
         journal_at(folder.path(), &serde_json::json!({"id": "accepted"})).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let error = runtime
-            .block_on(backend.stop("accepted", folder.path(), Duration::from_millis(50)))
-            .expect_err("a stalled response cannot confirm termination");
-        assert!(!error.retryable());
+        let stop = backend.stop("accepted", folder.path(), CANCEL_GRACE);
+        tokio::pin!(stop);
+        let result = tokio::select! {
+            result = &mut stop => result,
+            ready = seen_rx => {
+                ready.unwrap();
+                tokio::time::pause();
+                tokio::time::advance(CANCEL_GRACE + Duration::from_secs(1)).await;
+                stop.await
+            }
+        };
+        done.store(true, Ordering::SeqCst);
+        drop(hold_tx);
+        let _ = std::net::TcpStream::connect(address);
+        let error = result.expect_err("a stalled response cannot confirm termination");
+        assert!(!error.retryable(), "{error:?}");
         assert!(folder.path().join("remote.json").exists());
         let calls = thread.join().unwrap();
         assert!(
             calls
                 .first()
                 .unwrap()
-                .starts_with("POST /ga4gh/tes/v1/tasks/accepted:cancel ")
+                .starts_with("POST /ga4gh/tes/v1/tasks/accepted:cancel "),
+            "{calls:?}"
         );
-        assert!(calls.iter().any(|call| call.starts_with("GET ")));
+        assert!(
+            calls.iter().any(|call| call.starts_with("GET ")),
+            "{calls:?}"
+        );
     }
 
     #[test]

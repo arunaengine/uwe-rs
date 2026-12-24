@@ -342,10 +342,11 @@ struct Replay {
 }
 
 impl Replay {
-    /// Whether the task ended with a code other than 0 that its workflow accepts.
+    /// Whether the task ended with 0 or a code that its workflow accepts.
     fn accepted(&self) -> bool {
-        (self.task.iter().zip(&self.outcome))
-            .any(|(task, outcome)| task.success_codes.contains(&outcome.exit_code))
+        (self.task.iter().zip(&self.outcome)).any(|(task, outcome)| {
+            outcome.exit_code == 0 || task.success_codes.contains(&outcome.exit_code)
+        })
     }
 }
 
@@ -369,12 +370,10 @@ impl Driver for Replay {
 
     fn finish(&mut self) -> Result<(), DriverError> {
         match &self.outcome {
-            Some(outcome) if outcome.exit_code != 0 && !self.accepted() => {
-                Err(DriverError::new(format!(
-                    "the replayed task failed with exit code {}",
-                    outcome.exit_code
-                )))
-            }
+            Some(outcome) if !self.accepted() => Err(DriverError::new(format!(
+                "the replayed task failed with exit code {}",
+                outcome.exit_code
+            ))),
             _ => Ok(()),
         }
     }
@@ -402,9 +401,9 @@ mod tests {
                 ..Outcome::default()
             };
             driver.complete(outcome).unwrap();
-            // The record of the run shows another code than 0 as a success only with this.
+            // The record of the run shows the task as a success only with this.
             let taken = driver.take_acceptance(TaskId(0), 1);
-            assert_eq!(taken, exit_code == 1, "exit {exit_code}");
+            assert_eq!(taken, accepted, "exit {exit_code}");
             assert_eq!(driver.finish().is_ok(), accepted, "exit {exit_code}");
         }
     }

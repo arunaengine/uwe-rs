@@ -544,7 +544,7 @@ pub(crate) fn resolved(root: &Path, relative: &Path) -> Option<PathBuf> {
 }
 
 /// Copies a folder; links stay links, so that nothing is read through them.
-fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;

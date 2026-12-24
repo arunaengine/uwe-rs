@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -516,13 +516,26 @@ impl Run {
             };
             let mut files = Vec::new();
             walk(&location, &location, &mut files).map_err(|error| error.to_string())?;
-            let kept: std::collections::HashSet<String> = (files.iter())
-                .map(|(relative, _)| format!("{}{relative}", mount.sub_path))
-                .collect();
             // Only what the task changed goes on, as on a shared host path, where siblings
             // that run at the same time keep each other's changes.
+            let (mut folders, mut notes) = (BTreeSet::new(), BTreeSet::new());
             if let Some(start) = &mount.start {
-                files.retain(|(relative, file)| !same(file, &start.join(relative)));
+                files.retain(|(relative, _)| {
+                    let Some(place) = changed(start, &location, Path::new(relative)) else {
+                        return false;
+                    };
+                    let name = place.display();
+                    if start.join(&place).is_symlink() && !location.join(&place).is_symlink() {
+                        notes.insert(format!(
+                            "the task changed the link {name}; it is a copy now"
+                        ));
+                    }
+                    let own = place == Path::new(relative);
+                    if !own {
+                        folders.insert(place);
+                    }
+                    own
+                });
             }
             let host = mount
                 .key
@@ -545,16 +558,28 @@ impl Run {
                             host.join(format!("{}{relative}", mount.sub_path)),
                         )
                     })
+                    .chain((folders.iter()).map(|link| (location.join(link), selected.join(link))))
                     .collect();
                 write_back(&changed, selected)?;
             }
             if !self.options.assume_inputs {
-                for relative in mount.given.iter().filter(|path| !kept.contains(*path)) {
+                for relative in &mount.given {
+                    let inside = relative.strip_prefix(&mount.sub_path).unwrap_or(relative);
+                    if std::fs::symlink_metadata(location.join(inside)).is_ok() {
+                        continue;
+                    }
+                    if (mount.start.as_ref()).is_some_and(|start| unseen(start, &location, inside))
+                    {
+                        notes.insert(format!(
+                            "the link {inside} stays, also if the task removed it"
+                        ));
+                        continue;
+                    }
                     volume.remove(relative);
                     // On a real host path, the task removed the file of the host.
                     if let (Some(host), Some(selected)) = (&host, &selected) {
                         let target = host.join(relative);
-                        confined(selected, &target)?;
+                        confined(selected, target.parent().unwrap_or(selected))?;
                         match std::fs::remove_file(&target) {
                             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                                 return Err(format!(
@@ -565,7 +590,6 @@ impl Run {
                             _ => {}
                         }
                         // Folders that the task removed too go, if nothing else is in them.
-                        let inside = relative.strip_prefix(&mount.sub_path).unwrap_or(relative);
                         let mut parent = Path::new(inside).parent();
                         while let Some(folder) =
                             parent.filter(|folder| !folder.as_os_str().is_empty())
@@ -581,6 +605,9 @@ impl Run {
             }
             for (relative, file) in files {
                 volume.insert(format!("{}{relative}", mount.sub_path), file);
+            }
+            for note in notes {
+                self.warn(format!("volume at {}: {note}", mount.path));
             }
         }
         let outcomes = &self.nodes[index].outcomes;
@@ -610,16 +637,20 @@ fn write_back(files: &[(PathBuf, PathBuf)], root: &Path) -> std::result::Result<
     for (index, (file, target)) in files.iter().enumerate() {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let copy = target.with_file_name(format!(".{name}.uwe-{}-{index}", std::process::id()));
-        result = confined(root, target)
+        result = confined(root, target.parent().unwrap_or(root))
             .and_then(|()| stage_copy(file, &copy).map_err(|error| failed(target, error)));
         if result.is_err() {
-            let _ = std::fs::remove_file(&copy);
+            discard(&copy);
             break;
         }
         staged.push((copy, target));
     }
     if result.is_ok() {
         for (copy, target) in &staged {
+            // A folder cannot take the place of a link at once.
+            if copy.is_dir() && target.is_symlink() {
+                let _ = std::fs::remove_file(target);
+            }
             result = std::fs::rename(copy, target).map_err(|error| failed(target, error));
             if result.is_err() {
                 break;
@@ -627,12 +658,17 @@ fn write_back(files: &[(PathBuf, PathBuf)], root: &Path) -> std::result::Result<
         }
     }
     for (copy, _) in &staged {
-        let _ = std::fs::remove_file(copy);
+        discard(copy);
     }
     result
 }
 
-/// Copies a file or a link to `copy`; a copied file stays writable for the next write back.
+/// Removes a file, a link or the copy of a folder.
+fn discard(path: &Path) {
+    let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir_all(path));
+}
+
+/// Copies a file, a folder or a link to `copy`; a copied file stays writable for the next write back.
 fn stage_copy(file: &Path, copy: &Path) -> std::io::Result<()> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent)?;
@@ -641,9 +677,52 @@ fn stage_copy(file: &Path, copy: &Path) -> std::io::Result<()> {
     if metadata.is_symlink() {
         return std::os::unix::fs::symlink(std::fs::read_link(file)?, copy);
     }
+    if metadata.is_dir() {
+        return crate::archives::copy_tree(file, copy);
+    }
     std::fs::copy(file, copy)?;
     let mode = metadata.permissions().mode() | 0o200;
     std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode))
+}
+
+/// Where the link at `link` below `root` leads, as a path from `root`.
+fn target_of(root: &Path, link: &Path) -> PathBuf {
+    let target = std::fs::read_link(root.join(link)).unwrap_or_default();
+    link.parent().unwrap_or(Path::new("")).join(target)
+}
+
+/// What a task changed at `relative` of a volume that it got as `start` and gave back as `end`:
+/// the file itself, or a link to a folder on the way. An executor gives back what a link leads
+/// to, so a link is as it was where that is the same as before or as at its target.
+fn changed(start: &Path, end: &Path, relative: &Path) -> Option<PathBuf> {
+    let (file, before) = (end.join(relative), start.join(relative));
+    if same(&file, &before) {
+        return None;
+    }
+    let mut ways: Vec<&Path> = relative.ancestors().collect();
+    ways.reverse();
+    let Some(link) = ways.into_iter().find(|way| start.join(way).is_symlink()) else {
+        return Some(relative.to_owned());
+    };
+    let rest = relative.strip_prefix(link).unwrap_or(link);
+    let through: PathBuf = target_of(start, link).join(rest).components().collect();
+    let resolved = crate::archives::resolved(start, relative).map(|place| end.join(place));
+    let places = [
+        before.canonicalize().ok(),
+        Some(end.join(through)),
+        resolved,
+    ];
+    let kept = places.iter().flatten().any(|place| same(&file, place));
+    (!kept).then(|| link.to_owned())
+}
+
+/// Whether `inside` is a link that no executor gives back, so that nothing tells whether the
+/// task removed it: one to a folder that is gone, to nothing or to a folder that holds it.
+fn unseen(start: &Path, end: &Path, inside: &str) -> bool {
+    let (link, path) = (start.join(inside), Path::new(inside));
+    let around = crate::archives::resolved(start, path).is_none_or(|place| path.starts_with(place));
+    let gone = !end.join(target_of(start, path)).exists();
+    link.is_symlink() && !link.is_file() && (around || gone)
 }
 
 /// Whether a task left a file or link as it got it.

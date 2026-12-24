@@ -4,8 +4,11 @@
 
 use std::path::Path;
 
-use argo_runtime::{Policy, Services};
-use workflow_graph::{DriverError, Launch, Task};
+use std::rc::Rc;
+
+use argo_runtime::library::{Library, load_file};
+use argo_runtime::{ArgoDriver, Options, Policy, Services};
+use workflow_graph::{Driver, DriverError, Launch, Outcome, OutputFile, Task};
 
 fn start(folder: &Path, source: &str, policy: Policy) -> Result<Vec<Task>, DriverError> {
     let target = folder.join("workflow.yaml");
@@ -127,4 +130,182 @@ fn retains_created_claims() {
     })
     .unwrap();
     assert_eq!(run.start().unwrap().len(), 1);
+}
+
+/// The folder of a user: a file and a folder with a link to each, and links to nothing and to
+/// the folder itself.
+const FOLDER: &str = "mkdir v2 empty; echo keep > keep.txt; ln -s keep.txt link.txt; echo x > v2/x; \
+                      ln -s v2 current; ln -s gone nowhere; ln -s . self";
+
+fn shell(folder: &Path, script: &str) {
+    let mut command = std::process::Command::new("bash");
+    let status = command.args(["-ec", script]).current_dir(folder).status();
+    assert!(status.unwrap().success(), "{script}");
+}
+
+/// Every entry below a folder: a folder as `a/`, a link as `a -> b` and a file as `a = text`.
+fn listed(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![folder.to_owned()];
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap().path();
+            let name = entry.strip_prefix(folder).unwrap().display().to_string();
+            if entry.is_symlink() {
+                let link = std::fs::read_link(&entry).unwrap();
+                found.push(format!("{name} -> {}", link.display()));
+            } else if entry.is_dir() {
+                found.push(format!("{name}/"));
+                pending.push(entry);
+            } else {
+                let text = std::fs::read_to_string(&entry).unwrap();
+                found.push(format!("{name} = {}", text.trim_end()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Runs a step for each script in a writable mount of `host`, one after the other, and gives
+/// the warnings. `during` runs in `host` before the first step ends. As with a real executor, a
+/// task gets a link to a file as a file, and what comes back holds what each link leads to.
+fn run_steps(host: &Path, mount: &str, scripts: &[&str], during: &str) -> Vec<String> {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let (mut steps, mut templates) = (String::new(), String::new());
+    for index in 0..scripts.len() {
+        steps.push_str(&format!("    - - {{name: s{index}, template: t{index}}}\n"));
+        templates.push_str(&format!("  - name: t{index}\n    container: {{image: alpine, command: [run], volumeMounts: [{{name: data, {mount}mountPath: /data}}]}}\n"));
+    }
+    let target = root.join("workflow.yaml");
+    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}", host.display())).unwrap();
+    let document = load_file(&target).unwrap().remove(0);
+    let options = Options {
+        scratch: root.join("scratch"),
+        ..Options::default()
+    };
+    let mut driver = ArgoDriver::new(document, Rc::new(Library::new()), options);
+    let mut tasks = driver.start().unwrap();
+    for (index, script) in scripts.iter().enumerate() {
+        let task = tasks.remove(0);
+        let (got, back) = (
+            root.join(format!("got{index}")),
+            root.join(format!("back{index}")),
+        );
+        std::fs::create_dir(&got).unwrap();
+        let source = &task.inputs[0].source;
+        shell(
+            &got,
+            &format!(
+                "cp -R '{source}/.' .; find . -type l | while read link; do if [ -f $link ]; then cp --remove-destination $(readlink -f $link) $link; fi; done"
+            ),
+        );
+        shell(&got, script);
+        if index == 0 {
+            shell(host, during);
+        }
+        shell(
+            root,
+            &format!(
+                "mkdir {0}; cp -RL {1}/. {0} 2> /dev/null || true",
+                back.display(),
+                got.display()
+            ),
+        );
+        let file = OutputFile {
+            path: task.outputs[0].clone(),
+            location: back.to_string_lossy().into_owned(),
+            directory: true,
+            ..OutputFile::default()
+        };
+        tasks = driver
+            .complete(Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Outcome::default()
+            })
+            .unwrap();
+    }
+    driver
+        .finish()
+        .unwrap_or_else(|error| panic!("{scripts:?}: {error}"));
+    driver.warnings().to_vec()
+}
+
+/// A folder of the user changes only where the task changed it, whatever its links lead to.
+#[test]
+fn keeps_host_links() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("echo n > new", &[], &["new = n"]),
+        ("echo n > keep.txt", &["keep.txt = keep"], &["keep.txt = n"]),
+        ("echo n > current/x", &["v2/x = x"], &["v2/x = n"]),
+        ("echo n > v2/new", &[], &["v2/new = n"]),
+        ("rm keep.txt", &["keep.txt = keep"], &[]),
+        ("rm v2/x", &["v2/x = x"], &[]),
+        (
+            "rm link.txt current",
+            &["current -> v2", "link.txt -> keep.txt"],
+            &[],
+        ),
+        ("rm -r v2", &["v2/", "v2/x = x"], &[]),
+        // What the task put in place of a link comes back as a file or a folder.
+        (
+            "echo n > link.txt",
+            &["link.txt -> keep.txt"],
+            &["link.txt = n"],
+        ),
+        (
+            "rm nowhere; echo n > nowhere",
+            &["nowhere -> gone"],
+            &["nowhere = n"],
+        ),
+        (
+            "mkdir v3; echo 3 > v3/x; ln -sfn v3 current",
+            &["current -> v2"],
+            &["current/", "current/x = 3", "v3/", "v3/x = 3"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (script, gone, made) in cases {
+        for (mount, below) in [("", ""), ("subPath: sub, ", "sub")] {
+            let host = tempfile::tempdir().unwrap();
+            let folder = host.path().join(below);
+            std::fs::create_dir_all(&folder).unwrap();
+            shell(&folder, FOLDER);
+            let mut expected = listed(&folder);
+            expected.retain(|entry| !gone.contains(&entry.as_str()));
+            expected.extend(made.iter().map(|entry| (*entry).to_owned()));
+            expected.sort();
+            let ran = std::panic::catch_unwind(|| run_steps(host.path(), mount, &[script], ":"));
+            let found = listed(&folder);
+            if ran.is_err() || found != expected {
+                wrong.push(format!(
+                    "{script} ({mount}) ran: {}\n  {found:?}\n  {expected:?}",
+                    ran.is_ok()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The next step sees what the last one made of a link, and writes there and not behind it.
+#[test]
+fn moves_folder_links() {
+    let host = tempfile::tempdir().unwrap();
+    shell(host.path(), FOLDER);
+    let first = "mkdir v3; echo 3 > v3/x; ln -sfn v3 current";
+    let second = "cat current/x > seen; echo n > current/new";
+    let warnings = run_steps(host.path(), "", &[first, second], ":");
+    let found = listed(host.path());
+    for entry in ["seen = 3", "current/new = n", "v2/x = x"] {
+        assert!(
+            found.iter().any(|known| known == entry),
+            "{entry}: {found:?}"
+        );
+    }
+    assert!(!host.path().join("v2/new").exists(), "{found:?}");
+    let said = |text: &str| warnings.iter().any(|warning| warning.contains(text));
+    assert!(said("current") && said("nowhere"), "{warnings:?}");
 }

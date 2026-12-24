@@ -3,12 +3,16 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cwl_runtime::{CwlDriver, Options};
 use serde_json::{Value as Json, json};
 use wir_runtime::{Settings, WirDriver};
-use workflow_graph::{Driver, Launch, Simulator, execute};
+use workflow_graph::{
+    Attempt, Driver, Executor, Files, Launch, LocalFiles, Outcome, OutputFile, Running, Simulator,
+    execute,
+};
 
 /// The names, steps and command words of the tasks of a run, and its outputs.
 #[derive(Debug, PartialEq)]
@@ -185,4 +189,169 @@ fn bindings_match_native() {
         )]
     );
     assert_eq!(lowered, native);
+}
+
+/// Ends each task as if it had made this file or folder.
+struct Maker(PathBuf);
+
+impl Executor for Maker {
+    fn run(&mut self, attempt: Attempt) -> Running {
+        let made = OutputFile {
+            path: "results".into(),
+            location: self.0.to_string_lossy().into_owned(),
+            directory: self.0.is_dir(),
+            ..OutputFile::default()
+        };
+        Running::ended(Ok(Outcome {
+            id: attempt.task.id,
+            attempt: attempt.number,
+            files: vec![made],
+            ..Outcome::default()
+        }))
+    }
+
+    fn files(&self) -> Option<Arc<dyn Files>> {
+        Some(Arc::new(LocalFiles))
+    }
+}
+
+/// Runs a tool that made `made`, natively and lowered, and delivers it as `results` into two
+/// folders that `prepare` fills; the folders with the errors of their runs.
+fn delivered(made: &Path, prepare: &dyn Fn(&Path)) -> Vec<(PathBuf, Option<String>)> {
+    let root = made.parent().expect("a folder");
+    let class = if made.is_dir() { "Directory" } else { "File" };
+    let tool = format!(
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: make\ninputs: []\noutputs:\n  \
+         made: {{type: {class}, outputBinding: {{glob: results}}}}\n"
+    );
+    std::fs::write(root.join("make.cwl"), tool).expect("writes the tool");
+    let document = cwl_parser::load_file(root.join("make.cwl"), Default::default());
+    let lowering = cwl_lowering::lower(&document.expect("loads"), root).expect("lowers");
+    assert!(lowering.full(), "{:?}", lowering.kept);
+    let text = serde_json::to_string(&lowering.document).expect("serializes");
+    std::fs::write(root.join("make.wir.json"), text).expect("writes");
+    let launch = |target: &str, name: &str| {
+        let folder = root.join(name);
+        std::fs::create_dir(&folder).expect("makes the output folder");
+        prepare(&folder);
+        Launch {
+            target: root.join(target),
+            scratch: root.join("scratch"),
+            output_dir: Some(folder),
+            ..Launch::default()
+        }
+    };
+    let options = Options {
+        print: false,
+        simulated: false,
+        ..Options::default()
+    };
+    let settings = Settings {
+        print: false,
+        ..Settings::default()
+    };
+    let native = launch("make.cwl", "native");
+    let lowered = launch("make.wir.json", "lowered");
+    let drivers: [(Launch, Box<dyn Driver>); 2] = [
+        (
+            native.clone(),
+            Box::new(CwlDriver::new(&native, options).expect("a CWL driver")),
+        ),
+        (
+            lowered.clone(),
+            Box::new(WirDriver::new(&lowered, settings).expect("a wir driver")),
+        ),
+    ];
+    (drivers.into_iter())
+        .map(|(launch, mut driver)| {
+            let ended = execute("make", driver.as_mut(), &mut Maker(made.to_owned()));
+            let error = ended.into_result().err().map(|error| error.to_string());
+            (launch.output_dir.expect("an output folder"), error)
+        })
+        .collect()
+}
+
+fn fill(folder: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("makes a folder");
+        std::fs::write(path, text).expect("writes a file");
+    }
+}
+
+/// The files that do not hold what `wanted` says, of both ways to run, so that one failure
+/// shows each of them.
+fn wrong(folder: &Path, wanted: &[(&str, &str)]) -> Vec<String> {
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
+    (wanted.iter())
+        .filter(|(name, text)| read(name) != *text)
+        .map(|(name, text)| format!("{} is not {text:?}", folder.join(name).display()))
+        .collect()
+}
+
+#[test]
+fn merges_result_folders() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let made = root.path().join("made");
+    fill(&made, &[("b.txt", "new"), ("sub/c.txt", "new")]);
+    std::fs::create_dir(made.join("empty")).expect("makes a folder");
+    let before = [
+        ("results/notes.txt", "mine"),
+        ("results/b.txt", "old"),
+        ("results/sub/kept.txt", "mine"),
+    ];
+    let after = [
+        ("results/notes.txt", "mine"),
+        ("results/sub/kept.txt", "mine"),
+        ("results/b.txt", "new"),
+        ("results/sub/c.txt", "new"),
+    ];
+    let mut problems = Vec::new();
+    for (folder, error) in delivered(&made, &|folder| fill(folder, &before)) {
+        problems.extend(error);
+        problems.extend(wrong(&folder, &after));
+        assert!(folder.join("results/empty").is_dir());
+        let mut names: Vec<_> = std::fs::read_dir(folder.join("results"))
+            .expect("lists the results")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        names.retain(|name| name.to_string_lossy().starts_with('.'));
+        assert!(names.is_empty(), "staging folders stay: {names:?}");
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn keeps_other_kinds() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let away = root.path().join("away");
+    fill(&away, &[("notes.txt", "mine")]);
+    let link = |place: PathBuf| std::os::unix::fs::symlink(&away, place).expect("links");
+    let mut problems = Vec::new();
+    // What the tool makes, a file that has to stay, and what is in the output folder before.
+    let mut check = |made: &str, kept: &str, prepare: &dyn Fn(&Path)| {
+        let place = tempfile::tempdir().expect("a temporary directory");
+        fill(place.path(), &[(made, "new")]);
+        for (folder, error) in delivered(&place.path().join("made"), prepare) {
+            problems.extend(wrong(&folder, &[(kept, "mine")]));
+            match error {
+                Some(error) => assert!(error.contains("results"), "{error}"),
+                None => problems.push(format!("{made} went to {}", folder.display())),
+            }
+        }
+        assert_eq!(std::fs::read_dir(&away).expect("lists").count(), 1);
+    };
+    let notes = "results/notes.txt";
+    check("made", notes, &|folder| fill(folder, &[(notes, "mine")]));
+    check("made/sub/c.txt", "results", &|folder| {
+        fill(folder, &[("results", "mine")]);
+    });
+    check("made/sub/c.txt", notes, &|folder| {
+        link(folder.join("results"));
+    });
+    check("made/sub/c.txt", "results/sub/notes.txt", &|folder| {
+        std::fs::create_dir(folder.join("results")).expect("makes a folder");
+        link(folder.join("results/sub"));
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
 }

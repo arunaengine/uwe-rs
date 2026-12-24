@@ -120,7 +120,7 @@ fn relocate(
                 overwrite: true,
                 location: source.to_string_lossy().into_owned(),
                 target: target.to_string_lossy().into_owned(),
-                mode: DeliveryMode::Copy,
+                mode: DeliveryMode::Merge,
             });
             name(map, &source, &target);
             if let Some(Value::List(secondary)) = map.get_mut("secondaryFiles") {

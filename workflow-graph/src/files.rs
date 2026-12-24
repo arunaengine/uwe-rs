@@ -21,6 +21,9 @@ pub enum DeliveryMode {
     RelativeLink,
     /// A hard link to the stored file; a copy where no hard link is possible.
     HardLink,
+    /// A copy that keeps what else is there: a folder merges into an existing folder, and a
+    /// file replaces only a file.
+    Merge,
 }
 
 /// A file or directory that a task made, and where it goes.
@@ -78,7 +81,10 @@ impl Files for LocalFiles {
                 result => result,
             };
         }
-        replace_delivery(source, target, delivery.mode)
+        match delivery.mode {
+            DeliveryMode::Merge => merge_delivery(source, target),
+            mode => replace_delivery(source, target, mode),
+        }
     }
 }
 
@@ -123,7 +129,7 @@ fn replace_delivery(source: &Path, target: &Path, mode: DeliveryMode) -> io::Res
     let directory = tempfile::tempdir_in(parent.unwrap_or(Path::new(".")))?;
     let staged = directory.path().join("output");
     match mode {
-        DeliveryMode::Copy => copy(source, &staged)?,
+        DeliveryMode::Copy | DeliveryMode::Merge => copy(source, &staged)?,
         DeliveryMode::Link => std::os::unix::fs::symlink(source, &staged)?,
         DeliveryMode::RelativeLink => {
             let base = target.parent().unwrap_or(Path::new("/"));
@@ -155,6 +161,28 @@ fn replace_delivery(source: &Path, target: &Path, mode: DeliveryMode) -> io::Res
     // The previous result is in the staging folder now, which this removes.
     remove(&staged)?;
     directory.close()
+}
+
+/// Replaces the files of a folder one by one. Links are never followed, as they may lead out of
+/// the output folder.
+fn merge_delivery(source: &Path, target: &Path) -> io::Result<()> {
+    let folder = |path: &Path| std::fs::symlink_metadata(path).map(|found| found.is_dir());
+    let reason = match (folder(source)?, folder(target)) {
+        (true, Ok(true)) => {
+            for entry in std::fs::read_dir(source)? {
+                let entry = entry?;
+                merge_delivery(&entry.path(), &target.join(entry.file_name()))?;
+            }
+            return Ok(());
+        }
+        (true, Ok(false)) => "is a file or a link, which a folder does not replace",
+        (false, Ok(true)) => "is a folder, which a file does not replace",
+        _ => return replace_delivery(source, target, DeliveryMode::Merge),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} {reason}", target.display()),
+    ))
 }
 
 fn create_delivery(source: &Path, target: &Path, mode: DeliveryMode) -> io::Result<()> {
@@ -353,6 +381,29 @@ mod tests {
             let left = std::fs::read_dir(folder.path().join("results")).unwrap();
             assert_eq!(left.count(), 1, "the previous result is gone");
         }
+    }
+
+    #[test]
+    fn failed_merge_keeps() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("source");
+        let target = folder.path().join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink("missing", source.join("bad")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("bad"), b"previous").unwrap();
+        std::fs::write(target.join("other"), b"mine").unwrap();
+        let delivery = Delivery {
+            location: source.to_string_lossy().into_owned(),
+            target: target.to_string_lossy().into_owned(),
+            mode: DeliveryMode::Merge,
+            overwrite: true,
+        };
+        assert!(LocalFiles.deliver(&delivery).is_err());
+        assert_eq!(std::fs::read(target.join("bad")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(target.join("other")).unwrap(), b"mine");
+        let left = std::fs::read_dir(&target).unwrap();
+        assert_eq!(left.count(), 2, "no staging folder stays");
     }
 
     #[test]

@@ -2177,7 +2177,7 @@ fn deliver(
                     deliveries.push(Delivery {
                         location,
                         target: target.clone(),
-                        mode: DeliveryMode::Copy,
+                        mode: DeliveryMode::Merge,
                         overwrite: true,
                     });
                     object.insert("location".into(), Json::String(target));

@@ -70,6 +70,13 @@ pub async fn admit(
             "runs a task as the user of its image; it cannot set runAsUser or runAsGroup",
         );
     }
+    let made = spec.outputs.iter().map(|rule| &rule.pattern);
+    if made
+        .chain(spec.inputs.iter().map(|input| &input.path))
+        .any(|path| !path.starts_with('/'))
+    {
+        return refuse("cannot take a relative path of an Argo task; name absolute paths");
+    }
     if let Some(image) = spec.image.as_ref().filter(|_| !spec.replaces_entrypoint)
         && !configs.get(&image.reference).await?.entrypoint.is_empty()
     {
@@ -204,6 +211,7 @@ mod tests {
         let user = |user| Some(RunAs { user, group: None });
         for (run_as, replaces, image, daemon, refusal) in [
             (None, false, "tool", false, ""),
+            (user(None), true, "relative", false, "a relative path"),
             (user(None), true, "tool", false, ""),
             (user(None), false, "plain", false, ""),
             (user(None), false, "tool", false, "to the entrypoint"),
@@ -217,6 +225,14 @@ mod tests {
             }))
             .expect("a specification");
             spec.run_as = run_as;
+            let pattern = if image == "relative" {
+                "out.txt"
+            } else {
+                "/tmp/out.txt"
+            };
+            spec.outputs = vec![task_model::OutputRule {
+                pattern: pattern.into(),
+            }];
             if daemon {
                 let settings = task_model::EnvironmentValue::Literal("{}".into());
                 spec.environment.insert(DAEMON_ENV.into(), settings);

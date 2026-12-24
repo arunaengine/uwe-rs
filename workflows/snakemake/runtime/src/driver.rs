@@ -723,6 +723,12 @@ impl Session {
                     }
                 }
             }
+            planner.spread_needrun(&self.interpreter, &roots, &mut self.needrun);
+            // A job that waits after all is built again once its inputs are there.
+            self.prepared.retain(|job, _| {
+                !(planner.jobs[*job].dependencies.iter())
+                    .any(|(_, producer)| self.needrun[producer])
+            });
         }
         // Snakemake's `check_directory_outputs`: no output of a job lies in a directory
         // output of another job. Logs and benchmarks do not count, as in Snakemake.

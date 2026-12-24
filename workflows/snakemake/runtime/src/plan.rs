@@ -877,6 +877,18 @@ impl Planner {
         for root in roots {
             self.visit_needrun(interpreter, *root, roots, &mut result, &mut HashSet::new());
         }
+        self.spread_needrun(interpreter, roots, &mut result);
+        result
+    }
+
+    /// Marks the jobs that must run since a job of `result` must, as Snakemake's
+    /// `update_needrun`: those that make its missing inputs, and those that read its outputs.
+    pub fn spread_needrun(
+        &self,
+        interpreter: &Interpreter,
+        roots: &[usize],
+        result: &mut HashMap<usize, bool>,
+    ) {
         let mut consumers: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
         for job in self.ordered_jobs(roots) {
             for (file, dependency) in &self.jobs[job].dependencies {
@@ -907,7 +919,6 @@ impl Planner {
                 }
             }
         }
-        result
     }
 
     fn visit_needrun(

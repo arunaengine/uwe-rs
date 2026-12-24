@@ -127,3 +127,41 @@ rule other:
     let read = |name: &str| (other.inputs.iter()).any(|input| input.path.ends_with(name));
     assert!(read("raw.txt") && read("more.txt"), "{:?}", other.inputs);
 }
+
+/// A result `x.vcf` whose temporary input `x.bam` goes once the run made it.
+const TEMPORARY: &str = r#"
+rule all:
+    input: "x.vcf"
+rule map:
+    input: "raw.txt"
+    output: temp("x.bam")
+    shell: "unused"
+rule call:
+    input: "x.bam"
+    output: "x.vcf"
+    shell: "first"
+"#;
+
+/// Snakemake 9.27 makes the temporary input of a changed rule again (`update_needrun`), and
+/// finds nothing to do while no rule changed.
+#[test]
+fn remakes_temporary_inputs() {
+    let (folder, work) = working();
+    let changed = TEMPORARY.replace("first", "second");
+    let runs = [
+        (TEMPORARY, &["map", "call", "all"][..]),
+        (TEMPORARY, &[]),
+        (&changed, &["map", "call", "all"]),
+    ];
+    for (snakefile, expected) in runs {
+        let mut driver = driver(folder.path(), &work, snakefile);
+        let mut tasks = driver.start().unwrap();
+        for step in expected {
+            assert_eq!(steps(&tasks), [*step]);
+            end(driver.as_mut(), &mut tasks, step, "made");
+        }
+        assert!(tasks.is_empty(), "{:?}", steps(&tasks));
+        driver.finish().unwrap();
+        assert!(!work.join("x.bam").exists());
+    }
+}

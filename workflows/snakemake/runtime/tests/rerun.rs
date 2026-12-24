@@ -580,3 +580,56 @@ fn reads_present_checkpoints() {
     let steps: Vec<_> = tasks.iter().map(|task| task.step.as_str()).collect();
     assert_eq!(steps, ["i", "i"]);
 }
+
+/// A changed job whose temporary input is gone runs after the job that makes it again, with a
+/// task that reads the new file and has the resources for its size.
+#[test]
+fn rebuilds_changed_tasks() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    std::fs::write(path("raw.txt"), "raw").unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: path("scratch"),
+        ..Launch::default()
+    };
+    for command in ["first", "second"] {
+        let snakefile = format!(
+            "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    resources: size=lambda wildcards, input: input.size\n    shell: '{command} {{resources.size}}'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n"
+        );
+        std::fs::write(path("Snakefile"), snakefile).unwrap();
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut tasks = driver.start().unwrap();
+        for step in ["map", "call"] {
+            assert_eq!(tasks.len(), 1);
+            let task = tasks.remove(0);
+            assert_eq!(task.step, step);
+            let made = path(&format!("{command}-{step}"));
+            std::fs::write(&made, "made").unwrap();
+            if step == "call" {
+                let input = task.inputs.iter().find(|input| input.path == "x.bam");
+                let source = path(&format!("{command}-map"));
+                assert_eq!(input.unwrap().source, source.to_string_lossy());
+                let script = task.script.unwrap_or_default();
+                assert!(script.contains(&format!("{command} 4")), "{script}");
+            }
+            let file = workflow_graph::OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let outcome = workflow_graph::Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Default::default()
+            };
+            tasks = driver.complete(outcome).unwrap();
+            for delivery in driver.deliveries() {
+                workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+        }
+        driver.finish().unwrap();
+        assert!(!path("x.bam").exists());
+    }
+}

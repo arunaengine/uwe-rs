@@ -336,7 +336,8 @@ impl Run {
                             Some((inside.to_owned(), location.clone()))
                         }));
                         let below: Vec<(String, PathBuf)> = below.into_iter().collect();
-                        let folder = self.volume_copy(&below).map_err(Failure::error)?;
+                        let folder = (self.volume_copy(&below, host_folder.as_deref()))
+                            .map_err(Failure::error)?;
                         given = (below.into_iter())
                             .map(|(inside, _)| format!("{prefix}{inside}"))
                             .collect();
@@ -478,8 +479,13 @@ impl Run {
         Ok(())
     }
 
-    /// A new folder that holds the files of a volume, linked from the store where it can.
-    fn volume_copy(&mut self, files: &[(String, PathBuf)]) -> std::result::Result<PathBuf, String> {
+    /// A new folder that holds the files of a volume, linked from the store where it can. Those of
+    /// a `host` path are copies, as anyone may write to such a file while the task runs.
+    fn volume_copy(
+        &mut self,
+        files: &[(String, PathBuf)],
+        host: Option<&Path>,
+    ) -> std::result::Result<PathBuf, String> {
         let failed = |error: std::io::Error| format!("cannot copy a volume for a task: {error}");
         let folder = self.private_folder().map_err(failed)?;
         for (inside, location) in files {
@@ -491,7 +497,9 @@ impl Run {
             if std::fs::symlink_metadata(location).is_ok_and(|meta| meta.is_symlink()) {
                 let link = std::fs::read_link(location).map_err(failed)?;
                 std::os::unix::fs::symlink(link, &target).map_err(failed)?;
-            } else if std::fs::hard_link(location, &target).is_err() {
+            } else if host.is_some_and(|host| location.starts_with(host))
+                || std::fs::hard_link(location, &target).is_err()
+            {
                 std::fs::copy(location, &target).map_err(failed)?;
             }
         }
@@ -524,12 +532,6 @@ impl Run {
                     let Some(place) = changed(start, &location, Path::new(relative)) else {
                         return false;
                     };
-                    let name = place.display();
-                    if start.join(&place).is_symlink() && !location.join(&place).is_symlink() {
-                        notes.insert(format!(
-                            "the task changed the link {name}; it is a copy now"
-                        ));
-                    }
                     let own = place == Path::new(relative);
                     if !own {
                         folders.insert(place);
@@ -548,6 +550,37 @@ impl Run {
                 confined(host, selected.as_ref().unwrap())?;
             }
             let volume = self.volumes.entry(mount.key.clone()).or_default();
+            // What someone else than a task of the run changed meanwhile stays. A path that
+            // leaves the host path fails below.
+            let known = volume.clone();
+            let free = |inside: &str| {
+                let (Some(selected), Some(start)) = (&selected, &mount.start) else {
+                    return true;
+                };
+                let now = selected.join(inside);
+                let mine = known.get(&format!("{}{inside}", mount.sub_path));
+                let places = [start.join(inside), location.join(inside)];
+                std::fs::symlink_metadata(&now).is_err()
+                    || confined(selected, now.parent().unwrap_or(selected)).is_err()
+                    || places.iter().chain(mine).any(|place| same(&now, place))
+            };
+            let note = |inside: &str| format!("{inside} changed while the task ran; it stays");
+            for (relative, _) in files.extract_if(.., |(relative, _)| !free(relative)) {
+                notes.insert(note(&relative));
+            }
+            for link in folders.extract_if(.., |link| !free(&link.to_string_lossy())) {
+                notes.insert(note(&link.to_string_lossy()));
+            }
+            let places = (files.iter().map(|(relative, _)| Path::new(relative)))
+                .chain(folders.iter().map(PathBuf::as_path));
+            for place in places.filter(|place| !location.join(place).is_symlink()) {
+                if (mount.start.as_ref()).is_some_and(|start| start.join(place).is_symlink()) {
+                    let name = place.display();
+                    notes.insert(format!(
+                        "the task changed the link {name}; it is a copy now"
+                    ));
+                }
+            }
             // The mount shows the task's view at its end: files it got and no longer has were
             // removed or renamed. Simulated tasks show only what they make.
             if let (Some(host), Some(selected)) = (&host, &selected) {
@@ -573,6 +606,10 @@ impl Run {
                         notes.insert(format!(
                             "the link {inside} stays, also if the task removed it"
                         ));
+                        continue;
+                    }
+                    if !free(inside) {
+                        notes.insert(note(inside));
                         continue;
                     }
                     volume.remove(relative);

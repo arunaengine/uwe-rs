@@ -332,3 +332,23 @@ fn keeps_file_modes() {
         assert_eq!(format!("{found:o}"), mode);
     }
 }
+
+/// A file that someone else writes to while the task runs keeps what they wrote.
+#[test]
+fn keeps_other_writers() {
+    let host = tempfile::tempdir().unwrap();
+    shell(
+        host.path(),
+        "for name in log file busy gone; do echo a > $name; done",
+    );
+    let during = "echo b >> log; echo b >> busy; echo theirs > other; rm file";
+    let script = "echo n > new; echo mine > other; rm busy gone";
+    let warnings = run_steps(host.path(), "", &[script], during);
+    let expected = ["busy = a\nb", "log = a\nb", "new = n", "other = theirs"];
+    assert_eq!(listed(host.path()), expected);
+    let said = |name: &str| warnings.iter().any(|warning| warning.contains(name));
+    assert!(
+        said("busy changed") && said("other changed"),
+        "{warnings:?}"
+    );
+}

@@ -467,6 +467,24 @@ fn merges_folder_outputs() {
     }
 }
 
+/// The name of an output may start with a dash.
+#[test]
+fn copies_dashed_outputs() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut spec = spec(&["-folder", "-file"]);
+    let script =
+        "mkdir ./-folder; echo a > ./-folder/-a; ln -s gone ./-folder/-none; echo b > ./-file";
+    spec.arguments = ["bash", "-ec", script].map(str::to_owned).to_vec();
+    let (exit, manifest) = collected(root.path(), &spec);
+    assert_eq!(
+        (exit.as_str(), manifest.as_str()),
+        ("0\n", "directory -folder\nfile -file\n")
+    );
+    let outbox = root.path().join("attempt/outbox");
+    assert_eq!(read(&outbox.join("-folder/-a")), "a\n");
+    assert_eq!(read(&outbox.join("-file")), "b\n");
+}
+
 /// A task whose output cannot be copied fails and says so, as its files would count as removed.
 #[test]
 fn fails_lost_outputs() {

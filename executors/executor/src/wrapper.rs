@@ -353,21 +353,21 @@ merge() {
 }
 collect() {
     local IFS='
-' match place keep
+' match place keep dot
     for match in $1; do
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
         match=${match%/}
         case $match in
-            /*) place=$control/root$match keep=-p ;;
-            *) place=${outbox:+$outbox/$match} keep= ;;
+            /*) place=$control/root$match keep=-p dot= ;;
+            *) place=${outbox:+$outbox/$match} keep= dot=./ ;;
         esac
         if [ -z "$place" ] || { [ ! -d "$match" ] && [ -e "$place" ]; }; then
             :
         elif [ -d "$match" ]; then
-            merge "$match" "$place"
+            merge "$dot$match" "$place"
         else
-            mkdir -p "${place%/*}" && cp -RL $keep "$match" "$place" || [ ! -f "$match" ]
+            mkdir -p "${place%/*}" && cp -RL $keep "$dot$match" "$place" || [ ! -f "$match" ]
         fi || {
             echo "uwe: cannot copy the output $match" >> "$control/stderr"
             status=74

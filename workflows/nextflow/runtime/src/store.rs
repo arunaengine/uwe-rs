@@ -9,7 +9,7 @@ use nextflow_evaluator::interpreter::{
 };
 use nextflow_evaluator::value::{PathValue, Value};
 
-use crate::process::{TaskOutcome, output_type};
+use crate::process::{TaskOutcome, output_matches, output_type};
 
 pub(crate) fn directory(directives: &[TaskDirective], host: &mut dyn Host) -> Option<PathValue> {
     let value = directives
@@ -53,6 +53,7 @@ pub(crate) fn files(
                     let mut listed = |file_type| {
                         let options = GlobOptions {
                             file_type,
+                            hidden: Some(true),
                             ..GlobOptions::default()
                         };
                         glob::glob(host, &directory.resolve(pattern).uri(), &options)
@@ -66,7 +67,8 @@ pub(crate) fn files(
                     let kind = output_type(pattern, options);
                     for path in listed(kind)? {
                         let name = named(&path);
-                        if !stored.files.iter().any(|(known, _)| known == &name) {
+                        let known = stored.files.iter().any(|(known, _)| known == &name);
+                        if !known && output_matches(pattern, options, &name) {
                             stored.files.push((name, path));
                         }
                     }

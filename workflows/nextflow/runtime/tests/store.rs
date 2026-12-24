@@ -188,6 +188,28 @@ fn knows_stored_folders() {
     }
 }
 
+#[test]
+fn reuses_named_hidden() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir(&store).unwrap();
+    for name in [".b.txt", ".c.txt", "a.txt"] {
+        std::fs::write(store.join(name), "stored").unwrap();
+    }
+    for (pattern, expected) in [
+        ("'*.txt'", "a.txt\n"),
+        ("'{.b.txt,*.txt}'", "[.b.txt, a.txt]\n"),
+        ("'*.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
+    ] {
+        let body = format!(
+            "storeDir '{}'\n input:\n path text\n output:\n path {pattern}",
+            store.display()
+        );
+        // No task runs, so one that ends without files would fail.
+        assert_eq!(ended(root.path(), &body, &[], false), expected, "{pattern}");
+    }
+}
+
 /// The simulator may give only an input or another kind than a pattern takes. The run then goes
 /// on with the input, or with the other kind when there is nothing else.
 #[test]

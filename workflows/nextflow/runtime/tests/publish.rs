@@ -359,6 +359,7 @@ fn matches_hidden_files() {
         ".b.txt",
         "a.txt",
         "out/.c/d.txt",
+        "out/.c/.f.txt",
         "out/e.txt",
     ];
     for (output, expected) in [
@@ -374,6 +375,7 @@ fn matches_hidden_files() {
         ("path '{*,.b}{.txt,.sh}'", ".b.txt a.txt"),
         ("path 'out/{.c,e}{/d,}.txt'", "out/.c/d.txt out/e.txt"),
         ("path 'out/.c/*'", "out/.c/d.txt"),
+        ("path 'out/{.c,*}/*.txt'", "out/.c/d.txt"),
         ("all = files('*')", "a.txt"),
         ("all = files('*', hidden: true)", ".command.sh .b.txt a.txt"),
     ] {

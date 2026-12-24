@@ -282,14 +282,15 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "the command line of run {id} is not valid: {message}"
         ))
     })?;
+    if let Some(preset) = &given.preset {
+        return Err(Refusal::failed(format!(
+            "run {id} took values from the preset {preset}; start it with `uwe run -preset \
+             {preset}` and the same inputs and options"
+        )));
+    }
     if given.inputs.is_some() && inputs.is_none() {
         return Err(Refusal::failed(format!(
             "run {id} took its parameters from a file; repeat it with `uwe repeat {id}`"
-        )));
-    }
-    if let Some(preset) = &given.preset {
-        return Err(Refusal::failed(format!(
-            "run {id} took values from the preset {preset}; start it with `uwe run -preset {preset}`"
         )));
     }
     if let Some(option) = unkept(&given, &configured(backend)?) {
@@ -531,7 +532,7 @@ mod tests {
             &["run", "main.nf", "--until", "align", "--"],
             &["run", "main.nf", "-task-minutes", "30"],
             &["run", "main.nf", "-strict-provenance"],
-            &["run", "--preset", "demo", "--"],
+            &["run", "-preset", "demo", "-inputs", "params.json"],
             &["run", "Snakefile", "one.txt", "two.txt"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {
@@ -556,7 +557,10 @@ mod tests {
         }
         for index in lines.len()..lines.len() + refused.len() {
             let request = runtime.block_on(recorded(&backend, &format!("run-{index}")));
-            assert!(request.is_err(), "run-{index}");
+            let message = request.err().map(|refusal| refusal.message);
+            let message = message.unwrap_or_else(|| panic!("run-{index} is refused"));
+            let preset = refused[index - lines.len()].contains(&"-preset");
+            assert_eq!(message.contains("-preset demo"), preset, "{message}");
         }
     }
 

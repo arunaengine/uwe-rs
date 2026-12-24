@@ -783,6 +783,23 @@ fn repeats_unbuilt_jobs() {
     assert!(error.message.contains("KeyError"), "{}", error.message);
 }
 
+/// With a checkpoint, `allowed-rules` says which rules run, also when another one changed or
+/// cannot be built.
+#[test]
+fn leaves_forbidden_rules() {
+    let snakefile = "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    params: x=lambda wildcards, input: open(input[0]).read()\n    shell: 'unused'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\ncheckpoint pick:\n    output: 'pick.txt'\n    shell: 'unused'\n";
+    let changed = snakefile.replace("lambda wildcards, input: open(input[0]).read()", "'new'");
+    for second in [snakefile, &changed] {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+        assert_eq!(ran_steps(folder.path(), snakefile), ["map", "call"]);
+        let profile = folder.path().join("profiles/default");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("config.yaml"), "allowed-rules: [map]\n").unwrap();
+        assert!(ran_steps(folder.path(), second).is_empty(), "{second}");
+    }
+}
+
 /// A changed variable of an f-string counts also while the temporary input is gone, as
 /// Snakemake 9.27 records the text that the f-string gave.
 #[test]

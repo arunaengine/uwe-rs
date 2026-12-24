@@ -139,10 +139,12 @@ impl RemoteStage {
             open,
             // The work folder of an image may be read-only, and stays as it is without inputs.
             work: work.filter(|_| outside(job).next().is_some()),
+            // A relative folder is in the work folder that the task names, if it names one.
             hidden: (job.spec.inputs.iter())
-                .filter(|input| within && input.kind == task_model::FileKind::Directory)
-                .filter(|input| input.path.starts_with('/'))
-                .map(|input| input.path.clone())
+                .filter(|input| input.kind == task_model::FileKind::Directory)
+                .map(|input| base.join(&input.path))
+                .filter(|place| within && place.is_absolute())
+                .map(|place| place.to_string_lossy().into_owned())
                 .collect(),
             discovery,
             ..Plan::default()

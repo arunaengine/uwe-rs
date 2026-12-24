@@ -394,6 +394,36 @@ fn refuses_filled_mounts() {
     }
 }
 
+/// A folder input in the work folder that a tool names must not mix with files of the image,
+/// also a literal one; the work folder itself may hold some.
+#[test]
+fn refuses_filled_inputs() {
+    let given = "location: 'file://FOLDER/given'";
+    let literal = "listing: [{class: File, basename: a, contents: b}]";
+    for tree in [given, literal] {
+        for (file, runs) in [("node/tool.cfg", true), ("node/data/tool.cfg", false)] {
+            let folder = tempfile::tempdir().expect("a folder");
+            let root = folder.path();
+            let fake = FakeBatch::start(&root.join("fake"));
+            for name in ["given", "node/data"] {
+                std::fs::create_dir_all(root.join(name)).expect("makes the folder");
+            }
+            std::fs::write(root.join("given/mine.txt"), "mine\n").expect("writes a file");
+            std::fs::write(root.join(file), "image\n").expect("writes a file");
+            let entries = format!("entry: noted}}, {{class: Directory, basename: data, {tree}}}]");
+            let tool = NAMED
+                .replace("entry: noted}]", &entries)
+                .replace("FOLDER/place", "FOLDER/node")
+                .replace("FOLDER", &root.to_string_lossy());
+            std::fs::write(root.join("a.cwl"), tool).expect("writes the tool");
+            let (code, output) = launch(root, &fake, &["-executor", "aws-batch", "a.cwl"]);
+            assert_eq!(code == 0, runs, "{tree}: {output}");
+            let said = output.contains("the image has files in");
+            assert_eq!(said, !runs, "{output}");
+        }
+    }
+}
+
 /// The folder of the attempt in the work folder of a CWL tool, with the signed addresses of
 /// its plan, is no output, neither of a pattern nor of the results file.
 #[test]

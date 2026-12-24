@@ -8,9 +8,10 @@ use std::path::{Component, Path, PathBuf};
 
 use argo_parser::model::Template;
 use argo_parser::{Node, Value as Yaml};
-use workflow_graph::{Input, Outcome, Task};
+use workflow_graph::{Input, OutputFile, Task};
 
 use crate::objects::{KeyRef, config_map};
+use crate::pod::output_at;
 use crate::run::{Failure, Result, Run, scalar_text};
 use crate::tags::{Variables, replace_node};
 
@@ -528,11 +529,13 @@ impl Run {
             let Some(Some(outcome)) = self.nodes[index].outcomes.get(mount.slot).cloned() else {
                 continue;
             };
-            let Some(location) = directory_of(&outcome, &mount.path) else {
+            let asked = self.emitted_outputs(index, mount.slot);
+            let found = output_at(outcome.files.iter(), &asked, &mount.path);
+            let Some(OutputFile { location, .. }) = found.filter(|file| file.directory) else {
                 continue;
             };
             let location = match &self.files {
-                Some(files) => files.local(&location).map_err(|error| error.to_string())?,
+                Some(files) => files.local(location).map_err(|error| error.to_string())?,
                 None => PathBuf::from(location),
             };
             let mut files = Vec::new();
@@ -896,16 +899,6 @@ fn confined(root: &Path, target: &Path) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// The directory that a task made at a mount path.
-fn directory_of(outcome: &Outcome, path: &str) -> Option<String> {
-    let wanted = path.trim_matches('/');
-    outcome
-        .files
-        .iter()
-        .find(|file| file.path.trim_matches('/') == wanted && file.directory)
-        .map(|file| file.location.clone())
 }
 
 /// The files and links below a directory, by their path relative to `root`; links are never

@@ -430,6 +430,48 @@ fn leaves_nested_mounts() {
     assert_eq!(listed(host.path()), expected);
 }
 
+/// A relative output is not the mount of the same name.
+#[test]
+fn separates_relative_outputs() {
+    let host = tempfile::tempdir().unwrap();
+    shell(host.path(), "echo a > a; echo b > b");
+    let mounts = format!("{DATA}]}}\n    outputs: {{artifacts: [{{name: made, path: data}}");
+    let script = "mkdir ../work/data; echo r > ../work/data/r; echo n > new";
+    run_steps(host.path(), &mounts, &[script], ":");
+    assert_eq!(listed(host.path()), ["a = a", "b = b", "new = n"]);
+}
+
+/// An output parameter at an absolute path does not read the relative file of the same name.
+#[test]
+fn separates_parameter_paths() {
+    let folder = tempfile::tempdir().unwrap();
+    let target = folder.path().join("workflow.yaml");
+    std::fs::write(&target, "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {name: paths}\nspec:\n  entrypoint: main\n  templates:\n  - name: main\n    steps:\n    - - {name: a, template: a}\n    - - name: b\n        template: b\n        arguments: {parameters: [{name: p, value: '{{steps.a.outputs.parameters.near}} {{steps.a.outputs.parameters.far}}'}]}\n  - name: a\n    container: {image: alpine, command: [run]}\n    outputs: {parameters: [{name: near, valueFrom: {path: p}}, {name: far, valueFrom: {path: /p}}]}\n  - name: b\n    inputs: {parameters: [{name: p}]}\n    container: {image: alpine, command: [echo, '{{inputs.parameters.p}}']}\n").unwrap();
+    let documents = load_file(&target).unwrap();
+    let options = Options {
+        scratch: folder.path().join("scratch"),
+        ..Options::default()
+    };
+    let mut driver = ArgoDriver::new(documents[0].clone(), Rc::new(Library::new()), options);
+    let task = driver.start().unwrap().remove(0);
+    let files = [("p", "near"), ("/p", "far")].map(|(path, text)| {
+        let location = folder.path().join(text);
+        std::fs::write(&location, text).unwrap();
+        OutputFile {
+            path: path.to_owned(),
+            location: location.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        }
+    });
+    let outcome = Outcome {
+        id: task.id,
+        files: files.to_vec(),
+        ..Outcome::default()
+    };
+    let next = driver.complete(outcome).unwrap();
+    assert_eq!(next[0].command, ["echo", "near far"]);
+}
+
 /// Nobody else can read a private file while its changed copy goes back beside it.
 #[test]
 fn hides_private_copies() {

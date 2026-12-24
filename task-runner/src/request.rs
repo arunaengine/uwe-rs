@@ -74,6 +74,7 @@ pub(crate) async fn prepare(
         request.scope = ReuseScope::None;
     }
     Ok(Prepared {
+        asked_memory: request.placement.memory_bytes,
         request,
         sources,
         step: task.step.clone(),

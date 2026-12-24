@@ -380,7 +380,6 @@ async fn outcome<B: Backend>(
     };
     prepared.request.attempt = attempt;
     prepared.live = (runner.live.as_ref()).map(|feed| feed.sink(task.id.0, attempt));
-    let asked = prepared.request.placement.memory_bytes;
     if options.right_sizing {
         let placement = &prepared.request.placement;
         prepared.request.placement =
@@ -399,7 +398,7 @@ async fn outcome<B: Backend>(
         .execute_inner(&prepared, cancel, true)
         .await
         .map_err(failed)?;
-    let lowered = !result.reused && prepared.request.placement.memory_bytes < asked;
+    let lowered = !result.reused && prepared.request.placement.memory_bytes < prepared.asked_memory;
     let killed = match result.usage.and_then(|usage| usage.oom_kills) {
         Some(kills) => kills > 0,
         // Nobody counted, as when the wrapper was killed too; then SIGKILL is the only sign.

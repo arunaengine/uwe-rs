@@ -237,7 +237,7 @@ impl Results<'_> {
             {
                 match ty.is_optional() || self.settings.simulated {
                     true => Ok(Value::None),
-                    false => Err(format!("the task did not make {path}")),
+                    false => Err(format!("the task did not make {}", inner(&path))),
                 }
             }
             (Value::Array(items), Type::Compound(CompoundType::Array(array), _)) => (items
@@ -260,7 +260,7 @@ impl Results<'_> {
                 });
                 match missing {
                     Some(path) if !self.settings.simulated => {
-                        Err(format!("the task did not make {path}"))
+                        Err(format!("the task did not make {}", inner(&path)))
                     }
                     _ => Ok(value),
                 }
@@ -277,7 +277,7 @@ impl Environment for Results<'_> {
     fn read(&mut self, file: &str) -> Result<String, Error> {
         let location = self
             .location(file)
-            .ok_or_else(|| Error::failed(format!("the task did not make {file}")))?;
+            .ok_or_else(|| Error::failed(format!("the task did not make {}", inner(file))))?;
         read_location(self.settings, &location)
     }
 
@@ -310,7 +310,7 @@ impl Environment for Results<'_> {
         }
         let location = self
             .location(file)
-            .ok_or_else(|| Error::failed(format!("the task did not make {file}")))?;
+            .ok_or_else(|| Error::failed(format!("the task did not make {}", inner(file))))?;
         size_location(self.settings, &location)
     }
 }

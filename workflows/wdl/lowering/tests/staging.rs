@@ -16,9 +16,8 @@ use workflow_graph::{
     Attempt, Driver, Executor, Files, Launch, Outcome, OutputFile, Running, execute,
 };
 
-/// Runs each task in a folder of its own, which stands for the work folder that it names, and
-/// keeps what the commands wrote to standard error. As the work folder of a container, the
-/// folder has another path once the command ended.
+/// Runs each task in a folder of its own, as an executor that mounts nothing does, and keeps
+/// what the commands wrote to standard error.
 struct Shell {
     root: PathBuf,
     errors: String,
@@ -27,31 +26,24 @@ struct Shell {
 impl Executor for Shell {
     fn run(&mut self, attempt: Attempt) -> Running {
         let task = &attempt.task;
-        let work = self.root.join(format!("{}-inside", task.id));
-        let here = |text: &str| match &task.workdir {
-            Some(place) => text.replace(&format!("{place}/"), &format!("{}/", work.display())),
-            None => text.to_owned(),
-        };
+        assert_eq!(task.workdir, None, "the executor picks the folder");
+        let work = self.root.join(task.id.to_string());
         std::fs::create_dir_all(&work).expect("makes the work folder");
         for input in &task.inputs {
             let path = work.join(&input.path);
             std::fs::create_dir_all(path.parent().expect("a parent")).expect("makes a folder");
             match &input.content {
-                Some(text) => std::fs::write(&path, here(text)).expect("writes"),
+                Some(text) => std::fs::write(&path, text).expect("writes"),
                 None => symlink(&input.source, &path).expect("a place of its own"),
             }
         }
-        let words: Vec<String> = task.command.iter().map(|word| here(word)).collect();
-        let output = Command::new(&words[0])
-            .args(&words[1..])
+        let output = Command::new(&task.command[0])
+            .args(&task.command[1..])
             .current_dir(&work)
             .output()
             .expect("runs the command");
         self.errors
             .push_str(&String::from_utf8_lossy(&output.stderr));
-        let inside = work;
-        let work = self.root.join(task.id.to_string());
-        std::fs::rename(inside, &work).expect("moves the work folder");
         let mut made = Vec::new();
         walk(&work, &work, &mut made);
         made.retain(|file| (task.outputs.iter()).any(|rule| glob_matches(rule, &file.path)));
@@ -87,8 +79,13 @@ fn walk(root: &Path, folder: &Path, found: &mut Vec<OutputFile>) {
 
 /// The outputs of the native and of the lowered run of a document, with each File as its
 /// text, or why it failed. The files lie beside the document and hold their names; `full`
-/// tells whether every task of it lowers.
-fn outputs(text: &str, full: bool, files: &[&str], inputs: Json) -> [Result<Json, String>; 2] {
+/// tells whether every task of it lowers, and `place` ends the names of the work folders.
+fn outputs(
+    text: &str,
+    (full, place): (bool, &str),
+    files: &[&str],
+    inputs: Json,
+) -> [Result<Json, String>; 2] {
     let folder = tempfile::tempdir().expect("a temporary directory");
     let root = folder.path();
     let save = |name: &str, text: String| {
@@ -122,14 +119,14 @@ fn outputs(text: &str, full: bool, files: &[&str], inputs: Json) -> [Result<Json
         ..Default::default()
     };
     let mut native = wdl_runtime::WdlDriver::new(&launch(target, job), options).expect("a driver");
-    let ended = run(&mut native, &root.join("native"));
+    let ended = run(&mut native, &root.join(format!("native{place}")));
     let native = ended.map(|()| read(native.exported().expect("outputs")));
     let settings = Settings {
         print: false,
         ..Settings::default()
     };
     let mut lowered = WirDriver::new(&launch(wir, values), settings).expect("a driver");
-    let ended = run(&mut lowered, &root.join("lowered"));
+    let ended = run(&mut lowered, &root.join(format!("lowered{place}")));
     let lowered = ended.map(|()| read(lowered.outputs().expect("outputs")));
     [native, lowered]
 }
@@ -222,8 +219,11 @@ fn indexes_lie_beside() {
     });
     let text = "a/x.bam\na/x.bam.bai\nb/x.bam\nb/x.bam.bai\na/x.bam.bai\n";
     let expected = Ok(json!({"sent_text": text, "made_text": text}));
-    let found = outputs(INDEXED, true, &files, inputs);
-    assert_eq!(found, [expected.clone(), expected]);
+    // Paths with a space stay relative, as commands do not quote them.
+    for place in ["", " here"] {
+        let found = outputs(INDEXED, (true, place), &files, inputs.clone());
+        assert_eq!(found, [expected.clone(), expected.clone()], "{place:?}");
+    }
 }
 
 #[test]
@@ -238,12 +238,14 @@ task view {
     Reads reads
     Map[String, File] more
     Pair[File, Directory] pair
+    env File fasta
   }
   File inner = "~{pair.right}/inner.txt"
   command <<<
     set -e
     cat ~{reads.bam}.bai ~{more["fasta"]}.fai
     cat "$(dirname ~{pair.left})/folder/inner.txt" ~{inner}
+    cd / && cat "$fasta"
   >>>
   output {
     File text = stdout()
@@ -262,11 +264,12 @@ task view {
         "reads": {"bam": "d/x.bam", "bai": "d/x.bam.bai"},
         "more": {"fasta": "d/r.fa", "index": "d/r.fa.fai"},
         "pair": {"left": "d/x.bam", "right": "d/folder"},
+        "fasta": "d/r.fa",
     });
-    let shown = "d/x.bam.bai\nd/r.fa.fai\nd/folder/inner.txt\nd/folder/inner.txt\n";
+    let shown = "d/x.bam.bai\nd/r.fa.fai\nd/folder/inner.txt\nd/folder/inner.txt\nd/r.fa\n";
     let expected = Ok(json!({"text": shown, "kept": "d/folder/inner.txt\n"}));
     assert_eq!(
-        outputs(text, false, &files, inputs),
+        outputs(text, (false, ""), &files, inputs),
         [expected.clone(), expected]
     );
 }
@@ -314,6 +317,6 @@ fn commands_change_folders() {
         "name": "a.txt",
     }));
     let inputs = json!({"text": "d/a.txt", "words": ["one", "two"]});
-    let found = outputs(MOVED, true, &["d/a.txt"], inputs);
+    let found = outputs(MOVED, (true, ""), &["d/a.txt"], inputs);
     assert_eq!(found, [expected.clone(), expected]);
 }

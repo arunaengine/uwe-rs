@@ -5,6 +5,14 @@
 
 use std::collections::HashMap;
 
+/// Stands for the work folder in the paths that a task sees, as each executor picks its own.
+/// The task puts the real path in its place as it starts, so its cache key stays the same.
+pub const WORK: &str = "/uwe-work";
+
+/// Sets `here` to what takes the place of `/uwe-work/` in Bash: the folder where a task starts,
+/// or nothing, for relative paths, when a command could not hold its path without quotes.
+pub const HERE: &str = "case $PWD in *[![:alnum:]._/+@%:=,-]*) here=;; *) here=$PWD/;; esac\n";
+
 /// The numbered folders of the input files of one task.
 #[derive(Default)]
 pub struct Places {

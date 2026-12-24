@@ -31,7 +31,8 @@ fail() { case " $1 " in *" $status "*) status=${1%% *};; esac; }
 place() {
   folder=.wdl/out/$1/$(printf '%06d' "$2")
   source=$(cd "$(dirname "$3")" && pwd -P)
-  [ "$source" = "$(pwd -P)" ] ||
+  source=${source#"$(pwd -P)"}
+  [ -z "$source" ] ||
     folder=$folder-$(printf '%s' "$source" | cksum | cut -d' ' -f1)
   mkdir -p "$folder" && cp -R "$3" "$folder/"
 }
@@ -57,11 +58,8 @@ printf '%s\n' "$2" | while IFS="$tab" read -r name path; do
   fi
   place "$name" "$line" "$path" || exit 1
 done || fail "$3"
+exit $status
 "#;
-
-fn runner() -> String {
-    [RUNNER, wdl_runtime::task::ENDING].concat()
-}
 
 /// The input of the task op with the command, and the one with the output paths.
 const COMMAND: &str = "command";
@@ -365,7 +363,7 @@ fn runtime(definition: &TaskDefinition, image: &str) -> Result<Built, String> {
         .collect::<Result<_, _>>()?;
     let task = wir::Task {
         image: Some(image),
-        command: vec!["bash".into(), "-c".into(), runner(), "wdl".into()]
+        command: vec!["bash".into(), "-c".into(), RUNNER.into(), "wdl".into()]
             .into_iter()
             .map(Argument::Text)
             .collect(),
@@ -383,7 +381,7 @@ fn runtime(definition: &TaskDefinition, image: &str) -> Result<Built, String> {
 mod tests {
     use std::process::Command;
 
-    use super::runner;
+    use super::RUNNER;
 
     #[test]
     fn runner_places_outputs() {
@@ -393,7 +391,7 @@ mod tests {
             "mkdir -p d && echo x > d/a.txt && echo y > 'b c.txt' && echo shown && exit 3";
         let paths = "first\td/a.txt\nlist\tb c.txt\n?list\tmissing.txt\nlist\td/\n";
         let status = Command::new("bash")
-            .args(["-c", &runner(), "wdl", command, paths, "1 0", ""])
+            .args(["-c", RUNNER, "wdl", command, paths, "1 0", ""])
             .current_dir(work)
             .status()
             .expect("bash runs");
@@ -402,8 +400,7 @@ mod tests {
         assert_eq!(read(".wdl/stdout").as_deref(), Some("shown\n"));
         // The checksum of the folder `d`, so that files from it stay together.
         let sum = Command::new("bash")
-            .args(["-c", "printf '%s' \"$(pwd -P)/d\" | cksum | cut -d' ' -f1"])
-            .current_dir(work)
+            .args(["-c", "printf '%s' /d | cksum | cut -d' ' -f1"])
             .output()
             .expect("bash runs");
         let sum = String::from_utf8_lossy(&sum.stdout).trim().to_owned();
@@ -421,12 +418,28 @@ mod tests {
     }
 
     #[test]
+    fn runner_keeps_links() {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let work = folder.path().canonicalize().expect("a folder");
+        let (staged, source) = (work.join("inputs/0/r.fa"), work.join("refs/r.fa"));
+        std::fs::create_dir_all(work.join("inputs/0")).expect("makes a folder");
+        std::os::unix::fs::symlink(&source, &staged).expect("links");
+        let status = Command::new("bash")
+            .args(["-c", RUNNER, "wdl", "true", "", "1 0", ""])
+            .current_dir(&work)
+            .status()
+            .expect("bash runs");
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(std::fs::read_link(&staged).expect("a link"), source);
+    }
+
+    #[test]
     fn missing_files_fail() {
         let folder = tempfile::tempdir().expect("a temporary directory");
         let run = |command: &str| {
             let paths = "files\ta.txt\nfiles\tb.txt\n";
             let status = Command::new("bash")
-                .args(["-c", &runner(), "wdl", command, paths, "7 0 3", ""])
+                .args(["-c", RUNNER, "wdl", command, paths, "7 0 3", ""])
                 .current_dir(folder.path())
                 .status()
                 .expect("bash runs");
@@ -452,7 +465,7 @@ mod tests {
         let status = Command::new("bash")
             .args([
                 "-c",
-                &runner(),
+                RUNNER,
                 "wdl",
                 command,
                 "copy\tout/a.txt\n",

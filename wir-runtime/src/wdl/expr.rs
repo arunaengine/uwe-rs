@@ -13,10 +13,8 @@ use wdl_ast::v1::{BoundDecl, CommandSection, WorkflowStatement};
 use wdl_ast::{AstToken, Diagnostic, Severity, Span};
 use wdl_runtime::Value;
 use wdl_runtime::expression::{self, Environment};
-use wdl_runtime::places::Places;
+use wdl_runtime::places::{Places, WORK};
 use wir::{Document, KeyType, Op, Type, TypeDef, resolve};
-
-use crate::task::WORKDIR;
 
 /// The WDL version that code is parsed as when its op names no WDL source.
 const VERSION: &str = "1.2";
@@ -39,7 +37,7 @@ pub fn evaluate(
     };
     let mut places = super::source(document, op).map(|_| Places::default());
     if places.is_some() {
-        scope.root = format!("{WORKDIR}/");
+        scope.root = format!("{WORK}/");
     }
     for port in &op.inputs {
         let json = bound.get(&port.name).unwrap_or(&Json::Null);
@@ -121,8 +119,8 @@ struct Scope {
     files: HashMap<String, Json>,
     /// In a command section, the files that the write functions gave, by path.
     written: Option<Vec<(String, String)>>,
-    /// What starts the paths of files in a command section from a WDL source: its working
-    /// folder, so that the command finds them in any folder.
+    /// What starts the paths of files in a command section from a WDL source: the mark of its
+    /// working folder, so that the command finds them in any folder.
     root: String,
 }
 

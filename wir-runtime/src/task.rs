@@ -9,7 +9,7 @@ use cwl_runtime::JavaScriptSettings;
 use cwl_runtime::files::Access;
 
 use serde_json::{Map, Value as Json, json};
-use wdl_runtime::places::Places;
+use wdl_runtime::places::{HERE, Places, WORK};
 use wir::{Argument, CaptureRule, Content, FileName, Op, Port, Type, TypeDef, resolve};
 use workflow_graph::simulator::glob_matches;
 use workflow_graph::{
@@ -62,6 +62,12 @@ pub fn build(
         }
     }
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
+    // As WDL names no work folder, its tasks run where each executor puts their files.
+    let own = match &places {
+        Some(_) => spec.workdir.clone(),
+        None => Some(workdir.to_owned()),
+    };
+    let wdl = places.is_some();
     let mut staging = Staging {
         places,
         ..Staging::default()
@@ -303,6 +309,10 @@ pub fn build(
             (words, script)
         }
     };
+    let command = match wdl && command.iter().any(|word| word.contains(WORK)) {
+        true => resolved(command),
+        false => command,
+    };
     let attributes = &op.attributes;
     let wanted = attributes.resources.clone().unwrap_or_default();
     let limits = spec.limits.as_ref().and_then(|name| bound.get(name));
@@ -318,7 +328,7 @@ pub fn build(
         image: spec.image.clone(),
         command,
         script,
-        workdir: Some(workdir.to_owned()),
+        workdir: own,
         inputs: staging.inputs,
         outputs,
         resources: Resources {
@@ -352,6 +362,25 @@ pub fn build(
         replaces_entrypoint: spec.replaces_entrypoint,
         ..Task::default()
     })
+}
+
+/// The command of a WDL task that first puts its work folder in the words that name it. A Bash
+/// script does so itself, as no program starts with a word of more than 128 KiB.
+fn resolved(mut command: Vec<String>) -> Vec<String> {
+    let start = format!(
+        "{HERE}words=()\nfor word; do words+=(\"${{word//\\/uwe-work\\//$here}}\"); done\n"
+    );
+    if let [shell, flag, script, ..] = command.as_mut_slice()
+        && (shell.as_str(), flag.as_str()) == ("bash", "-c")
+        && !script.contains(WORK)
+    {
+        *script = format!("{start}set -- \"${{words[@]}}\"\n{script}");
+        return command;
+    }
+    let script = format!("{start}exec \"${{words[@]}}\"\n");
+    let mut words = vec!["bash".into(), "-c".into(), script, "uwe".into()];
+    words.append(&mut command);
+    words
 }
 
 /// What a task gave back: its outcome, how to read its files, its input values and staged
@@ -1463,6 +1492,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn words_name_folder() {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path().canonicalize().expect("a folder");
+        let script = "printf '%s|' \"$0\" \"$@\"";
+        for (command, shown) in [
+            (["bash", "-c", script, "wdl", "in /uwe-work/a"], "wdl|in "),
+            (["printf", "%s|", "wdl", "", "in /uwe-work/a"], "wdl||in "),
+        ] {
+            let words = super::resolved(command.map(str::to_owned).to_vec());
+            let output = std::process::Command::new(&words[0])
+                .args(&words[1..])
+                .current_dir(&root)
+                .output()
+                .expect("bash runs");
+            let expected = format!("{shown}{}/a|", root.display());
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
+    }
 
     #[test]
     fn binds_prefixed_values() {

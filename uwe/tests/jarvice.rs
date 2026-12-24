@@ -35,10 +35,15 @@ const IMAGE: &str =
 fn run(folder: &Path, config: &str, settings: &str, options: &[&str]) -> (i32, String) {
     std::fs::write(folder.join("main.nf"), SCRIPT).expect("writes the script");
     std::fs::write(folder.join("nextflow.config"), config).expect("writes the config");
+    launch(folder, "main.nf", settings, options)
+}
+
+/// Runs `uwe run` with `target` and `options` in `folder`, whose `uwe.toml` is `settings`.
+fn launch(folder: &Path, target: &str, settings: &str, options: &[&str]) -> (i32, String) {
     let file = folder.join("uwe.toml");
     std::fs::write(&file, settings).expect("writes the settings");
     let output = common::command()
-        .args(["run", "main.nf", "-uwe-config"])
+        .args(["run", target, "-uwe-config"])
         .arg(&file)
         .args(options)
         .current_dir(folder)
@@ -104,7 +109,7 @@ fn runs_jarvice_pipelines() {
 /// the job script fetches the uwe binary with its SHA-256, and no vault is needed.
 #[test]
 fn runs_staged_jobs() {
-    let folder = tempfile::tempdir().expect("a folder");
+    let folder = tempfile::tempdir_in("/tmp").expect("a folder");
     let fake = FakeJarvice::start();
     // The test binary is linked dynamically, so uwe would not upload it; the jobs fetch it.
     let binary = std::fs::read(common::BINARY).expect("reads the binary");
@@ -128,6 +133,21 @@ fn runs_staged_jobs() {
     let submitted = fake.requests("POST /jarvice/batch");
     assert_eq!(submitted.len(), 2, "{output}");
     assert!(submitted[0].body.get("vault").is_none());
+    std::fs::write(folder.path().join("input.txt"), "hello\n").expect("writes the input");
+    let document = common::named_folder(folder.path());
+    std::fs::write(folder.path().join("a.wir.yaml"), document).expect("writes the document");
+    let options = ["-executor", "jarvice", "--text", "input.txt"];
+    let (code, output) = launch(folder.path(), "a.wir.yaml", &settings, &options);
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(common::printed_file(&output, "shown"), "noted\nhello\n");
+    // JARVICE runs each job as a user of its own, who may not write outside `/tmp`.
+    let other = tempfile::tempdir_in("/var/tmp").expect("a folder");
+    let document = common::named_folder(other.path());
+    std::fs::write(folder.path().join("a.wir.yaml"), document).expect("writes the document");
+    let (code, output) = launch(folder.path(), "a.wir.yaml", &settings, &options);
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("may not create /var/tmp/"), "{output}");
+    assert_eq!(fake.requests("POST /jarvice/batch").len(), 3, "{output}");
 }
 
 /// `-resume` takes the tasks of an earlier run, so the second run submits no job.

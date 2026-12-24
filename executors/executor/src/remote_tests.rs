@@ -195,6 +195,86 @@ async fn cleans_attempts() {
     assert!(stage.objects.has_content(&input).await.unwrap());
 }
 
+/// A helper in the container of the task places an absolute input at its path, also for a task
+/// that names no work folder.
+#[tokio::test]
+async fn places_absolute_inputs() {
+    let (folder, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let stage = RemoteStage {
+        objects: Store::local(folder.path()).unwrap(),
+        expiry: Duration::from_secs(60),
+        max_outputs: 8,
+        credentials: false,
+        cleanup: false,
+        multipart: None,
+    };
+    let source = folder.path().join("in.txt");
+    std::fs::write(&source, "input").unwrap();
+    let text = |path: PathBuf| path.to_string_lossy().into_owned();
+    let given = image.path().join("data/in.txt");
+    let staging = Staging {
+        inputs: vec![Staged {
+            path: text(given.clone()),
+            source,
+            ..Staged::default()
+        }],
+        ..Staging::default()
+    };
+    let job = Job {
+        name: "within-1",
+        spec: &spec(),
+        staging: &staging,
+        placement: &Placement::default(),
+    };
+    let root = image.path().join("attempt");
+    let planned = stage.plan_discovery(job, &root, &[], &[], RECORDS, false, None, true);
+    let arguments = [
+        "in".into(),
+        text(root.clone()),
+        planned.await.unwrap().location,
+    ];
+    tokio::task::spawn_blocking(move || crate::helper::main(&arguments).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(given).unwrap(), b"input");
+    assert!(root.join(WORK).is_dir());
+}
+
+/// The plan of a task that gets no inputs leaves its work folder out, as the image has it and
+/// an older helper on a node does not know the field.
+#[tokio::test]
+async fn leaves_image_folders() {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = RemoteStage {
+        objects: Store::local(folder.path()).unwrap(),
+        expiry: Duration::from_secs(60),
+        max_outputs: 8,
+        credentials: false,
+        cleanup: false,
+        multipart: None,
+    };
+    let mut spec = spec();
+    spec.workdir = Some("/app".into());
+    let inputs = [Vec::new(), vec!["made".to_owned()]];
+    for (directories, work) in inputs.into_iter().zip([None, Some("/app")]) {
+        let staging = Staging {
+            directories,
+            ..Staging::default()
+        };
+        let job = Job {
+            name: "image-1",
+            spec: &spec,
+            staging: &staging,
+            placement: &Placement::default(),
+        };
+        let root = Path::new("/tmp/uwe/image-1");
+        let planned = stage.plan_discovery(job, root, &[], &[], RECORDS, false, None, true);
+        let text = std::fs::read(folder.path().join(planned.await.unwrap().plan)).unwrap();
+        let plan: crate::helper::Plan = serde_json::from_slice(&text).unwrap();
+        assert_eq!(plan.work.as_deref(), work);
+    }
+}
+
 /// A binary for the jobs in the folder `folder`.
 fn binary(folder: &Path, bytes: &[u8]) -> Binary {
     let file = folder.join("uwe");

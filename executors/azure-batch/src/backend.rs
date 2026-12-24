@@ -25,7 +25,7 @@ use crate::client::Client;
 use crate::jobs::Jobs;
 use crate::outcome::{Ended, api, finish, machine};
 use crate::pool::{Health, Pool};
-use crate::settings::Settings;
+use crate::settings::{AUTO, Settings};
 use crate::task::{Download, Shape};
 
 /// Where the plan and the helper land in the working folder of a task.
@@ -128,6 +128,13 @@ impl Backend for AzureBackend {
         }
         let mut spec = job.spec.clone();
         admit(job, &spec)?;
+        let queue = job.placement.queue.as_deref();
+        let pool = queue.or(self.settings.pool.as_deref()).unwrap_or(AUTO);
+        if self.settings.pool_settings(pool).run_as.is_none() {
+            let message = "Azure Batch runs a task as a user of its own, who may not create {}; \
+                           run_as of the pool can name a user with admin rights";
+            executor::batch::confine(job, message, executor::batch::foreign)?;
+        }
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if spec.arguments.is_empty() {
             // The container keeps the entrypoint of its image around the command line.
@@ -169,13 +176,9 @@ fn admit(job: Job<'_>, spec: &TaskSpec) -> Result<(), ExecutorError> {
         return refuse("Azure Batch runs only tasks of one container");
     }
     if spec.run_as.is_some() {
-        return refuse("Azure Batch runs a task as a user of its pool; set run_as of the pool");
-    }
-    let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-        .chain(&job.staging.directories)
-        .any(|path| path.starts_with('/'));
-    if absolute {
-        return refuse("Azure Batch cannot place inputs at absolute paths in the container");
+        return refuse(
+            "Azure Batch runs a task as a user of its pool, not as the user of its image",
+        );
     }
     Ok(())
 }
@@ -226,7 +229,7 @@ impl AzureBackend {
         let discovery = executor::helper::Discovery::of(spec, job.staging);
         let extra = [("control/wrapper.sh", script)];
         let planned = (self.stage)
-            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery)
+            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery, true)
             .await?;
         *staged = Some((planned.prefix.clone(), planned.plan.clone()));
         let mut downloads = vec![Download {

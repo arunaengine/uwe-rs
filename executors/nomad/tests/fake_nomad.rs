@@ -296,15 +296,20 @@ async fn runs_staged_jobs() {
     let backend = backend(folder.path(), settings, true);
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let spec = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut spec = spec(&script);
+    spec.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let finished = run(
         &backend,
         "run-UPPER-1-1",
@@ -316,7 +321,7 @@ async fn runs_staged_jobs() {
     .expect("the job ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     let body = fake.requests("POST /v1/jobs")[0].json();
     let task = &body["Job"]["TaskGroups"][0]["Tasks"][0];
     let artifact = &task["Artifacts"][0];
@@ -328,6 +333,120 @@ async fn runs_staged_jobs() {
     assert!(task.get("User").is_none(), "{task}");
     let id = &fake.jobs()[0];
     assert!(fake.purged(id), "cleanup always purges the job");
+}
+
+/// A task that runs as Kubernetes runs it takes the user of its image, and no other one.
+#[tokio::test]
+async fn keeps_image_users() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeNomad::start(&folder.path().join("fake"));
+    let settings = Settings {
+        task_folder: folder.path().join("node").to_string_lossy().into_owned(),
+        helper: Some(Helper::Path(
+            helper(folder.path()).to_string_lossy().into_owned(),
+        )),
+        ..settings(&fake)
+    };
+    let backend = backend(folder.path(), settings, true);
+    let mut spec = spec("echo hello > out.txt");
+    (spec.replaces_entrypoint, spec.workdir) = (true, Some("/tmp".into()));
+    spec.outputs[0].pattern = format!("{}/out.txt", folder.path().display());
+    spec.arguments[2] = format!("pwd > '{}'", spec.outputs[0].pattern);
+    spec.run_as = Some(task_model::RunAs::default());
+    let empty = Staging::default();
+    let finished = run(
+        &backend,
+        "run-IMAGE-1-1",
+        &spec,
+        &Placement::default(),
+        &empty,
+    )
+    .await
+    .expect("ends");
+    let output = std::fs::read_to_string(finished.local_path(&spec.outputs[0].pattern));
+    assert_eq!(
+        output.expect("the output"),
+        "/tmp\n",
+        "it starts in its folder"
+    );
+    spec.run_as = Some(task_model::RunAs {
+        user: Some(5),
+        group: None,
+    });
+    let refused = run(
+        &backend,
+        "run-IMAGE-2-1",
+        &spec,
+        &Placement::default(),
+        &empty,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(ExecutorError::Unsupported(_))),
+        "{refused:?}"
+    );
+}
+
+/// A volume of the settings outlives a job, so a task whose files would stay there is refused
+/// before it starts; one that only works there runs.
+#[tokio::test]
+async fn spares_shared_volumes() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeNomad::start(&folder.path().join("fake"));
+    let shared = folder.path().join("shared");
+    std::fs::create_dir(&shared).expect("makes the folder");
+    let place = shared.to_string_lossy().into_owned();
+    let volume = nomad_executor::Volume {
+        kind: "host".into(),
+        name: "shared".into(),
+        path: place.clone(),
+        read_only: false,
+    };
+    let settings = Settings {
+        task_folder: folder.path().join("node").to_string_lossy().into_owned(),
+        helper: Some(Helper::Path(
+            helper(folder.path()).to_string_lossy().into_owned(),
+        )),
+        volumes: vec![volume],
+        ..settings(&fake)
+    };
+    let backend = backend(folder.path(), settings, true);
+    let source = folder.path().join("in.txt");
+    std::fs::write(&source, "hello\n").expect("writes the input");
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    for (name, path, runs) in [
+        ("run-A-1-1", Some("in.txt".to_owned()), false),
+        ("run-B-1-1", Some(format!("{place}/deep/in.txt")), false),
+        ("run-C-1-1", None, true),
+    ] {
+        let mut spec = spec(&format!("pwd > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = Some(place.clone());
+        let staging = Staging {
+            inputs: path
+                .map(|path| Staged {
+                    path,
+                    source: source.clone(),
+                    ..Staged::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Staging::default()
+        };
+        let ended = run(&backend, name, &spec, &Placement::default(), &staging).await;
+        let left = std::fs::read_dir(&shared).expect("lists").count();
+        assert_eq!((ended.is_ok(), left), (runs, 0), "{name}: {ended:?}");
+        if let Err(error) = ended {
+            assert!(
+                error.to_string().contains("a volume of the settings"),
+                "{error}"
+            );
+        }
+    }
 }
 
 /// A cancelled task stops its job, which ends its command.

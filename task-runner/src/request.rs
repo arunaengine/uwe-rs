@@ -20,6 +20,8 @@ use crate::{Runner, RunnerError};
 const STEP_LENGTH: usize = 100;
 /// Separates results made without network access from otherwise identical online results.
 const OFFLINE_NAMESPACE: &str = "network-denied";
+/// Separates results that hold every file of a written volume from those that may not.
+const VOLUME_NAMESPACE: &str = "whole-volumes";
 
 impl<B: Backend> Runner<B> {
     /// The request of a task whose image is `image`, pinned to a digest where possible, for
@@ -137,12 +139,19 @@ pub fn request(
             service: container.service,
         })
         .collect();
+    // Results of an older wrapper may lack files of a volume that the task may write.
+    let written = task.inputs.iter().any(|input| {
+        let back = format!("{}/", input.path.trim_end_matches('/'));
+        let volume = input.directory && input.writable == Writable::Copy;
+        volume && back.starts_with('/') && task.outputs.contains(&back)
+    });
+    let network = match task.network {
+        Network::Denied => OFFLINE_NAMESPACE,
+        Network::Allowed | Network::Unstated => "",
+    };
     let spec = TaskSpec {
         format: FORMAT,
-        namespace: match task.network {
-            Network::Denied => OFFLINE_NAMESPACE.to_owned(),
-            Network::Allowed | Network::Unstated => String::new(),
-        },
+        namespace: format!("{network}{}", if written { VOLUME_NAMESPACE } else { "" }),
         image,
         arguments: task.command.clone(),
         workdir: task.workdir.clone(),
@@ -193,6 +202,7 @@ pub fn request(
             queue: resources.queue.clone(),
             labels: resources.labels.clone(),
             options: resources.options.clone(),
+            mounts: task.mounts.clone(),
             ..Placement::default()
         },
     }
@@ -317,6 +327,41 @@ mod tests {
         };
         let resumed = request(&resumed, Some("image@sha256:ab".into()), Vec::new(), None);
         assert_eq!(resumed.scope, ReuseScope::Lineage, "never shared");
+    }
+
+    /// Older results of a volume that a task may write can lack its files, so only such a task
+    /// has another key than before.
+    #[test]
+    fn separates_written_volumes() {
+        let task = |path: &str, output: &str, writable| Task {
+            command: vec!["true".into()],
+            inputs: vec![workflow_graph::Input {
+                path: path.into(),
+                source: "/store/volume".into(),
+                directory: true,
+                writable,
+                ..workflow_graph::Input::default()
+            }],
+            outputs: vec![output.into()],
+            ..Task::default()
+        };
+        let namespace = |task: &Task| {
+            let request = request(task, Some("image@sha256:ab".into()), Vec::new(), None);
+            request.spec.namespace
+        };
+        assert!(!namespace(&task("/data", "/data/", Writable::Copy)).is_empty());
+        for (path, output, writable) in [
+            ("/data", "/data/", Writable::No),
+            ("/data", "/data/out.txt", Writable::Copy),
+            ("/data", "/other/", Writable::Copy),
+            ("data", "data/", Writable::Copy),
+        ] {
+            assert_eq!(
+                namespace(&task(path, output, writable)),
+                "",
+                "{path}, {output}"
+            );
+        }
     }
 
     #[test]

@@ -204,15 +204,20 @@ async fn runs_staged_jobs() {
     let backend = backend(folder.path(), &fake);
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let spec = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut spec = spec(&script);
+    spec.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let placement = placement();
     let job = Job {
         name: "run-ALIGN-1-1",
@@ -226,7 +231,7 @@ async fn runs_staged_jobs() {
         .expect("the job ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     let tokens = fake.requests("POST /token");
     assert_eq!(tokens.len(), 1, "one token serves all calls");
     let form = String::from_utf8_lossy(&tokens[0].body).into_owned();
@@ -287,6 +292,53 @@ async fn runs_staged_jobs() {
             .join("staging/attempts")
             .read_dir()
             .is_ok_and(|mut entries| entries.next().is_some())
+    );
+}
+
+/// A task that runs as Kubernetes runs it takes the user of its image, and no other one.
+#[tokio::test]
+async fn keeps_image_users() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeGoogle::start(&folder.path().join("fake"));
+    let backend = backend(folder.path(), &fake);
+    let mut spec = spec("echo hello > out.txt");
+    (spec.replaces_entrypoint, spec.workdir) = (true, Some("/tmp".into()));
+    spec.outputs[0].pattern = format!("{}/out.txt", folder.path().display());
+    spec.arguments[2] = format!("pwd > '{}'", spec.outputs[0].pattern);
+    spec.run_as = Some(task_model::RunAs::default());
+    let (empty, placement) = (Staging::default(), placement());
+    let job = Job {
+        name: "run-IMAGE-1-1",
+        spec: &spec,
+        staging: &empty,
+        placement: &placement,
+    };
+    let finished = backend
+        .run(job, &CancellationToken::new())
+        .await
+        .expect("ends");
+    let output = std::fs::read_to_string(finished.local_path(&spec.outputs[0].pattern));
+    assert_eq!(
+        output.expect("the output"),
+        "/tmp\n",
+        "it starts in its folder"
+    );
+    let other = TaskSpec {
+        run_as: Some(task_model::RunAs {
+            user: Some(5),
+            group: None,
+        }),
+        ..spec.clone()
+    };
+    let job = Job {
+        name: "run-IMAGE-2-1",
+        spec: &other,
+        ..job
+    };
+    let refused = backend.run(job, &CancellationToken::new()).await;
+    assert!(
+        matches!(refused, Err(ExecutorError::Unsupported(_))),
+        "{refused:?}"
     );
 }
 

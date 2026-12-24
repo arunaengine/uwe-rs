@@ -65,6 +65,10 @@ pub struct Placement {
     /// Nextflow's `pod` and `nomadOptions`; each executor reads its own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, serde_json::Value>,
+    /// Where volumes lie in the container, also those that come as single files, for a backend
+    /// that cannot mount them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

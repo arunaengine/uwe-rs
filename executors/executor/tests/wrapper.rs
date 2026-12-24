@@ -419,3 +419,191 @@ fn continues_killed_dependencies() {
     assert_eq!(codes, [Some(1), Some(137)]);
     assert!(!work.join("ran.txt").exists());
 }
+
+/// Runs the wrapper of `spec` in `root` with an outbox and gives what it recorded.
+fn collected(root: &Path, spec: &TaskSpec) -> (String, String) {
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let work = spec.workdir.clone().unwrap_or_else(|| at("attempt/work"));
+    let folders = Folders {
+        owner: "",
+        work: &work,
+        control: &at("attempt/control"),
+        home: &at("attempt/home"),
+        outbox: &at("attempt/outbox"),
+    };
+    let text = wrapper(spec, &folders);
+    let status = Command::new("bash").arg("-c").arg(text).status();
+    assert!(status.expect("runs bash").success());
+    let control = root.join("attempt/control");
+    (read(&control.join("exit")), read(&control.join("manifest")))
+}
+
+/// A folder output keeps all its files when a file of it is an output of its own, at an
+/// absolute path as in the work folder, also beside a link that leads nowhere.
+#[test]
+fn merges_folder_outputs() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let data = root.path().join("data").to_string_lossy().into_owned();
+    let file = format!("{data}/result.txt");
+    let mut spec = spec(&[&file, &data, "made/result.txt", "made"]);
+    let script = "for folder in \"$0\" made; do\n    mkdir -p \"$folder/deep\"\n    \
+                  echo result > \"$folder/result.txt\"\n    echo keep > \"$folder/deep/.keep\"\n    \
+                  ln -s gone \"$folder/nowhere\"\n    ln -s . \"$folder/self\"\n    \
+                  ln -s ../deep \"$folder/deep/around\"\ndone\n";
+    spec.arguments = ["bash", "-ec", script, &data].map(str::to_owned).to_vec();
+    let (exit, manifest) = collected(root.path(), &spec);
+    assert_eq!(exit, "0\n");
+    let expected = format!("file {file}\ndirectory {data}\nfile made/result.txt\ndirectory made\n");
+    assert_eq!(manifest, expected);
+    for place in [format!("control/root{data}"), "outbox/made".into()] {
+        let place = root.path().join("attempt").join(place);
+        assert_eq!(read(&place.join("result.txt")), "result\n");
+        assert_eq!(
+            read(&place.join("deep/.keep")),
+            "keep\n",
+            "{}",
+            place.display()
+        );
+    }
+}
+
+/// The name of an output may start with a dash.
+#[test]
+fn copies_dashed_outputs() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut spec = spec(&["-folder", "-file", "-deep/a"]);
+    let script = "mkdir ./-folder; echo a > ./-folder/-a; ln -s gone ./-folder/-none; echo b > ./-file; mkdir ./-deep; echo c > ./-deep/a";
+    spec.arguments = ["bash", "-ec", script].map(str::to_owned).to_vec();
+    let (exit, manifest) = collected(root.path(), &spec);
+    assert_eq!(
+        (exit.as_str(), manifest.as_str()),
+        ("0\n", "directory -folder\nfile -file\nfile -deep/a\n")
+    );
+    let outbox = root.path().join("attempt/outbox");
+    assert_eq!(read(&outbox.join("-folder/-a")), "a\n");
+    assert_eq!(read(&outbox.join("-file")), "b\n");
+}
+
+/// A task whose output cannot be copied fails and says so, as its files would count as removed.
+#[test]
+fn fails_lost_outputs() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let data = root.path().join("data");
+    std::fs::create_dir(&data).expect("makes the folder");
+    std::fs::write(data.join("keep.txt"), "keep\n").expect("writes a file");
+    let mut spec = spec(&[&data.to_string_lossy()]);
+    spec.arguments = vec!["true".into()];
+    // A folder in the place of the file stops the copy for every user.
+    let copy = format!("attempt/control/root{}/keep.txt", data.display());
+    std::fs::create_dir_all(root.path().join(copy)).expect("makes a folder");
+    let (exit, _) = collected(root.path(), &spec);
+    assert_ne!(exit, "0\n");
+    let said = read(&root.path().join("attempt/control/stderr"));
+    let expected = format!("cannot copy the output {}", data.display());
+    assert!(said.contains(&expected), "{said}");
+    // A link to a file that is there counts like the file.
+    std::os::unix::fs::symlink("keep.txt", data.join("link.txt")).expect("links");
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let copy = format!("attempt/control/root{}/link.txt", data.display());
+    std::fs::create_dir_all(folder.path().join(copy)).expect("makes a folder");
+    assert_ne!(collected(folder.path(), &spec).0, "0\n", "the lost link");
+    // Neither can a folder that holds the folder of the attempt.
+    spec.outputs[0].pattern = root.path().to_string_lossy().into_owned();
+    assert_ne!(collected(root.path(), &spec).0, "0\n");
+}
+
+/// A work folder like `/tmp` may hold the folder of the attempt, which no pattern collects.
+#[test]
+fn leaves_attempt_folder() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    for (name, pattern, expected) in [
+        ("one", "*", "directory made\nfile made.txt\n"),
+        (
+            "all",
+            "**",
+            "directory made\nfile made.txt\nfile made/a.txt\n",
+        ),
+    ] {
+        let folder = root.path().join(name);
+        let mut spec = spec(&[pattern]);
+        spec.workdir = Some(folder.to_string_lossy().into_owned());
+        let script = "mkdir made; echo a > made/a.txt; echo b > made.txt; mkdir attempt.uwe";
+        spec.arguments = ["bash", "-ec", script].map(str::to_owned).to_vec();
+        std::fs::create_dir_all(folder.join("attempt/control")).expect("makes the folders");
+        std::fs::write(folder.join("attempt/plan.json"), "signed").expect("writes the plan");
+        let (exit, manifest) = collected(&folder, &spec);
+        assert_eq!((exit.as_str(), manifest.as_str()), ("0\n", expected));
+    }
+}
+
+/// The plan in the folder of the attempt has signed addresses, so no way to write a work folder
+/// or a pattern collects it.
+#[test]
+fn hides_signed_plan() {
+    let mut leaked = Vec::new();
+    for (work, base, pattern) in [
+        ("tmp/", "", "**/*.json"),
+        ("/tmp/.", "", "**/*.json"),
+        ("alias", "", "**/*.json"),
+        ("tmp", "tmp/", "**/*.json"),
+        ("tmp", "tmp//./", "**/*.json"),
+        ("tmp", "alias/", "**/*.json"),
+        ("tmp", "tmp/", "attempt/plan.json"),
+        ("tmp", "tmp/", "*/plan.json"),
+        ("other", "tmp/", "**/*.json"),
+        ("tmp/attempt/work", "tmp/", "**/*.json"),
+    ] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let at = |name: &str| format!("{}/{name}", root.path().display());
+        std::os::unix::fs::symlink("tmp", root.path().join("alias")).expect("links");
+        let folder = root.path().join("tmp");
+        std::fs::create_dir_all(folder.join("attempt/control")).expect("makes the folders");
+        std::fs::write(folder.join("attempt/plan.json"), "signed").expect("writes the plan");
+        std::fs::create_dir_all(folder.join("sub")).expect("makes a folder");
+        std::fs::write(folder.join("sub/made.json"), "made").expect("writes an output");
+        let pattern = match base {
+            "" => pattern.to_owned(),
+            base => format!("{}{pattern}", at(base)),
+        };
+        let mut spec = spec(&[&pattern]);
+        spec.workdir = Some(at(work));
+        spec.arguments = vec!["true".into()];
+        let (exit, manifest) = collected(&folder, &spec);
+        let found = pattern.contains("**") == manifest.contains("sub/made.json");
+        if exit != "0\n" || manifest.contains("plan.json") || !found {
+            leaked.push(format!("{work}, {pattern}: {exit}{manifest}"));
+        }
+    }
+    assert!(leaked.is_empty(), "{}", leaked.join("\n"));
+}
+
+/// Next to a helper that runs as the user of the task, the modes in a named work folder, which
+/// may be a shared volume, stay as they are.
+#[test]
+fn keeps_foreign_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    for (within, mode) in [(true, 0o600), (false, 0o666)] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let at = |name: &str| format!("{}/{name}", root.path().display());
+        std::fs::create_dir(root.path().join("shared")).expect("makes the folder");
+        let theirs = root.path().join("shared/theirs");
+        std::fs::write(&theirs, "theirs").expect("writes a file");
+        std::fs::set_permissions(&theirs, PermissionsExt::from_mode(0o600)).expect("a mode");
+        let folders = Folders {
+            owner: "",
+            work: &at("shared"),
+            control: &at("attempt/control"),
+            home: &at("attempt/home"),
+            outbox: &at("attempt/outbox"),
+        };
+        let mut spec = spec(&[]);
+        spec.arguments = vec!["true".into()];
+        let file = root.path().join("wrapper.sh");
+        std::fs::write(&file, wrapper(&spec, &folders)).expect("writes the wrapper");
+        let mut command = Command::new("sh");
+        command.arg(&file).args(within.then_some("within"));
+        assert!(command.status().expect("runs sh").success());
+        let found = std::fs::metadata(&theirs).expect("the file").permissions();
+        assert_eq!(found.mode() & 0o777, mode, "within: {within}");
+    }
+}

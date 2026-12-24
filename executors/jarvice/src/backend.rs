@@ -197,13 +197,13 @@ impl JarviceBackend {
             return refuse("the JARVICE executor runs only tasks of one container");
         }
         if spec.run_as.is_some() {
-            return refuse("the JARVICE executor runs a task as the user of its job");
+            return refuse(
+                "JARVICE runs a task as the user of its job, not as the user of its image",
+            );
         }
-        let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-            .chain(&job.staging.directories)
-            .any(|path| path.starts_with('/'));
-        if absolute && self.stage.is_some() {
-            return refuse("JARVICE object-store staging cannot place inputs at absolute paths");
+        if self.stage.is_some() {
+            let message = "JARVICE runs a task as a user of its own, who may not create {}";
+            executor::batch::confine(job, message, executor::batch::foreign)?;
         }
         Ok(())
     }
@@ -323,7 +323,7 @@ impl JarviceBackend {
         let discovery = executor::helper::Discovery::of(spec, job.staging);
         let extra = [("control/wrapper.sh", script)];
         let planned = stage
-            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery)
+            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery, true)
             .await?;
         *staged = Some((planned.prefix.clone(), planned.plan.clone()));
         let download = match (&self.settings.helper, &self.upload) {

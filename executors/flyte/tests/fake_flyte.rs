@@ -138,21 +138,26 @@ async fn runs_flyte_tasks() {
     let backend = backend(folder.path(), &fake, None);
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let upper = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut upper = spec(&script);
+    upper.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let finished = run(&backend, "run-UPPER-1-1", &upper, &staging)
         .await
         .expect("the run ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     let created = fake.requests("/flyteidl2.workflow.RunService/CreateRun");
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].token, "Bearer token-1");
@@ -184,6 +189,38 @@ async fn runs_flyte_tasks() {
         fake.requests("/oauth2/token").len(),
         2,
         "a refused token is renewed"
+    );
+}
+
+/// A task that runs as Kubernetes runs it takes the user of its image, and no other one.
+#[tokio::test]
+async fn keeps_image_users() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeFlyte::start(&folder.path().join("fake"));
+    let backend = backend(folder.path(), &fake, None);
+    let mut spec = spec("echo hello > out.txt");
+    (spec.replaces_entrypoint, spec.workdir) = (true, Some("/tmp".into()));
+    spec.outputs[0].pattern = format!("{}/out.txt", folder.path().display());
+    spec.arguments[2] = format!("pwd > '{}'", spec.outputs[0].pattern);
+    spec.run_as = Some(task_model::RunAs::default());
+    let empty = Staging::default();
+    let finished = run(&backend, "run-IMAGE-1-1", &spec, &empty)
+        .await
+        .expect("ends");
+    let output = std::fs::read_to_string(finished.local_path(&spec.outputs[0].pattern));
+    assert_eq!(
+        output.expect("the output"),
+        "/tmp\n",
+        "it starts in its folder"
+    );
+    spec.run_as = Some(task_model::RunAs {
+        user: Some(5),
+        group: None,
+    });
+    let refused = run(&backend, "run-IMAGE-2-1", &spec, &empty).await;
+    assert!(
+        matches!(refused, Err(ExecutorError::Unsupported(_))),
+        "{refused:?}"
     );
 }
 

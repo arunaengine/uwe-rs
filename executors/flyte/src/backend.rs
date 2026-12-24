@@ -126,6 +126,7 @@ impl Backend for FlyteBackend {
         }
         let mut spec = job.spec.clone();
         admit(job, &spec)?;
+        executor::batch::admit("Flyte", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if spec.arguments.is_empty() {
             // Flyte runs the entrypoint of the image around the arguments of the container.
@@ -160,15 +161,6 @@ fn admit(job: Job<'_>, spec: &TaskSpec) -> Result<(), ExecutorError> {
     if !spec.containers.is_empty() {
         return refuse("the Flyte executor runs only tasks of one container");
     }
-    if spec.run_as.is_some() {
-        return refuse("Flyte runs a task as the user of its image; it cannot set one");
-    }
-    let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-        .chain(&job.staging.directories)
-        .any(|path| path.starts_with('/'));
-    if absolute {
-        return refuse("Flyte object-store staging cannot place inputs at absolute paths");
-    }
     Ok(())
 }
 
@@ -190,7 +182,7 @@ impl FlyteBackend {
             name: job.name,
             image,
             root: &root,
-            workdir: spec.workdir.as_deref(),
+            workdir: spec.workdir.as_deref().filter(|_| spec.run_as.is_none()),
             mounts: &[],
             owner: (0, 0),
             cpus: job.placement.cpus.max(1),
@@ -212,7 +204,7 @@ impl FlyteBackend {
         let discovery = executor::helper::Discovery::of(spec, job.staging);
         let extra = [("control/wrapper.sh", script)];
         let planned = (self.stage)
-            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery)
+            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery, true)
             .await?;
         *staged = Some((planned.prefix.clone(), planned.plan.clone()));
         let (fetched, inputs) = (

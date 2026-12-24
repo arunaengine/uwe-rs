@@ -155,7 +155,9 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         script.push_str("fi\n");
     }
     if !outbox.is_empty() {
-        script.push_str("chmod -R a+rwX \"$work\" \"$outbox\" \"$control\" 2> /dev/null\n");
+        // A helper `within` the container is the user of the task, who may read everything.
+        script.push_str("[ \"${1:-}\" = within ] || chmod -R a+rwX \"$work\" 2> /dev/null\n");
+        script.push_str("chmod -R a+rwX \"$outbox\" \"$control\" 2> /dev/null\n");
     }
     script.push_str(&hand_back(owner, "\"${control%/*}\""));
     script.push_str(&format!("echo {}\nexit 0\n", quote(ENDED)));
@@ -212,7 +214,7 @@ pub fn stoppable(command: &str) -> String {
 /// the image has it, wherever its `PATH` has it: Bash collects outputs with `**` and hidden
 /// files, as Nextflow's globs do. In plain `sh`, as in Alpine, the patterns are those of `sh`.
 pub(crate) const BASH: &str = r#"if [ -z "${BASH_VERSION:-}" ] && command -v bash > /dev/null 2>&1; then
-    exec bash "$0"
+    exec bash "$0" "$@"
 fi
 "#;
 
@@ -324,25 +326,75 @@ memory_watch() {
 "#;
 
 /// Adds each file and directory that a pattern matches to the manifest, as `file <path>` or
-/// `directory <path>`, without a process per file.
+/// `directory <path>`, without a process per file. A task whose output cannot be copied fails
+/// with 74, `EX_IOERR`, as what is missing in the copy would count as removed by the task.
 pub(crate) const COLLECT: &str = r#"if [ -n "${BASH_VERSION:-}" ]; then
     shopt -s globstar nullglob dotglob
 fi
+# Copies the folder $1 into $2. A link to nothing, or to a folder on the way that $3 lists, fails
+# `cp`, so then each entry goes alone, and everything else has to arrive.
+merge() {
+    local entry real
+    # A folder that holds its own copy has no end.
+    case $2 in "$1"/*) return 1 ;; esac
+    real=$(CDPATH= cd "$1" 2> /dev/null && pwd -P) || return 1
+    case ${3:-} in *"|$real|"*) return 0 ;; esac
+    mkdir -p "$2" && cp -RLf $keep "$1/." "$2" 2> /dev/null && return
+    [ -r "$1" ] || return 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if [ -d "$entry" ]; then
+            merge "$entry" "$2/${entry##*/}" "${3:-}|$real|" || return 1
+        elif [ -f "$entry" ]; then
+            cp -f $keep "$entry" "$2/" 2> /dev/null || cp -f "$entry" "$2/" ||
+                cmp -s "$entry" "$2/${entry##*/}" || return 1
+        else
+            cp -RLf $keep "$entry" "$2/" 2> /dev/null
+        fi
+    done
+    return 0
+}
+# Whether $1 belongs to the attempt and is no output: its plan, which has signed addresses, and
+# its control files, and for a pattern from outside also its folder, what is beside it for the
+# attempt, and a folder that holds it, as `/tmp` may.
+attempt() {
+    case $1 in "$own/plan.json" | "$own/control" | "$own/control"/*) return 0 ;; esac
+    case $real/ in "$own"/*) return 1 ;; esac
+    case $1 in "$own"*) return 0 ;; esac
+    case $own in "$1"/*) return 0 ;; esac
+    return 1
+}
 collect() {
     local IFS='
-' match
+' match place keep dot
+    local from real own
+    own=$(CDPATH= cd "${control%/*}" && pwd -P)
+    # The real folder that the matches start from, which a pattern can name in several ways.
+    from=${1%%[*?[]*}
+    case $from in */*) from=${from%/*}/ ;; *) from= ;; esac
+    real=$(CDPATH= cd -- "${from:-.}" 2> /dev/null && pwd -P) || return 0
     for match in $1; do
+        # A volume that holds the attempt goes on to `merge`, which fails for it.
+        if attempt "$real/${match#"$from"}"; then
+            case $1 in /*) [ "$match" = "$1" ] && [ -d "$match" ] || continue ;; *) continue ;; esac
+        fi
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
         match=${match%/}
         case $match in
-            /*) [ -e "$control/root$match" ] || {
-                    mkdir -p "$control/root${match%/*}" && cp -RLp "$match" "$control/root$match"
-                } ;;
-            *) [ -z "$outbox" ] || [ -e "$outbox/$match" ] || {
-                    mkdir -p "$outbox/$(dirname "$match")" && cp -RL "$match" "$outbox/$match"
-                } ;;
+            /*) place=$control/root$match keep=-p dot= ;;
+            *) place=${outbox:+$outbox/$match} keep= dot=./ ;;
         esac
+        if [ -z "$place" ] || { [ ! -d "$match" ] && [ -e "$place" ]; }; then
+            :
+        elif [ -d "$match" ]; then
+            merge "$dot$match" "$place"
+        else
+            mkdir -p "${place%/*}" && cp -RL $keep "$dot$match" "$place" || [ ! -f "$match" ]
+        fi || {
+            echo "uwe: cannot copy the output $match" >> "$control/stderr"
+            status=74
+            echo "$status" > "$control/exit"
+        }
         if [ -d "$match" ]; then
             printf 'directory %s\n' "$match" >> "$control/manifest"
         elif [ -f "$match" ]; then

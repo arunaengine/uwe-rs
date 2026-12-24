@@ -369,6 +369,8 @@ fn matches_hidden_files() {
         ("path '.command.*'", ".command.sh"),
         ("path '.b.txt'", ".b.txt"),
         ("path '{.b,a}*'", ".b.txt a.txt"),
+        ("path '*{.txt,.sh}'", "a.txt"),
+        ("path 'out/{.c,e}{/d,}.txt'", "out/.c/d.txt out/e.txt"),
         ("path 'out/.c/*'", "out/.c/d.txt"),
         ("all = files('*')", "a.txt"),
         ("all = files('*', hidden: true)", ".command.sh .b.txt a.txt"),
@@ -386,6 +388,9 @@ fn matches_nested_files() {
         ("path 'out/**'", "out/b/c.txt"),
         ("path '**', type: 'any'", "a.txt out out/b out/b/c.txt"),
         ("path 'out/**', type: 'file'", "out/b/c.txt"),
+        ("path '*', type: 'dir', arity: '1'", "out"),
+        ("path 'out**', type: 'dir'", "out out/b"),
+        ("all = files('**', type: 'dir')", "out out/b"),
         ("all = files('**')", "a.txt out/b/c.txt"),
     ] {
         assert_eq!(published(output, files), expected, "{output}");

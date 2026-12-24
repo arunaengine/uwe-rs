@@ -111,6 +111,102 @@ fn stores_visible_outputs() {
     assert_eq!(names, ["out.txt"]);
 }
 
+/// Ends the task of a process that takes `in.txt` with these files, a name with `/` at its end
+/// being a folder, and gives what the run printed.
+fn ended(root: &std::path::Path, body: &str, made: &[&str], simulated: bool) -> String {
+    let input = root.join("in.txt");
+    std::fs::write(&input, "input").unwrap();
+    let source = format!(
+        "process P {{\n {body}\n script:\n 'make'\n}}\nworkflow {{ P(file('{}')); P.out[0].view {{ \"${{it.name}}\" }} }}",
+        input.display()
+    );
+    let parsed = parse_script(&source);
+    let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+    let options = Options {
+        simulated,
+        ..Options::default()
+    };
+    let mut output = Output::default();
+    let (mut run, requests) = Run::start(&module, &options, &mut output).unwrap();
+    let mut outcome = TaskOutcome::default();
+    for name in made {
+        let path = root.join("work").join(name);
+        match name.strip_suffix('/') {
+            Some(folder) => {
+                std::fs::create_dir_all(&path).unwrap();
+                outcome.folders.push(folder.to_owned());
+            }
+            None => std::fs::write(&path, "new").unwrap(),
+        }
+        let name = name.trim_end_matches('/').to_owned();
+        let path = PathValue::parse(path.to_string_lossy().trim_end_matches('/'), "/");
+        outcome.files.push((name, path));
+    }
+    for request in requests {
+        outcome.id = request.id;
+        run.complete(std::mem::take(&mut outcome), &mut output)
+            .unwrap();
+    }
+    run.finish(&mut output).unwrap();
+    output.0
+}
+
+#[test]
+fn keeps_stored_neighbours() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir_all(store.join("out")).unwrap();
+    std::fs::write(store.join("out/.notes"), "mine").unwrap();
+    let body = format!(
+        "storeDir '{}'\n input:\n path text\n output:\n path '**'",
+        store.display()
+    );
+    let made = ["out/", "out/x.txt", "in.txt"];
+    assert_eq!(ended(root.path(), &body, &made, false), "x.txt\n");
+    let notes = std::fs::read_to_string(store.join("out/.notes"));
+    assert_eq!(notes.expect("the file of the user stays"), "mine");
+    assert_eq!(
+        std::fs::read_to_string(store.join("out/x.txt")).unwrap(),
+        "new"
+    );
+    assert!(!store.join("in.txt").exists(), "an input is no output");
+}
+
+#[test]
+fn knows_stored_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir_all(store.join("out")).unwrap();
+    std::fs::write(store.join("out/x.txt"), "stored").unwrap();
+    for (pattern, expected) in [("'**'", "x.txt\n"), ("'*', type: 'dir'", "out\n")] {
+        let body = format!(
+            "storeDir '{}'\n input:\n path text\n output:\n path {pattern}\n path 'out'\n path 'out/x.txt'",
+            store.display()
+        );
+        // No task runs, so one that ends without files would fail.
+        assert_eq!(ended(root.path(), &body, &[], false), expected, "{pattern}");
+    }
+}
+
+/// The simulator may give only an input or another kind than a pattern takes. The run then goes
+/// on with the input, or with the other kind when there is nothing else.
+#[test]
+fn simulates_output_kinds() {
+    let root = tempfile::tempdir().unwrap();
+    for (pattern, made, expected) in [
+        ("'**'", &["out/", "in.txt"][..], "in.txt\n"),
+        ("'**'", &["out/"], "out\n"),
+        ("'s*', type: 'dir'", &["simulated"], "simulated\n"),
+    ] {
+        let body = format!("input:\n path text\n output:\n path {pattern}");
+        assert_eq!(
+            ended(root.path(), &body, made, true),
+            expected,
+            "{pattern} {made:?}"
+        );
+    }
+}
+
 #[test]
 fn simulation_keeps_store() {
     let root = tempfile::tempdir().unwrap();

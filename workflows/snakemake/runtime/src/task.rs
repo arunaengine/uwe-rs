@@ -966,9 +966,11 @@ pub fn build(
                 // A local run of Snakemake only counts `gpu` against the global resources.
                 if setting.embedded.local {
                     asked.gpus = None;
-                    if !crate::resources::states_memory(rule, setting.state) {
-                        asked.memory_bytes = None;
-                    }
+                }
+                if setting.embedded.on_machine
+                    && !crate::resources::states_memory(rule, setting.state)
+                {
+                    asked.memory_bytes = None;
                 }
                 asked
             },

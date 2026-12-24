@@ -351,6 +351,7 @@ pub(crate) fn snakemake_options(
         conda: setup.conda.is_some(),
         shared_workdir: shared_workdir(arguments, setup),
         local: arguments.executor.as_deref().unwrap_or("local") == "local",
+        on_machine: on_machine(arguments, setup),
         // An isolated or embedded run without a launch folder of the host starts in one of its
         // own, or that of the run it resumes, never in the working directory of the process.
         workdir: match &setup.isolation {
@@ -573,18 +574,26 @@ mod tests {
         }
     }
 
-    /// A Snakemake rule without a statement on memory gets none here, compiled or not, and the
-    /// default of Snakemake on a scheduler.
+    /// A Snakemake rule or its CWL tool without a statement on memory gets none here, compiled or
+    /// not, and the default of its language on a scheduler, also on one that is a site.
     #[test]
     fn limits_snakemake_memory() {
         use workflow_graph::Language::{Snakemake, Wir};
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config.toml");
         std::fs::write(&config, "").unwrap();
+        let tool = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: ls\ninputs: []\n\
+                    outputs: []\n";
+        std::fs::write(root.path().join("tool.cwl"), tool).unwrap();
         let target = root.path().join("Snakefile");
-        std::fs::write(&target, "rule a:\n    output: 'a'\n    shell: 'touch a'\n").unwrap();
         let cancel = workflow_graph::CancellationToken::new();
-        for (executor, memory) in [("local", None), ("slurm", Some(954 << 20))] {
+        let actions = [("shell: 'touch a'", 954), ("cwl: 'tool.cwl'", 256)];
+        let places = [("local", false), ("local", true), ("slurm", false)];
+        for ((action, reserved), (executor, site)) in
+            (actions.into_iter()).flat_map(|action| places.map(|place| (action, place)))
+        {
+            std::fs::write(&target, format!("rule a:\n    output: 'a'\n    {action}\n")).unwrap();
+            let memory = (executor != "local" || site).then_some(reserved << 20);
             let _scope = crate::run::support::CacheScope::new(false);
             let mut settings = crate::run::Settings::new(target.clone());
             settings.config_file = Some(config.clone());
@@ -593,6 +602,10 @@ mod tests {
             let (arguments, _, _inputs) = settings.prepare().unwrap();
             let mut setup = crate::setup::Setup::default();
             setup.use_folders(&arguments);
+            setup.sites.extend(site.then(|| crate::setup::SiteConfig {
+                executor: "slurm".into(),
+                site: Default::default(),
+            }));
             let compiled = crate::lower::document(&target, Snakemake, &arguments, &setup, "run");
             let compiled = compiled.unwrap_or_else(|_| panic!("compiles")).path;
             for (language, target) in [(Wir, compiled), (Snakemake, target.clone())] {
@@ -600,7 +613,7 @@ mod tests {
                 let driver =
                     super::driver(language, &launch, "run", true, &arguments, &setup, &cancel);
                 let task = driver.unwrap().start().unwrap().remove(0);
-                let case = format!("{executor}, {language:?}");
+                let case = format!("{action} on {executor}, site {site}, {language:?}");
                 assert_eq!(task.resources.memory_bytes, memory, "{case}");
             }
         }

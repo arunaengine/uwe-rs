@@ -331,6 +331,7 @@ fn frees_local_memory() {
             let launch = profile_launch(folder.path(), settings, &snakefile);
             let options = snakemake_runtime::RunSettings {
                 local,
+                on_machine: local,
                 ..Default::default()
             };
             let mut driver =

@@ -131,6 +131,7 @@ fn frees_local_tools() {
         };
         let options = snakemake_runtime::RunSettings {
             local,
+            on_machine: local,
             ..Default::default()
         };
         let mut driver =

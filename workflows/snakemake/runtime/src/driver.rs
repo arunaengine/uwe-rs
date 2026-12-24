@@ -1115,7 +1115,7 @@ impl Session {
             ..Launch::default()
         };
         let mut options = cwl_runtime::Options {
-            on_machine: self.embedded.local,
+            on_machine: self.embedded.on_machine,
             ..Default::default()
         };
         if let Some(image) = self.state.borrow().default_image.clone() {
@@ -3185,6 +3185,9 @@ pub struct RunSettings {
     pub shared_workdir: bool,
     /// Whether jobs run on this machine, as Snakemake's local runs, which form no group jobs.
     pub local: bool,
+    /// Whether no site of another executor takes a job either, so that no scheduler needs the
+    /// memory of a job that states none.
+    pub on_machine: bool,
     /// The folder that the run starts in, as if launched there: the working directory of a
     /// Snakefile, and where relative config files and profiles start. Else the process's.
     pub workdir: Option<PathBuf>,
@@ -3377,6 +3380,7 @@ pub fn spawn_driver(
                 session.shared = options.shared_workdir && !launch.simulated;
                 session.local = options.local;
                 session.embedded.local = options.local;
+                session.embedded.on_machine = options.on_machine;
                 session.embedded.shared = session.shared;
                 session.state.borrow_mut().conda_enabled = options.conda;
                 session.state.borrow_mut().default_image = options.image.clone();

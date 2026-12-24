@@ -98,6 +98,29 @@ fn fills_container_folders() {
     assert!(error.contains("cannot make /dev/null/task"), "{error}");
 }
 
+/// A folder that a mount hides elsewhere must have no files in the image; an empty one may be
+/// there, also with another such folder in it.
+#[test]
+fn refuses_filled_folders() {
+    let folder = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let at = |name: &str| image.path().join(name).to_string_lossy().into_owned();
+    std::fs::create_dir(image.path().join("data")).unwrap();
+    let plan = Plan {
+        directories: ["data", "data/cache"]
+            .map(|name| format!("mounts{}", at(name)))
+            .to_vec(),
+        work: Some(at("work")),
+        hidden: vec![at("data"), at("data/cache")],
+        ..Plan::default()
+    };
+    stage_in(folder.path(), &plan).unwrap();
+    assert!(image.path().join("data/cache").is_dir());
+    std::fs::write(image.path().join("data/tool.cfg"), "image").unwrap();
+    let error = stage_in(folder.path(), &plan).unwrap_err();
+    assert!(error.contains("the image has files in"), "{error}");
+}
+
 #[test]
 fn refuses_unsafe_inputs() {
     let store = tempfile::tempdir().unwrap();

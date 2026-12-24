@@ -359,6 +359,41 @@ fn keeps_volume_files() {
     }
 }
 
+/// A volume hides what the image has in its place, which a job of AWS Batch cannot do, so the
+/// task does not start there and the folder of the user gets no files of the image.
+#[test]
+fn refuses_filled_mounts() {
+    let host = r#"  - name: make
+    volumes: [{name: work, hostPath: {path: FOLDER/host, type: Directory}}]
+    container:
+      image: ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      command: [sh, -c]
+      args: ["echo ran > FOLDER/ran"]
+      volumeMounts: [{name: work, mountPath: FOLDER/image}]
+"#;
+    for filled in [true, false] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let root = folder.path();
+        let fake = FakeBatch::start(&root.join("fake"));
+        for name in ["host", "image"] {
+            std::fs::create_dir(root.join(name)).expect("makes the folder");
+        }
+        std::fs::write(root.join("host/mine.txt"), "mine\n").expect("writes a file");
+        if filled {
+            std::fs::write(root.join("image/tool.cfg"), "image\n").expect("writes a file");
+        }
+        let (code, output) = argo(root, &fake, MAKE, host);
+        let names: Vec<_> = (std::fs::read_dir(root.join("host")).expect("lists"))
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(names, ["mine.txt"], "{output}");
+        assert_eq!(code == 0, !filled, "{output}");
+        assert_eq!(root.join("ran").exists(), !filled, "{output}");
+        let said = output.contains("the image has files in");
+        assert_eq!(said, filled, "{output}");
+    }
+}
+
 /// The folder of the attempt in the work folder of a CWL tool, with the signed addresses of
 /// its plan, is no output, neither of a pattern nor of the results file.
 #[test]

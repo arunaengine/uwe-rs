@@ -54,6 +54,10 @@ pub struct Plan {
     /// what goes to `work/` goes there, and what goes to `mounts/` to its absolute path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<String>,
+    /// The folders of the container that a mount hides elsewhere, like the volumes of Argo. Here
+    /// the files of the image would mix with theirs, so the image may have none in them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<Discovery>,
     /// The multipart uploads for output files above `threshold`, one for each such file.
@@ -150,6 +154,14 @@ pub fn main(arguments: &[String]) -> Result<(), String> {
 /// Paths must stay in the folder, and no symbolic link on the way is followed.
 pub fn stage_in(folder: &Path, plan: &Plan) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let filled = |place: &&String| {
+        std::fs::read_dir(place).is_ok_and(|mut entries| entries.next().is_some())
+    };
+    if let Some(place) = plan.hidden.iter().find(filled) {
+        return Err(format!(
+            "the image has files in {place}, which would mix with those of the volume or input there"
+        ));
+    }
     let client = client(Some(IDLE))?;
     for directory in &plan.directories {
         let path = placed(folder, plan, directory)?;

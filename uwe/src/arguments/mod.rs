@@ -18,8 +18,10 @@ pub use groups::{group_help, ungroup};
 pub(crate) use groups::{subcommands, typed_commands};
 pub use help::help;
 pub(crate) use options::options_of;
-pub(crate) use parse::language;
-pub use parse::{parse, parse_command};
+#[cfg(test)]
+pub use parse::parse;
+pub use parse::parse_command;
+pub(crate) use parse::{is_address, language, parse_recorded};
 
 /// The options of a command.
 #[derive(Clone, Default, PartialEq)]

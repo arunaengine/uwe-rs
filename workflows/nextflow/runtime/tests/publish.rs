@@ -309,6 +309,94 @@ workflow {
     assert_eq!(targets, ["published/made.txt", "published/in.txt"]);
 }
 
+/// Gives each task these files, whatever its outputs ask for; a name with `/` at its end is a
+/// folder.
+struct Listed(&'static [&'static str]);
+
+impl workflow_graph::Executor for Listed {
+    fn run(&mut self, attempt: workflow_graph::Attempt) -> workflow_graph::Running {
+        let files = (self.0.iter()).map(|name| workflow_graph::OutputFile {
+            path: name.trim_end_matches('/').to_owned(),
+            location: format!("/store/{}", name.trim_end_matches('/')),
+            directory: name.ends_with('/'),
+            ..Default::default()
+        });
+        workflow_graph::Running::ended(Ok(workflow_graph::Outcome {
+            id: attempt.task.id,
+            files: files.collect(),
+            ..Default::default()
+        }))
+    }
+}
+
+/// The files that a process with this output publishes when its task leaves `files`.
+fn published(output: &str, files: &'static [&'static str]) -> String {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let types = output.contains("files(");
+    let script = format!(
+        "nextflow.enable.types = {types}\nprocess MAKE {{\n    publishDir 'published'\n    \
+         output:\n    {output}\n    script:\n    'make'\n}}\nworkflow {{\n    MAKE()\n}}\n"
+    );
+    std::fs::write(directory.path().join("main.nf"), script).expect("writes the script");
+    let launch = Launch {
+        target: directory.path().join("main.nf"),
+        ..Launch::default()
+    };
+    let mut driver = nextflow_runtime::driver(&launch).expect("a driver");
+    let mut deliveries = Deliveries(Vec::new(), std::env::current_dir().expect("a directory"));
+    let execution = Engine::new(&mut Listed(files))
+        .observer(&mut deliveries)
+        .run("main.nf", driver.as_mut());
+    assert!(execution.error.is_none(), "{output}: {:?}", execution.error);
+    let names = (deliveries.0.iter()).map(|(target, _)| target.trim_start_matches("published/"));
+    names.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn matches_hidden_files() {
+    let files = &[
+        ".command.sh",
+        ".b.txt",
+        "a.txt",
+        "out/.c/d.txt",
+        "out/e.txt",
+    ];
+    for (output, expected) in [
+        ("path '*'", "a.txt"),
+        ("path '*.txt'", "a.txt"),
+        ("path '**.txt'", "a.txt out/e.txt"),
+        ("path '*', hidden: true", ".command.sh .b.txt a.txt"),
+        ("path '.command.*'", ".command.sh"),
+        ("path '.b.txt'", ".b.txt"),
+        ("path '{.b,a}*'", ".b.txt a.txt"),
+        ("path '*{.txt,.sh}'", "a.txt"),
+        ("path 'out/{.c,e}{/d,}.txt'", "out/.c/d.txt out/e.txt"),
+        ("path 'out/.c/*'", "out/.c/d.txt"),
+        ("all = files('*')", "a.txt"),
+        ("all = files('*', hidden: true)", ".command.sh .b.txt a.txt"),
+    ] {
+        assert_eq!(published(output, files), expected, "{output}");
+    }
+}
+
+#[test]
+fn matches_nested_files() {
+    let files = &["a.txt", "out/", "out/b/", "out/b/c.txt"];
+    for (output, expected) in [
+        ("path '*'", "a.txt out"),
+        ("path '**'", "a.txt out/b/c.txt"),
+        ("path 'out/**'", "out/b/c.txt"),
+        ("path '**', type: 'any'", "a.txt out out/b out/b/c.txt"),
+        ("path 'out/**', type: 'file'", "out/b/c.txt"),
+        ("path '*', type: 'dir', arity: '1'", "out"),
+        ("path 'out**', type: 'dir'", "out out/b"),
+        ("all = files('**', type: 'dir')", "out out/b"),
+        ("all = files('**')", "a.txt out/b/c.txt"),
+    ] {
+        assert_eq!(published(output, files), expected, "{output}");
+    }
+}
+
 const OUTPUTS: &str = r#"
 process MAKE {
     input:

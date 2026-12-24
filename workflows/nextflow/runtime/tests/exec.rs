@@ -42,6 +42,44 @@ fn skips_exec_effects() {
 }
 
 #[test]
+fn collects_nested_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = folder.path().join("store");
+    // The second run takes the outputs from the store.
+    for ran in [true, false] {
+        let source = format!(
+            "process P {{\n storeDir '{}'\n output:\n path '**'\n exec:\n def made = task.workDir.resolve('a/b')\n made.mkdirs()\n made.resolve('c.txt').text = 'made'\n}}\nworkflow {{ P().view {{ \"got ${{it.name}}\" }} }}",
+            store.display()
+        );
+        std::fs::write(folder.path().join("main.nf"), source).unwrap();
+        let notes = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let settings = nextflow_runtime::driver::Settings {
+            host: Box::new(Printed(notes.clone())),
+            ..Default::default()
+        };
+        let launch = Launch {
+            target: folder.path().to_owned(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = nextflow_runtime::driver::Nextflow::new(&launch, settings).unwrap();
+        let mut executor = Simulator::new(folder.path().join("simulator"));
+        let ended = execute("main.nf", &mut driver, &mut executor);
+        assert_eq!(ended.into_result().unwrap().nodes.len(), usize::from(ran));
+        assert_eq!(*notes.borrow(), "got c.txt\n", "ran {ran}");
+    }
+}
+
+/// Keeps what a run prints.
+struct Printed(std::rc::Rc<std::cell::RefCell<String>>);
+
+impl nextflow_evaluator::interpreter::Host for Printed {
+    fn print(&mut self, text: &str) {
+        self.0.borrow_mut().push_str(text);
+    }
+}
+
+#[test]
 fn probes_pure_outputs() {
     for stored in [false, true] {
         let folder = tempfile::tempdir().unwrap();

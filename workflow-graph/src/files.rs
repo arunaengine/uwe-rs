@@ -72,6 +72,20 @@ impl Files for LocalFiles {
     fn deliver(&self, delivery: &Delivery) -> io::Result<()> {
         let source = Path::new(&delivery.location);
         let target = Path::new(&delivery.target);
+        // Through a link to its folder, a target can be the delivered file itself. That does for
+        // a link, while a copy is a file of its own.
+        let entry = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        let same = || entry(source).is_some_and(|source| entry(target) == Some(source));
+        let link = matches!(
+            delivery.mode,
+            DeliveryMode::Link | DeliveryMode::RelativeLink
+        );
+        if !(link && same()) {
+            unfold_links(target)?;
+        }
+        if same() {
+            return Ok(());
+        }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -121,6 +135,44 @@ pub fn place(root: &Path, names: &[&str]) -> io::Result<PathBuf> {
             format!("{} leads outside {}", place.display(), root.display()),
         )),
     }
+}
+
+/// Makes each link to a folder of a stored task on the way to `target` a folder of links to its
+/// entries, as a file that went through the link would change what that task made.
+fn unfold_links(target: &Path) -> io::Result<()> {
+    let target = std::path::absolute(target)?;
+    let folders: Vec<&Path> = target.ancestors().skip(1).collect();
+    for folder in folders.into_iter().rev().filter(|path| path.is_symlink()) {
+        let (Ok(stored), Some(parent)) = (folder.canonicalize(), folder.parent()) else {
+            continue;
+        };
+        if !stored_output(&stored) {
+            continue;
+        }
+        let staging = tempfile::tempdir_in(parent)?;
+        let made = staging.path().join("output");
+        std::fs::create_dir(&made)?;
+        for entry in std::fs::read_dir(&stored)? {
+            let entry = entry?;
+            std::os::unix::fs::symlink(entry.path(), made.join(entry.file_name()))?;
+        }
+        let (here, swap) = (rustix::fs::CWD, rustix::fs::RenameFlags::EXCHANGE);
+        // A file system without an atomic exchange has no folder here for a moment.
+        if rustix::fs::renameat_with(here, &made, here, folder, swap).is_err() {
+            std::fs::remove_file(folder)?;
+            std::fs::rename(&made, folder)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a path is in the outputs of a task in a store, which keeps them below
+/// `runs/<run>/<task>/<attempt>/work`, or `root` for absolute paths.
+fn stored_output(path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    (parts.windows(5)).any(|part| {
+        part[0] == "runs" && part[3].parse::<u32>().is_ok() && matches!(&*part[4], "work" | "root")
+    })
 }
 
 /// Makes the new result beside the target first and swaps it in only once it is complete, so
@@ -540,6 +592,61 @@ mod tests {
             std::fs::read_to_string(tree_copy.join("sub/a.txt")).unwrap(),
             "a\n"
         );
+    }
+
+    #[test]
+    fn keeps_stored_folders() {
+        for mode in [
+            DeliveryMode::Copy,
+            DeliveryMode::Link,
+            DeliveryMode::RelativeLink,
+            DeliveryMode::HardLink,
+        ] {
+            for link in [DeliveryMode::Link, DeliveryMode::RelativeLink] {
+                let folder = tempfile::tempdir().unwrap();
+                let stored = |run: &str| folder.path().join(format!("store/runs/{run}/1/1/work"));
+                for run in ["old", "new"] {
+                    std::fs::create_dir_all(stored(run).join("out/sub")).unwrap();
+                    std::fs::write(stored(run).join("out/x.tsv"), run).unwrap();
+                    std::fs::write(stored(run).join("out/sub/a.txt"), run).unwrap();
+                }
+                let results = folder.path().join("results");
+                let deliver = |run: &str, name: &str, target: &str, mode| {
+                    let delivery = Delivery {
+                        location: stored(run).join(name).to_string_lossy().into_owned(),
+                        target: results.join(target).to_string_lossy().into_owned(),
+                        mode,
+                        overwrite: true,
+                    };
+                    LocalFiles.deliver(&delivery).expect("delivers");
+                };
+                let read = |path: PathBuf| std::fs::read_to_string(path).expect("reads");
+                // A folder, then the files inside it, as one task gives them.
+                deliver("old", "out", "out", link);
+                for name in ["out/x.tsv", "out/sub/a.txt"] {
+                    deliver("old", name, name, mode);
+                    assert_eq!(read(stored("old").join(name)), "old", "{mode:?} {name}");
+                    assert_eq!(read(results.join(name)), "old", "{mode:?} {name}");
+                    let real = results.join(name).canonicalize().unwrap();
+                    let own = real.starts_with(results.canonicalize().unwrap());
+                    let copies = matches!(mode, DeliveryMode::Copy | DeliveryMode::HardLink);
+                    assert_eq!(own, copies, "{mode:?} {name}");
+                }
+                // A later run gives only files, while the folder still links to the old run.
+                for (name, target) in [
+                    ("out/sub/a.txt", "out/sub/a.txt"),
+                    ("out/x.tsv", "out/y.tsv"),
+                    ("out/x.tsv", "out/more/x.tsv"),
+                ] {
+                    deliver("new", name, target, mode);
+                    assert_eq!(read(results.join(target)), "new", "{mode:?} {target}");
+                }
+                assert_eq!(read(results.join("out/x.tsv")), "old", "{mode:?}");
+                assert_eq!(read(stored("old").join("out/sub/a.txt")), "old", "{mode:?}");
+                let kept = std::fs::read_dir(stored("old").join("out")).unwrap();
+                assert_eq!(kept.count(), 2, "{mode:?}: nothing goes into the old run");
+            }
+        }
     }
 
     #[test]

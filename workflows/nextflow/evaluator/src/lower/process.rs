@@ -178,9 +178,26 @@ impl Lowering<'_> {
             self.error(format!("Unrecognized process directive `{name}`"), span);
             return None;
         }
+        // Nextflow makes a closure of a value that reads `task`, which waits for the others.
+        let mut arguments = arguments.to_vec();
+        for value in (arguments.iter_mut())
+            .filter(|argument| argument.name.is_none())
+            .map(|argument| &mut argument.value)
+        {
+            let (span, kind) = (value.span, value.kind.clone());
+            if !matches!(kind, Syntax::Closure(_) | Syntax::Literal(_))
+                && span.text(self.source).contains("task")
+            {
+                let kind = StatementKind::Expression(ast::Expression { kind, span });
+                let statements = vec![ast::Statement { kind, span }];
+                let body = ast::Block { statements, span };
+                let parameters = None;
+                value.kind = Syntax::Closure(Box::new(ast::Closure { parameters, body }));
+            }
+        }
         Some(Directive {
             name: name.into(),
-            arguments: self.arguments(arguments),
+            arguments: self.arguments(&arguments),
             guard: None,
             span: statement.span,
         })

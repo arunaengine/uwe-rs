@@ -14,7 +14,7 @@ use nextflow_evaluator::interpreter::{
 };
 use nextflow_evaluator::lower::AGENT_DIRECTIVES;
 use nextflow_evaluator::lowered::{Input, Module, Process};
-use nextflow_evaluator::units::{parse_duration, parse_memory};
+use nextflow_evaluator::units::{resource, resource_limit};
 use nextflow_evaluator::value::{ChannelId, Key, ListKind, MapKind, PathValue, Value};
 use nextflow_parser::ast::BodyKind;
 use nextflow_plugins::observer::Part;
@@ -529,17 +529,41 @@ impl Binding {
         };
         for (name, value) in &self.settings.selected {
             if &**name != "ext" && !own.contains(name) {
-                let value = setting(interpreter, frame, name, value, base)?;
                 directives.retain(|directive| directive.name != *name);
-                directives.extend(value);
+                let (name, arguments) = (name.clone(), vec![value.clone()]);
+                directives.push(TaskDirective { name, arguments });
             }
         }
         for (name, value) in &self.settings.defaults {
             let current = directives.iter().find(|directive| directive.name == *name);
             if &**name != "ext" && current.is_none_or(built_in_default) {
-                let value = setting(interpreter, frame, name, value, base)?;
                 directives.retain(|directive| directive.name != *name);
-                directives.extend(value);
+                let (name, arguments) = (name.clone(), vec![value.clone()]);
+                directives.push(TaskDirective { name, arguments });
+            }
+        }
+        if let Value::Map(task) = base {
+            task.borrow_mut().kind = MapKind::Task;
+            for TaskDirective { name, arguments } in &directives {
+                let value = match arguments.as_slice() {
+                    [value] => value.clone(),
+                    values => Value::list(values.to_vec()),
+                };
+                (task.borrow_mut().entries).insert(Key(Value::String(name.clone())), value);
+            }
+        }
+        for TaskDirective { name, arguments } in std::mem::take(&mut directives) {
+            let arguments = (arguments.iter())
+                .map(|value| interpreter.resolve_setting(frame, value, base))
+                .collect::<Result<_, _>>();
+            match arguments {
+                Ok(arguments) => directives.push(TaskDirective { name, arguments }),
+                // Nextflow's `TaskRun.getName` ignores the error and names the task by its index;
+                // locating it forgets its script.
+                Err(error) if &*name == "tag" && error.exception().is_some() => {
+                    interpreter.locate(error);
+                }
+                Err(error) => return Err(error),
             }
         }
         for directive in &directives {
@@ -1292,25 +1316,6 @@ fn ext_map(settings: &ProcessSettings) -> Result<Value, Error> {
     Ok(ext)
 }
 
-/// The directive of a config setting for a task. A `tag` whose closure fails is left out, as
-/// Nextflow's `TaskRun.getName` ignores the error and names the task by its index.
-fn setting(
-    interpreter: &mut Interpreter,
-    frame: &TaskFrame,
-    name: &Rc<str>,
-    value: &Value,
-    task_object: &Value,
-) -> Result<Option<TaskDirective>, Error> {
-    match interpreter.resolve_setting(frame, value, task_object) {
-        Ok(value) => Ok(Some(TaskDirective {
-            name: name.clone(),
-            arguments: vec![value],
-        })),
-        Err(error) if &**name == "tag" && error.exception().is_some() => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// Whether a directive has the value Nextflow gives it when nothing sets it, which a plain
 /// config setting replaces.
 fn built_in_default(directive: &TaskDirective) -> bool {
@@ -1367,13 +1372,7 @@ fn task_object(
     }
     for directive in directives {
         let value = match (directive.name.as_ref(), directive.arguments.as_slice()) {
-            ("memory" | "disk", [Value::String(text)]) => parse_memory(text)
-                .map(Value::MemoryUnit)
-                .unwrap_or(Value::Null),
-            ("time", [Value::String(text)]) => parse_duration(text)
-                .map(Value::Duration)
-                .unwrap_or(Value::Null),
-            (_, [value]) => value.clone(),
+            (name, [value]) => resource(name, value),
             (_, values) => Value::list(values.to_vec()),
         };
         entries.push((Value::string(&*directive.name), value));
@@ -1387,34 +1386,13 @@ fn limit_resources(directives: &mut [TaskDirective]) {
         .iter()
         .find(|directive| &*directive.name == "resourceLimits")
         .and_then(|directive| directive.arguments.first().cloned());
-    let Some(Value::Map(limits)) = limits else {
+    let Some(limits) = limits else {
         return;
     };
-    let unit = |name: &str, value: &Value| match (name, value) {
-        ("memory", Value::String(text)) => {
-            parse_memory(text).map_or(Value::Null, Value::MemoryUnit)
-        }
-        ("time", Value::String(text)) => parse_duration(text).map_or(Value::Null, Value::Duration),
-        _ => value.clone(),
-    };
     for directive in directives.iter_mut() {
-        let name = &*directive.name;
-        let limit = limits
-            .borrow()
-            .entries
-            .get(&Key(Value::string(name)))
-            .cloned();
-        let (Some(limit), [value]) = (limit, directive.arguments.as_slice()) else {
-            continue;
-        };
-        let (limit, value) = (unit(name, &limit), unit(name, value));
-        let larger = match (&value, &limit) {
-            (Value::Number(value), Value::Number(limit)) => value.to_f64() > limit.to_f64(),
-            (Value::MemoryUnit(value), Value::MemoryUnit(limit))
-            | (Value::Duration(value), Value::Duration(limit)) => value > limit,
-            _ => false,
-        };
-        if larger && matches!(name, "cpus" | "memory" | "time") {
+        if let [value] = directive.arguments.as_slice()
+            && let Some(limit) = resource_limit(&directive.name, value, &limits)
+        {
             directive.arguments = vec![limit];
         }
     }

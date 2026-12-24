@@ -607,7 +607,8 @@ workflow {
 #[test]
 fn asks_nested_outputs() {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let patterns = "'**.fq', 'out/**.{gz,bam}', 'out/s**', '**/*.txt', 'out/**', '*.log'";
+    let patterns =
+        "'**.fq', 'out/**.{gz,bam}', 'out/s**', '**/*.txt', 'out/**', '*.log', 's**/r**.gz'";
     let script = format!(
         "process MAKE {{\n    output:\n    path([{patterns}])\n    script:\n    'make'\n}}\n\
          workflow {{\n    MAKE()\n}}\n"
@@ -620,8 +621,16 @@ fn asks_nested_outputs() {
         "**/*.txt",
         "out/**",
         "*.log",
+        "s**/r**.gz",
     ];
-    let added = ["**/*.fq", "out/**/*.{gz,bam}", "out/s*/**/*"];
+    let added = [
+        "**/*.fq",
+        "out/**/*.{gz,bam}",
+        "out/s*/**/*",
+        "s**/r*/**/*.gz",
+        "s*/**/*/r**.gz",
+        "s*/**/*/r*/**/*.gz",
+    ];
     for simulated in [false, true] {
         let launch = Launch {
             target: directory.path().to_owned(),

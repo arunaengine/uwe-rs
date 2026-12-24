@@ -504,7 +504,13 @@ process TREE {
     path 'out/**', type: 'any', emit: any
     script: 'mkdir -p out/s1/b; touch out/a.txt out/s1/b/y.gz'
 }
+process LANES {
+    container 'docker://debian:stable-slim'
+    output: path 'sample**/reads**.gz'
+    script: 'mkdir -p sample1/lane; touch sample1/lane/reads1.gz'
+}
 workflow {
+    LANES().view { file -> \"lanes ${file.name}\" }
     MAKE()
     MAKE.out.texts.view { files -> \"texts \" + files.collect { it.name }.sort().join(' ') }
     MAKE.out.parts.view { files -> \"parts \" + files.collect { it.name }.sort().join(' ') }
@@ -519,6 +525,7 @@ workflow {
         for line in [
             "texts a.txt top.txt x.txt\n",
             "parts s.gz y.gz\n",
+            "lanes reads1.gz\n",
             "all a.txt y.gz\n",
             "any a.txt b s1 y.gz\n",
         ] {

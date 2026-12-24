@@ -385,7 +385,7 @@ impl Nextflow {
                 let mut task = task(&request, &self.environment)?;
                 // The simulator makes up a file per pattern, and its `**` crosses folders.
                 if !self.launch.simulated {
-                    let nested: Vec<_> = task.outputs.iter().filter_map(nested_pattern).collect();
+                    let nested: Vec<_> = task.outputs.iter().flat_map(nested_patterns).collect();
                     task.outputs.splice(0..0, nested);
                 }
                 // The task of an `exec:` section or an agent ran in the driver; it has no command.
@@ -1207,23 +1207,29 @@ fn environment(config: &Config) -> BTreeMap<String, String> {
     variables
 }
 
-/// The pattern for the files in deeper folders of a `**` beside other text, `out/**/*.gz` for
-/// `out/**.gz`: Bash reads such a `**` as `*`, while in Nextflow it crosses folders.
-fn nested_pattern(pattern: &String) -> Option<String> {
-    let mut nested = String::new();
+/// The patterns for the files in deeper folders of each `**` beside other text, `out/**/*.gz`
+/// for `out/**.gz`: Bash reads such a `**` as `*`, while in Nextflow it crosses folders.
+fn nested_patterns(pattern: &String) -> Vec<String> {
+    let mut nested = vec![String::new()];
     let mut rest = pattern.as_str();
     while let Some((before, after)) = rest.split_once("**") {
-        nested.push_str(before);
-        let opens = nested.is_empty() || nested.ends_with('/');
-        nested.push_str(match opens {
-            true if after.is_empty() || after.starts_with('/') => "**",
-            true => "**/*",
-            false => "*/**/*",
-        });
+        let opens = before.ends_with('/') || pattern.starts_with("**") && rest == pattern;
+        let forms: &[&str] = match opens {
+            true if after.is_empty() || after.starts_with('/') => &["**"],
+            true => &["**/*"],
+            false => &["**", "*/**/*"],
+        };
+        nested = (nested.iter())
+            .flat_map(|made| {
+                forms
+                    .iter()
+                    .map(move |form| format!("{made}{before}{form}"))
+            })
+            .collect();
         rest = after;
     }
-    nested.push_str(rest);
-    (nested != *pattern).then_some(nested)
+    let nested = nested.into_iter().map(|made| made + rest);
+    nested.filter(|made| made != pattern).collect()
 }
 
 /// Whether the script of a task names one of these `bin` scripts as a word of its own. As in

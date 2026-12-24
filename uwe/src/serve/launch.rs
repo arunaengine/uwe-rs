@@ -269,8 +269,17 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             .into_owned(),
         _ => run.workflow.clone(),
     };
-    let words = run.arguments.get(1..).unwrap_or_default();
-    let given = crate::arguments::parse(words).unwrap_or_default();
+    // Repeats once recorded only `uwe repeat <run>`, which tells no option of that run.
+    if run.arguments.first().is_some_and(|word| word == "repeat") {
+        return Err(Refusal::failed(format!(
+            "run {id} did not record its options; repeat it with `uwe repeat {id}`"
+        )));
+    }
+    let given = crate::arguments::parse_recorded(&run.arguments).map_err(|message| {
+        Refusal::failed(format!(
+            "the command line of run {id} is not valid: {message}"
+        ))
+    })?;
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -279,7 +288,7 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         Some(Value::Object(values)) => values,
         Some(_) => Map::new(),
         // Without typed values the parameters of the command line are texts.
-        None => (given.params.into_iter())
+        None => (run.parameters.into_iter())
             .map(|(name, value)| (name, Value::String(value)))
             .collect(),
     };
@@ -333,7 +342,7 @@ mod tests {
             language: workflow_graph::Language::Nextflow,
             revision: None,
             arguments: arguments.iter().map(|word| word.to_string()).collect(),
-            parameters: Vec::new(),
+            parameters: vec![("sample".into(), "x".into())],
             executor: "local".into(),
             simulated: false,
             store: None,
@@ -379,28 +388,85 @@ mod tests {
     fn repeats_recorded_options() {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(MemoryStore::new().unwrap());
-        let words = [
-            "run",
-            "/work/main.nf",
-            "-no-network",
-            "-no-cache",
-            "-default-image",
-            "debian:12",
-            "-output-dir",
-            "/out",
+        let lines: [&[&str]; 4] = [
+            &[
+                "run",
+                "/work/main.nf",
+                "-no-network",
+                "-no-cache",
+                "-default-image",
+                "debian:12",
+                "-output-dir",
+                "/out",
+                "--sample=x",
+            ],
+            &[
+                "run",
+                "/work/main.nf",
+                "--no-network",
+                "--no-cache",
+                "--default-image=debian:12",
+                "--output-dir",
+                "/out",
+                "--",
+                "--sample",
+                "x",
+            ],
+            &[
+                "tool",
+                "run",
+                "sort",
+                "--no-network",
+                "-no-cache",
+                "--default-image",
+                "debian:12",
+                "--output-dir=/out",
+                "--",
+                "--sample=x",
+            ],
+            &[
+                "run",
+                "main.nf",
+                "-lowered",
+                "-no-network",
+                "-no-cache",
+                "-default-image",
+                "debian:12",
+                "-output-dir",
+                "/out",
+                "--sample",
+                "x",
+            ],
         ];
-        record(&store, "offline", &words);
+        // A line that does not read, and one that names only the run it repeats.
+        let refused: [&[&str]; 2] = [
+            &["run", "main.nf", "-no-network", "-gone"],
+            &["repeat", "offline"],
+        ];
+        for (index, words) in lines.iter().chain(&refused).enumerate() {
+            record(&store, &format!("run-{index}"), words);
+        }
         let backend = backend(root.path(), store);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let request = runtime.block_on(recorded(&backend, "offline")).unwrap();
-        assert_eq!(
-            (request.no_network, request.no_cache),
-            (Some(true), Some(true))
-        );
-        assert_eq!(request.default_image.as_deref(), Some("debian:12"));
-        assert_eq!(request.output_dir.as_deref(), Some("/out"));
+        for (index, words) in lines.iter().enumerate() {
+            let request = runtime.block_on(recorded(&backend, &format!("run-{index}")));
+            let request = request.unwrap();
+            assert_eq!(
+                (request.no_network, request.no_cache),
+                (Some(true), Some(true)),
+                "{words:?}"
+            );
+            assert_eq!(request.default_image.as_deref(), Some("debian:12"));
+            assert_eq!(request.output_dir.as_deref(), Some("/out"));
+            assert_eq!(request.entry, None, "{words:?}");
+            assert_eq!(json!(request.values), json!({"sample": "x"}), "{words:?}");
+        }
+        for index in lines.len()..lines.len() + refused.len() {
+            let request = runtime.block_on(recorded(&backend, &format!("run-{index}")));
+            assert!(request.is_err(), "run-{index}");
+        }
     }
 
     #[test]

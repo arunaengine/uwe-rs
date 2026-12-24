@@ -234,20 +234,14 @@ pub fn recorded_arguments(database: &Database, run: &Run) -> Result<Arguments, F
 }
 
 fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
-    // Runs asked for wir with `-lowered` before every run compiled into it.
-    let words: Vec<String> = (run.arguments.iter())
-        .filter(|word| *word != "-lowered")
-        .cloned()
-        .collect();
-    let mut parsed = match words.split_first() {
-        Some((_, rest)) => arguments::parse(rest).map_err(|message| {
-            failure(format!(
-                "uwe: the command line of run {} is not valid: {message}",
-                run.id
-            ))
-        })?,
-        None => Arguments::default(),
-    };
+    let mut parsed = arguments::parse_recorded(&run.arguments).map_err(|message| {
+        failure(format!(
+            "uwe: the command line of run {} is not valid: {message}",
+            run.id
+        ))
+    })?;
+    // In a line that uwe wrote, a parameter named `config` looks like Snakemake's `--config`.
+    parsed.params = run.parameters.clone();
     let launch = PathBuf::from(run.launch.clone().unwrap_or_else(|| ".".into()));
     let absolute = |path: &PathBuf| match path.is_absolute() {
         true => path.clone(),
@@ -543,21 +537,19 @@ mod tests {
         assert_eq!(changes.changes[0].kind, Kind::Changed);
     }
 
-    /// The command line of a run that asked for wir with `-lowered`, which every run does now,
-    /// still reads.
-    #[test]
-    fn reads_compiled_runs() {
-        let run = Run {
+    /// A run of `/work/<workflow>` that recorded these words and workflow parameters.
+    fn recorded(workflow: &str, words: &[&str], parameters: &[(&str, &str)]) -> Run {
+        Run {
             id: "19a8f3c2b10-1a2b".into(),
             lineage: "19a8f3c2b10-1a2b".into(),
             resumes: None,
-            workflow: "/work/main.nf".into(),
+            workflow: format!("/work/{workflow}"),
             language: "wir".into(),
             revision: None,
-            arguments: ["run", "main.nf", "-lowered", "-executor", "simulator"]
-                .map(String::from)
-                .to_vec(),
-            parameters: Vec::new(),
+            arguments: words.iter().map(|word| word.to_string()).collect(),
+            parameters: (parameters.iter())
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
             executor: "simulator".into(),
             simulated: true,
             store: None,
@@ -575,9 +567,124 @@ mod tests {
             launch: Some("/work".into()),
             workflow_folder: None,
             repeats: None,
-        };
+        }
+    }
+
+    /// The command line of a run that asked for wir with `-lowered`, which every run does now,
+    /// still reads.
+    #[test]
+    fn reads_compiled_runs() {
+        let words = ["run", "main.nf", "-lowered", "-executor", "simulator"];
+        let run = recorded("main.nf", &words, &[]);
         let parsed = parsed_arguments(&run).expect("reads the command line");
         assert_eq!(parsed.executor.as_deref(), Some("simulator"));
+    }
+
+    #[test]
+    fn reads_recorded_spellings() {
+        let given = [("input", "x")];
+        let mut wrong = Vec::new();
+        for (command, file) in [
+            (&["run"][..], "main.nf"),
+            (&["run"], "Snakefile"),
+            (&["run"], "sort.cwl"),
+            (&["run"], "main.wdl"),
+            (&["graph"], "main.nf"),
+            (&["tool", "run"], "sort.uwe.yaml"),
+        ] {
+            let read = |words: &[&str]| {
+                let words = [command, &[file], words].concat();
+                parsed_arguments(&recorded(file, &words, &given)).ok()
+            };
+            let options = [
+                "-no-network",
+                "-profile",
+                "test,lab",
+                "-executor",
+                "slurm",
+                "-default-image",
+                "debian:12",
+                "-output-dir",
+                "out",
+            ];
+            let expected = Arguments {
+                target: Some(format!("/work/{file}").into()),
+                no_network: true,
+                profiles: Some(vec!["test".into(), "lab".into()]),
+                executor: Some("slurm".into()),
+                default_image: Some("debian:12".into()),
+                output_dir: Some("/work/out".into()),
+                params: vec![("input".into(), "x".into())],
+                ..Arguments::default()
+            };
+            let long = options.map(|word| match word.strip_prefix('-') {
+                Some(name) => format!("--{name}"),
+                None => word.to_owned(),
+            });
+            let long = long.each_ref().map(String::as_str);
+            let joined = [
+                "--no-network",
+                "--profile=test,lab",
+                "-executor",
+                "slurm",
+                "--default-image=debian:12",
+                "-output-dir",
+                "out",
+            ];
+            for (options, params) in [
+                (&options[..], &["--", "--input", "x"][..]),
+                (&options, &["--input=x"]),
+                (&long, &["--", "--input", "x"]),
+                (&joined, &["--", "--input=x"]),
+            ] {
+                let words = [options, params].concat();
+                if read(&words).as_ref() != Some(&expected) {
+                    wrong.push(format!("{command:?} {file} {words:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A parameter that is called like an option of uwe comes back as a parameter.
+    #[test]
+    fn keeps_named_parameters() {
+        let read = |words: &[&str], parameters: &[(&str, &str)]| {
+            let parsed = parsed_arguments(&recorded("main.nf", words, parameters))
+                .unwrap_or_else(|error| panic!("{words:?}: {}", error.message));
+            assert!(!parsed.no_network && parsed.profiles.is_none(), "{words:?}");
+            let given = parameters.iter().copied();
+            let given = given.map(|(name, value)| (name.to_owned(), value.to_owned()));
+            assert_eq!(parsed.params, given.collect::<Vec<_>>(), "{words:?}");
+        };
+        let given = [("profile", "x"), ("no-network", "true")];
+        read(
+            &["run", "main.nf", "--profile", "x", "--no-network"],
+            &given,
+        );
+        read(
+            &["run", "main.nf", "--", "--profile", "x", "--no-network"],
+            &given,
+        );
+        read(
+            &["run", "main.nf", "--profile=x", "--no-network=true"],
+            &given,
+        );
+        read(&["run", "main.nf", "--config=a=1"], &[("config", "a=1")]);
+    }
+
+    /// A line that does not read stops the repeat, which must not lose a limit of the run.
+    #[test]
+    fn refuses_unreadable_lines() {
+        for words in [
+            &["run", "main.nf", "--no-network", "--", "-x"][..],
+            &["run", "main.nf", "-no-network", "-gone"],
+            &["gone", "main.nf", "-no-network"],
+        ] {
+            let error = parsed_arguments(&recorded("main.nf", words, &[])).err();
+            let message = error.expect("no arguments").message;
+            assert!(message.contains("is not valid"), "{words:?}: {message}");
+        }
     }
 
     fn source(kind: SourceKind, path: &str, digest: &str) -> Source {

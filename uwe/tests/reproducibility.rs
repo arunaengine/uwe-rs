@@ -244,6 +244,60 @@ fn repeats_pinned_reads() {
     assert!(!output.contains("second-sheet"), "{output}");
 }
 
+/// A repeat keeps the options that a run typed with two hyphens, and so does a repeat of it.
+#[test]
+fn repeats_posix_options() {
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../demo");
+    let mut wrong = Vec::new();
+    for (command, file, parameter) in [
+        (&["run"][..], "nextflow/main.nf", "--config=a=1"),
+        (&["run"], "snakemake/hello.smk", "--profile=x"),
+        (&["run"], "cwl/hello_world.cwl", "--message=x"),
+        (&["run"], "wdl/hello.wdl", "--greeting=x"),
+        (&["graph"], "wdl/hello.wdl", "--greeting=x"),
+        (&["tool", "run"], "tools/sort.cwl", "--text=text.txt"),
+    ] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let (folder, cache) = (root.path().join("pipeline"), root.path().join("cache"));
+        std::fs::create_dir_all(&folder).expect("makes the folder");
+        std::fs::write(folder.join("text.txt"), "b\na\n").expect("writes");
+        let name = file.rsplit('/').next().expect("a name");
+        std::fs::copy(demo.join(file), folder.join(name)).expect("copies the workflow");
+        let options = ["--executor", "simulator", "--no-network"];
+        let image = ["--default-image=debian:12", "--", parameter];
+        let words = [command, &[name], &options, &image].concat();
+        let (code, output) = uwe(&folder, &cache, &words);
+        assert_eq!(code, 0, "{words:?}: {output}");
+        let first = latest(&cache);
+        let database = database(&cache);
+        let given = database.run(&first).expect("reads").expect("a run");
+        assert_eq!(given.parameters.len(), 1, "{:?}", given.parameters);
+        let (code, output) = uwe(&folder, &cache, &["changes", &first]);
+        if code != 0 {
+            wrong.push(format!("{words:?}: changes: {output}"));
+        }
+        let mut run = first;
+        for number in ["first", "second"] {
+            let (code, output) = uwe(&folder, &cache, &["repeat", &run]);
+            let last = latest(&cache);
+            if code != 0 || last == run {
+                wrong.push(format!("{words:?}: {number} repeat: {output}"));
+                break;
+            }
+            let repeated = database.run(&last).expect("reads").expect("a run");
+            let kept = ["-no-network", "-default-image", "debian:12"]
+                .iter()
+                .all(|word| repeated.arguments.iter().any(|kept| kept == word));
+            if !kept || repeated.parameters != given.parameters || !repeated.simulated {
+                let found = (&repeated.arguments, &repeated.parameters);
+                wrong.push(format!("{words:?}: {number} repeat: {found:?}"));
+            }
+            run = last;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 #[test]
 fn identifies_order_dependence() {
     let root = tempfile::tempdir().expect("a temporary directory");

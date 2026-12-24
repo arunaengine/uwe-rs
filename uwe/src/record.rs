@@ -434,10 +434,16 @@ mod tests {
             output_dir: Some("/results".into()),
             ..Arguments::default()
         };
-        let words = run_arguments(&arguments);
-        assert_eq!(
-            crate::arguments::parse(&words[1..]).expect("parses"),
-            arguments
-        );
+        let snakemake = Arguments {
+            target: Some("/restored/workflow/Snakefile".into()),
+            language: Some(Language::Snakemake),
+            format: Some("dot".into()),
+            ..arguments.clone()
+        };
+        for arguments in [arguments, snakemake] {
+            let words = run_arguments(&arguments);
+            let parsed = crate::arguments::parse_recorded(&words).expect("parses");
+            assert_eq!(parsed, arguments);
+        }
     }
 }

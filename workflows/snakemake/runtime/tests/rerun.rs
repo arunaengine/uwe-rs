@@ -582,7 +582,8 @@ fn reads_present_checkpoints() {
 }
 
 /// A changed job whose temporary input is gone runs after the job that makes it again, with a
-/// task that reads the new file and has the resources for its size.
+/// task that reads the new file and has the resources for its size. While nothing changed, the
+/// size of the removed file counts as unknown, not as a change.
 #[test]
 fn rebuilds_changed_tasks() {
     let folder = tempfile::tempdir().unwrap();
@@ -593,25 +594,31 @@ fn rebuilds_changed_tasks() {
         scratch: path("scratch"),
         ..Launch::default()
     };
-    for command in ["first", "second"] {
+    for (command, expected) in [
+        ("first", &["map", "call"][..]),
+        ("first", &[]),
+        ("second", &["map", "call"]),
+    ] {
+        // Only the value of a variable changes, not the text of the rule.
         let snakefile = format!(
-            "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    resources: size=lambda wildcards, input: input.size\n    shell: '{command} {{resources.size}}'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n"
+            "TOOL = '{command}'\nrule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    params: half=lambda wildcards, input: input.size / 2\n    resources: size=lambda wildcards, input: input.size\n    shell: '{{TOOL}} {{resources.size}} {{params.half}}'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n"
         );
         std::fs::write(path("Snakefile"), snakefile).unwrap();
         let mut driver = snakemake_runtime::driver(&launch).unwrap();
         let mut tasks = driver.start().unwrap();
-        for step in ["map", "call"] {
+        assert_eq!(tasks.len(), expected.len().min(1), "{command}: {tasks:?}");
+        for step in expected {
             assert_eq!(tasks.len(), 1);
             let task = tasks.remove(0);
-            assert_eq!(task.step, step);
+            assert_eq!(task.step, *step);
             let made = path(&format!("{command}-{step}"));
             std::fs::write(&made, "made").unwrap();
-            if step == "call" {
+            if *step == "call" {
                 let input = task.inputs.iter().find(|input| input.path == "x.bam");
                 let source = path(&format!("{command}-map"));
                 assert_eq!(input.unwrap().source, source.to_string_lossy());
                 let script = task.script.unwrap_or_default();
-                assert!(script.contains(&format!("{command} 4")), "{script}");
+                assert!(script.contains(&format!("{command} 4 2.0")), "{script}");
             }
             let file = workflow_graph::OutputFile {
                 path: task.outputs[0].clone(),

@@ -48,6 +48,8 @@ pub struct WorkflowFiles {
     pub(crate) environment: Option<Vec<(String, String)>>,
     /// The folders that workflow code may reach on disk in an isolated run; `None` reaches all.
     roots: RefCell<Option<Roots>>,
+    /// Missing files that count as large ones, to find what depends on their unknown size.
+    pub assumed: RefCell<BTreeSet<PathBuf>>,
 }
 
 impl WorkflowFiles {
@@ -66,6 +68,7 @@ impl WorkflowFiles {
             lifecycle: std::cell::Cell::new(None),
             environment: None,
             roots: RefCell::new(None),
+            assumed: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -247,6 +250,13 @@ impl Host for WorkflowFiles {
                 kind: FileKind::Directory,
                 size: 0,
                 modified: 0.0,
+            })
+            .or_else(|| {
+                self.assumed.borrow().contains(path).then_some(Stat {
+                    kind: FileKind::File,
+                    size: 1 << 40,
+                    modified: 0.0,
+                })
             })
     }
 

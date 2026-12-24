@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
-use python_evaluator::{Args, Error, Interpreter, Value};
+use python_evaluator::{Args, Error, Host, Interpreter, Value};
 use sha2::Digest;
 use snakemake_parser::keyword::GlobalKeyword;
 use storage::Storage;
@@ -689,31 +689,42 @@ impl Session {
                 };
                 let id = TaskId(self.next_task.get());
                 self.next_task.set(id.0 + 1);
+                let rule = &planner.rules[entry.rule];
+                let mut build =
+                    || crate::task::build(&mut self.interpreter, &setting, rule, entry, id, 1);
                 let crate::task::Built {
                     task,
                     signature,
                     usage,
                     cwl,
                     priority,
-                } = crate::task::build(
-                    &mut self.interpreter,
-                    &setting,
-                    &planner.rules[entry.rule],
-                    entry,
-                    id,
-                    1,
-                )
-                .map_err(|error| driver_error(&error, &self.workdir))?;
+                } = build().map_err(|error| driver_error(&error, &self.workdir))?;
                 self.usages.insert(*job, usage);
                 self.priorities.insert(*job, priority);
-                if outputs.iter().any(|output| {
-                    crate::metadata::signature_changed(
-                        &self.workdir,
-                        output,
-                        &signature,
-                        state.profile.rerun_triggers.as_deref(),
-                    )
-                }) {
+                let changed = |resized: Option<&serde_json::Value>| {
+                    outputs.iter().any(|output| {
+                        crate::metadata::signature_changed(
+                            &self.workdir,
+                            output,
+                            &signature,
+                            resized,
+                            state.profile.rerun_triggers.as_deref(),
+                        )
+                    })
+                };
+                let mut needed = changed(None);
+                let missing: BTreeSet<PathBuf> = (entry.input_files().iter())
+                    .map(|file| self.files.resolve(file))
+                    .filter(|path| needed && self.files.stat(path).is_none())
+                    .collect();
+                // A removed input counts as empty, which is no change of the job.
+                if !missing.is_empty() {
+                    self.files.assumed.replace(missing);
+                    let resized = build();
+                    self.files.assumed.take();
+                    needed = !resized.is_ok_and(|built| !changed(Some(&built.signature)));
+                }
+                if needed {
                     self.needrun.insert(*job, true);
                     self.signatures.insert(*job, signature);
                     self.prepared.insert(*job, task);

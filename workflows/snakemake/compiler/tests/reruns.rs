@@ -139,11 +139,12 @@ rule map:
 rule call:
     input: "x.bam"
     output: "x.vcf"
-    shell: "first"
+    resources: size=lambda wildcards, input: input.size
+    shell: "first {resources.size}"
 "#;
 
 /// Snakemake 9.27 makes the temporary input of a changed rule again (`update_needrun`), and
-/// finds nothing to do while no rule changed.
+/// finds nothing to do while no rule changed, whatever the size of the removed file was.
 #[test]
 fn remakes_temporary_inputs() {
     let (folder, work) = working();

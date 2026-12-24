@@ -328,7 +328,7 @@ impl Run {
             return Ok(location.into());
         }
         if self.archives.is_none() {
-            self.archives = Some(tempfile::tempdir().map_err(|error| {
+            self.archives = Some(crate::run::closed_folder().map_err(|error| {
                 Failure::error(format!("cannot create artifact archive folder: {error}"))
             })?);
         }

@@ -168,25 +168,30 @@ fn listed(folder: &Path) -> Vec<String> {
     found
 }
 
-/// Runs a step for each script in a writable mount of `host`, one after the other, and gives
-/// the warnings. `during` runs in `host` before the first step ends. As with a real executor, a
-/// task gets a link to a file as a file, and what comes back holds what each link leads to.
-fn run_steps(host: &Path, mount: &str, scripts: &[&str], during: &str) -> Vec<String> {
+const DATA: &str = "{name: data, mountPath: /data}";
+
+/// Runs a step for each script, one after the other, with the `mounts` of `host` as `data` and
+/// of a ConfigMap as `map`, and gives the warnings. `during` runs in `host` before the first one
+/// ends. As in a real run, a link comes as a file and goes back as what it leads to.
+fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<String> {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let (mut steps, mut templates) = (String::new(), String::new());
     for index in 0..scripts.len() {
         steps.push_str(&format!("    - - {{name: s{index}, template: t{index}}}\n"));
-        templates.push_str(&format!("  - name: t{index}\n    container: {{image: alpine, command: [run], volumeMounts: [{{name: data, {mount}mountPath: /data}}]}}\n"));
+        templates.push_str(&format!("  - name: t{index}\n    container: {{image: alpine, command: [run], volumeMounts: [{mounts}]}}\n"));
     }
     let target = root.join("workflow.yaml");
-    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}", host.display())).unwrap();
-    let document = load_file(&target).unwrap().remove(0);
+    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}, {{name: map, configMap: {{name: settings}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: settings}}\ndata: {{key: value}}\n", host.display())).unwrap();
+    let documents = load_file(&target).unwrap();
+    let library = Library::new();
+    library.add_documents(0, documents.iter().cloned());
+    let document = documents[0].clone();
     let options = Options {
         scratch: root.join("scratch"),
         ..Options::default()
     };
-    let mut driver = ArgoDriver::new(document, Rc::new(Library::new()), options);
+    let mut driver = ArgoDriver::new(document, Rc::new(library), options);
     let mut tasks = driver.start().unwrap();
     for (index, script) in scripts.iter().enumerate() {
         let task = tasks.remove(0);
@@ -202,6 +207,11 @@ fn run_steps(host: &Path, mount: &str, scripts: &[&str], during: &str) -> Vec<St
                 "cp -R '{source}/.' .; find . -type l | while read link; do if [ -f $link ]; then cp --remove-destination $(readlink -f $link) $link; fi; done"
             ),
         );
+        for input in &task.inputs[1..] {
+            let file = got.join(input.path.strip_prefix("/data/").unwrap());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, input.content.as_ref().unwrap()).unwrap();
+        }
         shell(&got, script);
         if index == 0 {
             shell(host, during);
@@ -209,7 +219,7 @@ fn run_steps(host: &Path, mount: &str, scripts: &[&str], during: &str) -> Vec<St
         shell(
             root,
             &format!(
-                "mkdir {0}; cp -RL {1}/. {0} 2> /dev/null || true",
+                "mkdir {0}; cp -RL {1}/. {0} 2> /dev/null || true; chmod -R a+rX {0}",
                 back.display(),
                 got.display()
             ),
@@ -269,7 +279,10 @@ fn keeps_host_links() {
     ];
     let mut wrong = Vec::new();
     for (script, gone, made) in cases {
-        for (mount, below) in [("", ""), ("subPath: sub, ", "sub")] {
+        for (mount, below) in [
+            (DATA, ""),
+            ("{name: data, subPath: sub, mountPath: /data}", "sub"),
+        ] {
             let host = tempfile::tempdir().unwrap();
             let folder = host.path().join(below);
             std::fs::create_dir_all(&folder).unwrap();
@@ -298,7 +311,7 @@ fn moves_folder_links() {
     shell(host.path(), FOLDER);
     let first = "mkdir v3; echo 3 > v3/x; chmod 444 v3/x; ln -sfn v3 current";
     let second = "cat current/x > seen; echo n > current/new";
-    let warnings = run_steps(host.path(), "", &[first, second], ":");
+    let warnings = run_steps(host.path(), DATA, &[first, second], ":");
     let found = listed(host.path());
     for entry in ["seen = 3", "current/new = n", "v2/x = x"] {
         assert!(
@@ -324,8 +337,10 @@ fn keeps_file_modes() {
     );
     run_steps(
         host.path(),
-        "",
-        &["for mode in 600 640 755 444; do echo b > new; mv -f new $mode; done"],
+        DATA,
+        &[
+            "for mode in 600 640 755 444; do echo b > new; chmod --reference=$mode new; mv -f new $mode; done",
+        ],
         ":",
     );
     for mode in ["600", "640", "755", "444"] {
@@ -346,12 +361,30 @@ fn keeps_other_writers() {
     );
     let during = "echo b >> log; echo b >> busy; echo theirs > other; rm file";
     let script = "echo n > new; echo mine > other; rm busy gone";
-    let warnings = run_steps(host.path(), "", &[script], during);
+    let warnings = run_steps(host.path(), DATA, &[script], during);
     let expected = ["busy = a\nb", "log = a\nb", "new = n", "other = theirs"];
     assert_eq!(listed(host.path()), expected);
     let said = |name: &str| warnings.iter().any(|warning| warning.contains(name));
     assert!(
         said("busy changed") && said("other changed"),
+        "{warnings:?}"
+    );
+}
+
+/// A file in the place of a folder does not take the files of the folder with it.
+#[test]
+fn keeps_replaced_folders() {
+    let host = tempfile::tempdir().unwrap();
+    shell(
+        host.path(),
+        "mkdir -p d/e; echo a > d/a; echo b > d/e/b; echo c > c",
+    );
+    let script = "rm -r d; echo f > d; rm c; echo n > new";
+    let warnings = run_steps(host.path(), DATA, &[script], ":");
+    let expected = ["d/", "d/a = a", "d/e/", "d/e/b = b", "new = n"];
+    assert_eq!(listed(host.path()), expected);
+    assert!(
+        warnings.iter().any(|warning| warning.contains("folder d")),
         "{warnings:?}"
     );
 }

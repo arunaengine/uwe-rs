@@ -564,7 +564,14 @@ impl Run {
                     || confined(selected, now.parent().unwrap_or(selected)).is_err()
                     || places.iter().chain(mine).any(|place| same(&now, place))
             };
-            let note = |inside: &str| format!("{inside} changed while the task ran; it stays");
+            let folder = |inside: &str| {
+                let place = selected.as_ref().map(|selected| selected.join(inside));
+                place.is_some_and(|place| place.is_dir() && !place.is_symlink())
+            };
+            let note = |inside: &str| match folder(inside) {
+                true => format!("the folder {inside} stays, as the task put a file in its place"),
+                false => format!("{inside} changed while the task ran; it stays"),
+            };
             for (relative, _) in files.extract_if(.., |(relative, _)| !free(relative)) {
                 notes.insert(note(&relative));
             }
@@ -598,8 +605,16 @@ impl Run {
             if !self.options.assume_inputs {
                 for relative in &mount.given {
                     let inside = relative.strip_prefix(&mount.sub_path).unwrap_or(relative);
-                    if std::fs::symlink_metadata(location.join(inside)).is_ok() {
-                        continue;
+                    match std::fs::symlink_metadata(location.join(inside)) {
+                        // A file in the place of a folder does not go back, so its files stay.
+                        Err(error)
+                            if host.is_some()
+                                && error.kind() == std::io::ErrorKind::NotADirectory =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {}
+                        Ok(_) => continue,
                     }
                     if (mount.start.as_ref()).is_some_and(|start| unseen(start, &location, inside))
                     {

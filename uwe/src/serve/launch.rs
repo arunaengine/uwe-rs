@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use super::Backend;
 use crate::Resume;
 use crate::application::Policy;
+use crate::arguments::Arguments;
 use crate::forms::Form;
 use crate::run::{RunRequest, Settings};
 
@@ -285,6 +286,11 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "run {id} took its parameters from a file; repeat it with `uwe repeat {id}`"
         )));
     }
+    if let Some(option) = unkept(&given) {
+        return Err(Refusal::failed(format!(
+            "a repeat from this page would lose `{option}` of run {id}; use `uwe repeat {id}`"
+        )));
+    }
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -313,6 +319,37 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         output_dir: (given.output_dir).map(|folder| folder.to_string_lossy().into_owned()),
         ..LaunchRequest::default()
     })
+}
+
+/// The first option of a recorded run that a launch request has no field for, other than where
+/// the run kept its records and showed its progress, which the server chooses itself.
+fn unkept(given: &Arguments) -> Option<String> {
+    let rest = Arguments {
+        target: None,
+        language: None,
+        revision: None,
+        latest: false,
+        executor: None,
+        profiles: None,
+        targets: given.targets.iter().skip(1).cloned().collect(),
+        params: Vec::new(),
+        inputs: None,
+        no_network: false,
+        no_cache: false,
+        default_image: None,
+        output_dir: None,
+        config_file: None,
+        database: None,
+        store: None,
+        strict_provenance: false,
+        graph: None,
+        report: None,
+        page: false,
+        address: None,
+        port: None,
+        ..given.clone()
+    };
+    crate::record::run_arguments(&rest).into_iter().nth(1)
 }
 
 #[cfg(test)]
@@ -433,6 +470,12 @@ mod tests {
                 "run",
                 "main.nf",
                 "-lowered",
+                "-uwe-config",
+                "/etc/uwe.toml",
+                "-database",
+                "/data/runs.sqlite",
+                "-store",
+                "/data/store",
                 "-no-network",
                 "-no-cache",
                 "-default-image",
@@ -443,12 +486,15 @@ mod tests {
                 "x",
             ],
         ];
-        // A line that does not read, one that names only the run it repeats, and one whose
-        // parameters are in a file.
-        let refused: [&[&str]; 3] = [
+        // A line that does not read, one that names only the run it repeats, one whose
+        // parameters are in a file, and options that a request has no field for.
+        let refused: [&[&str]; 6] = [
             &["run", "main.nf", "-no-network", "-gone"],
             &["repeat", "offline"],
             &["run", "main.nf", "-inputs", "params.json"],
+            &["run", "main.nf", "--until", "align", "--"],
+            &["run", "main.nf", "-task-minutes", "30"],
+            &["run", "Snakefile", "one.txt", "two.txt"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {
             record(&store, &format!("run-{index}"), words);

@@ -263,9 +263,14 @@ pub(crate) fn yaml_value(node: &Node) -> Value {
 fn item_text(item: &Value) -> String {
     match item {
         Value::String(text) => text.clone(),
-        other => (other.to_json().replace("\\u003c", "<"))
-            .replace("\\u003e", ">")
-            .replace("\\u0026", "&"),
+        other => {
+            // What follows an escaped backslash is text of the item and no escape.
+            let json = other.to_json();
+            let parts = json.split("\\\\").map(|part| {
+                (part.replace("\\u003c", "<").replace("\\u003e", ">")).replace("\\u0026", "&")
+            });
+            parts.collect::<Vec<_>>().join("\\\\")
+        }
     }
 }
 
@@ -454,6 +459,7 @@ mod tests {
     #[test]
     fn fields_print_json() {
         let text = r#"{"n": 5000000, "f": 0.5, "b": true, "z": null, "s": "<a>",
+            "e": ["x\\u0026y"],
             "l": ["<a>", 1000000], "m": {"k": 2000000}}"#;
         let map = Value::parse_json(text).expect("JSON");
         let (variables, name) = item_variables("x", 0, &map).expect("an item");
@@ -461,6 +467,7 @@ mod tests {
             ("item.n", "5000000"),
             ("item.f", "0.5"),
             ("item.b", "true"),
+            ("item.e", r#"["x\\u0026y"]"#),
             ("item.z", "null"),
             ("item.s", "<a>"),
             ("item.l", r#"["<a>",1000000]"#),
@@ -471,7 +478,7 @@ mod tests {
         }
         assert_eq!(
             name,
-            r#"x(0:b:true,f:0.5,l:["<a>",1000000],m:{"k":2000000},n:5000000,s:<a>,z:null)"#
+            r#"x(0:b:true,e:["x\\u0026y"],f:0.5,l:["<a>",1000000],m:{"k":2000000},n:5000000,s:<a>,z:null)"#
         );
         let list = Value::parse_json(r#"[1000000, ["a", "b"]]"#).expect("JSON");
         let (_, name) = item_variables("x", 1, &list).expect("an item");

@@ -409,25 +409,29 @@ fn keeps_replaced_folders() {
     );
 }
 
-/// What another mount lays over a folder is not the folder of the user.
+/// What another mount lays over a folder is not the folder of the user, also behind a link.
 #[test]
 fn leaves_nested_mounts() {
-    let host = tempfile::tempdir().unwrap();
-    shell(
-        host.path(),
-        "mkdir config; echo mine > config/mine; echo mine > config/key",
-    );
-    let nested = format!("{DATA}, {{name: map, mountPath: /data/config}}");
-    let script = "rm config/mine; echo n > new; echo n > config/made; echo n > config-new";
-    run_steps(host.path(), &nested, &[script], ":");
-    let expected = [
-        "config-new = n",
-        "config/",
-        "config/key = mine",
-        "config/mine = mine",
-        "new = n",
-    ];
-    assert_eq!(listed(host.path()), expected);
+    for (place, setup) in [("config", ":"), ("current/config", "ln -s . current")] {
+        let host = tempfile::tempdir().unwrap();
+        shell(
+            host.path(),
+            &format!("{setup}; mkdir config; echo mine > config/mine; echo mine > config/key"),
+        );
+        let nested = format!("{DATA}, {{name: map, mountPath: /data/{place}}}");
+        let script = "rm config/mine; echo n > new; echo n > config/made; echo n > config-new";
+        run_steps(host.path(), &nested, &[script], ":");
+        let mut found = listed(host.path());
+        found.retain(|entry| !entry.starts_with("current"));
+        let expected = [
+            "config-new = n",
+            "config/",
+            "config/key = mine",
+            "config/mine = mine",
+            "new = n",
+        ];
+        assert_eq!(found, expected, "{place}");
+    }
 }
 
 /// A relative output is not the mount of the same name.

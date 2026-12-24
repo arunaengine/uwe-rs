@@ -10,6 +10,7 @@ use argo_parser::model::Template;
 use argo_parser::{Node, Value as Yaml};
 use workflow_graph::{Input, OutputFile, Task};
 
+use crate::archives::resolved;
 use crate::objects::{KeyRef, config_map};
 use crate::pod::output_at;
 use crate::run::{Failure, Result, Run, scalar_text};
@@ -389,6 +390,12 @@ impl Run {
                                     .ok()?
                                     .to_owned();
                                 (!inner.as_os_str().is_empty()).then_some(inner)
+                            })
+                            // A mount at a link lies where the link leads.
+                            .flat_map(|inner| {
+                                let start = start.as_deref();
+                                let place = start.and_then(|start| resolved(start, &inner));
+                                std::iter::once(inner).chain(place)
                             })
                             .collect();
                         self.nodes[index].written.push(Written {

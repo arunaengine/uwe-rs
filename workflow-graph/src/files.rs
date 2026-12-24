@@ -82,7 +82,8 @@ impl Files for LocalFiles {
             };
         }
         match delivery.mode {
-            DeliveryMode::Merge => merge_delivery(source, target),
+            // A link to a folder stands for the folder.
+            DeliveryMode::Merge => merge_delivery(&source.canonicalize()?, target),
             mode => replace_delivery(source, target, mode),
         }
     }
@@ -163,21 +164,22 @@ fn replace_delivery(source: &Path, target: &Path, mode: DeliveryMode) -> io::Res
     directory.close()
 }
 
-/// Replaces the files of a folder one by one. Links are never followed, as they may lead out of
-/// the output folder.
+/// Replaces the files of a folder one by one, as another run may fill the same folder now. Links
+/// are never followed, as they may lead out of the output folder.
 fn merge_delivery(source: &Path, target: &Path) -> io::Result<()> {
     let folder = |path: &Path| std::fs::symlink_metadata(path).map(|found| found.is_dir());
     let reason = match (folder(source)?, folder(target)) {
-        (true, Ok(true)) => {
+        (true, Ok(false)) => "is a file or a link, which a folder does not replace",
+        (false, Ok(true)) => "is a folder, which a file does not replace",
+        (true, _) => {
+            std::fs::create_dir_all(target)?;
             for entry in std::fs::read_dir(source)? {
                 let entry = entry?;
                 merge_delivery(&entry.path(), &target.join(entry.file_name()))?;
             }
             return Ok(());
         }
-        (true, Ok(false)) => "is a file or a link, which a folder does not replace",
-        (false, Ok(true)) => "is a folder, which a file does not replace",
-        _ => return replace_delivery(source, target, DeliveryMode::Merge),
+        (false, _) => return replace_delivery(source, target, DeliveryMode::Merge),
     };
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -404,6 +406,55 @@ mod tests {
         assert_eq!(std::fs::read(target.join("other")).unwrap(), b"mine");
         let left = std::fs::read_dir(&target).unwrap();
         assert_eq!(left.count(), 2, "no staging folder stays");
+    }
+
+    #[test]
+    fn overlapping_merges_keep() {
+        let folder = tempfile::tempdir().unwrap();
+        for run in ["a", "b"] {
+            std::fs::create_dir(folder.path().join(run)).unwrap();
+            for number in 0..50 {
+                std::fs::write(folder.path().join(run).join(format!("{run}{number}")), run)
+                    .unwrap();
+            }
+        }
+        for round in 0..20 {
+            let target = folder.path().join(format!("target{round}"));
+            let start = std::sync::Barrier::new(2);
+            let deliver = |run: &str| {
+                let delivery = Delivery {
+                    location: folder.path().join(run).to_string_lossy().into_owned(),
+                    target: target.to_string_lossy().into_owned(),
+                    mode: DeliveryMode::Merge,
+                    overwrite: true,
+                };
+                start.wait();
+                LocalFiles.deliver(&delivery).unwrap();
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| deliver("a"));
+                scope.spawn(|| deliver("b"));
+            });
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 100);
+        }
+    }
+
+    #[test]
+    fn merges_linked_folders() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("data/v1")).unwrap();
+        std::fs::write(folder.path().join("data/v1/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("v1", folder.path().join("data/latest")).unwrap();
+        let target = folder.path().join("out/latest");
+        let delivery = Delivery {
+            location: (folder.path().join("data/latest").to_string_lossy()).into_owned(),
+            target: target.to_string_lossy().into_owned(),
+            mode: DeliveryMode::Merge,
+            overwrite: true,
+        };
+        LocalFiles.deliver(&delivery).unwrap();
+        assert!(!target.is_symlink());
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"a");
     }
 
     #[test]

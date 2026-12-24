@@ -388,3 +388,24 @@ fn keeps_replaced_folders() {
         "{warnings:?}"
     );
 }
+
+/// What another mount lays over a folder is not the folder of the user.
+#[test]
+fn leaves_nested_mounts() {
+    let host = tempfile::tempdir().unwrap();
+    shell(
+        host.path(),
+        "mkdir config; echo mine > config/mine; echo mine > config/key",
+    );
+    let nested = format!("{DATA}, {{name: map, mountPath: /data/config}}");
+    let script = "rm config/mine; echo n > new; echo n > config/made; echo n > config-new";
+    run_steps(host.path(), &nested, &[script], ":");
+    let expected = [
+        "config-new = n",
+        "config/",
+        "config/key = mine",
+        "config/mine = mine",
+        "new = n",
+    ];
+    assert_eq!(listed(host.path()), expected);
+}

@@ -25,6 +25,8 @@ pub(crate) struct Written {
     pub given: Vec<String>,
     /// The folder the task got in a real run, which shows what it changed at its end.
     pub start: Option<PathBuf>,
+    /// The places below the mount that another mount of the container lies over.
+    pub hidden: Vec<PathBuf>,
 }
 
 /// Where the files of a mounted volume come from.
@@ -378,6 +380,16 @@ impl Run {
                     if !read_only && !file {
                         task.outputs
                             .push(format!("{}/", path.trim_end_matches('/')));
+                        let hidden = (mounts.iter())
+                            .filter_map(|other| other.get("mountPath").map(scalar_text))
+                            .filter_map(|other| {
+                                let inner = Path::new(&clean(&other))
+                                    .strip_prefix(&path)
+                                    .ok()?
+                                    .to_owned();
+                                (!inner.as_os_str().is_empty()).then_some(inner)
+                            })
+                            .collect();
                         self.nodes[index].written.push(Written {
                             slot,
                             key,
@@ -385,6 +397,7 @@ impl Run {
                             sub_path: prefix,
                             given,
                             start,
+                            hidden,
                         });
                     }
                 }
@@ -524,6 +537,10 @@ impl Run {
             };
             let mut files = Vec::new();
             walk(&location, &location, &mut files).map_err(|error| error.to_string())?;
+            let hidden = |inside: &str| {
+                (mount.hidden.iter()).any(|place| Path::new(inside).starts_with(place))
+            };
+            files.retain(|(relative, _)| !hidden(relative));
             // Only what the task changed goes on, as on a shared host path, where siblings
             // that run at the same time keep each other's changes.
             let (mut folders, mut notes) = (BTreeSet::new(), BTreeSet::new());
@@ -605,6 +622,9 @@ impl Run {
             if !self.options.assume_inputs {
                 for relative in &mount.given {
                     let inside = relative.strip_prefix(&mount.sub_path).unwrap_or(relative);
+                    if hidden(inside) {
+                        continue;
+                    }
                     match std::fs::symlink_metadata(location.join(inside)) {
                         // A file in the place of a folder does not go back, so its files stay.
                         Err(error)

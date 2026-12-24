@@ -731,7 +731,6 @@ fn compares_known_parts() {
         "params: x=lambda wildcards, input: '--large file' if input.size > 2 else ''",
         "params: x=lambda wildcards, input: TOOL if os.path.exists(input[0]) else 'pending'",
         "params: x=lambda wildcards, input: 'some' if 0 < input.size < 100 else 'none'",
-        "params: x=lambda wildcards, input: open(input[0]).read()",
         "params: x=lambda wildcards, resources: resources.mem_mb, y='known'\n    resources: mem_mb=lambda wildcards, input: 5 if input.size == 4 else 6",
     ] {
         let first = rule(directive, "{TOOL} {params.x}");
@@ -756,6 +755,32 @@ fn compares_known_parts() {
         let expected: &[&str] = if param == text { &[] } else { &["map", "call"] };
         assert_eq!(ran_steps(folder.path(), &param), expected, "{directive}");
     }
+}
+
+/// A job that cannot be built while its temporary input is gone runs again, since nothing tells
+/// whether it changed; an error that has nothing to do with the input shows once it is there.
+#[test]
+fn repeats_unbuilt_jobs() {
+    let snakefile = "config['mode'] = 'fast'\nrule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    params: x=lambda wildcards, input: open(input[0]).read(), y='old'\n    container: 'docker://debian:11'\n    shell: 'unused'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n";
+    for (before, after) in [("'old'", "'new'"), ("debian:11", "debian:12"), ("", "")] {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+        assert_eq!(ran_steps(folder.path(), snakefile), ["map", "call"]);
+        let changed = snakefile.replace(before, after);
+        assert_eq!(
+            ran_steps(folder.path(), &changed),
+            ["map", "call"],
+            "{after}"
+        );
+    }
+    let snakefile = snakefile.replace(", input: open(input[0]).read()", ": config['mode']");
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    assert_eq!(ran_steps(folder.path(), &snakefile), ["map", "call"]);
+    assert!(ran_steps(folder.path(), &snakefile).is_empty());
+    let broken = snakefile.replace("config['mode'] = 'fast'", "");
+    let error = try_steps(folder.path(), &broken).unwrap_err();
+    assert!(error.message.contains("KeyError"), "{}", error.message);
 }
 
 /// A changed variable of an f-string counts also while the temporary input is gone, as
@@ -789,15 +814,22 @@ fn compares_stream_readers() {
 
 /// Runs `snakefile` in `folder`, where each job writes four bytes, and gives the steps.
 fn ran_steps(folder: &std::path::Path, snakefile: &str) -> Vec<String> {
+    try_steps(folder, snakefile).unwrap()
+}
+
+fn try_steps(
+    folder: &std::path::Path,
+    snakefile: &str,
+) -> Result<Vec<String>, workflow_graph::DriverError> {
     std::fs::write(folder.join("Snakefile"), snakefile).unwrap();
     let launch = Launch {
         target: folder.into(),
         scratch: folder.join("scratch"),
         ..Launch::default()
     };
-    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut driver = snakemake_runtime::driver(&launch)?;
     let mut steps = Vec::new();
-    let mut tasks = driver.start().unwrap();
+    let mut tasks = driver.start()?;
     while let Some(task) = tasks.pop() {
         let made = folder.join(format!("made-{}", task.step));
         std::fs::write(&made, "made").unwrap();
@@ -811,13 +843,13 @@ fn ran_steps(folder: &std::path::Path, snakefile: &str) -> Vec<String> {
             files: vec![file],
             ..Default::default()
         };
-        tasks.extend(driver.complete(outcome).unwrap());
+        tasks.extend(driver.complete(outcome)?);
         for delivery in driver.deliveries() {
             workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
             driver.delivered(&delivery).unwrap();
         }
         steps.push(task.step);
     }
-    driver.finish().unwrap();
-    steps
+    driver.finish()?;
+    Ok(steps)
 }

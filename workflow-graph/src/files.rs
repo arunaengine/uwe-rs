@@ -142,6 +142,13 @@ fn unfold_links(target: &Path) -> io::Result<()> {
         if !stored_output(&stored) {
             continue;
         }
+        // Another run may do the same, and a second swap would take away what it delivered since.
+        // A file system without locks goes on without one.
+        let lock = std::fs::File::open(parent)?;
+        let _ = lock.lock();
+        if !folder.is_symlink() {
+            continue;
+        }
         let staging = tempfile::tempdir_in(parent)?;
         let made = staging.path().join("output");
         std::fs::create_dir(&made)?;
@@ -545,6 +552,45 @@ mod tests {
                 assert_eq!(kept.count(), 2, "{mode:?}: nothing goes into the old run");
             }
         }
+    }
+
+    #[test]
+    fn overlapping_unfolds_keep() {
+        let folder = tempfile::tempdir().unwrap();
+        let stored = folder.path().join("store/runs/old/1/1/work/out");
+        std::fs::create_dir_all(&stored).unwrap();
+        for number in 0..100 {
+            std::fs::write(stored.join(format!("old{number}")), "old").unwrap();
+        }
+        std::fs::write(folder.path().join("new"), "new").unwrap();
+        for round in 0..50 {
+            let results = folder.path().join(format!("results{round}"));
+            std::fs::create_dir(&results).unwrap();
+            std::os::unix::fs::symlink(&stored, results.join("out")).unwrap();
+            let start = std::sync::Barrier::new(4);
+            let deliver = |name: &str| {
+                let delivery = Delivery {
+                    location: folder.path().join("new").to_string_lossy().into_owned(),
+                    target: results
+                        .join("out")
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    mode: DeliveryMode::Copy,
+                    overwrite: true,
+                };
+                start.wait();
+                LocalFiles.deliver(&delivery).unwrap();
+            };
+            std::thread::scope(|scope| {
+                for name in ["a", "b", "c", "d"] {
+                    scope.spawn(move || deliver(name));
+                }
+            });
+            let count = std::fs::read_dir(results.join("out")).unwrap().count();
+            assert_eq!(count, 104, "round {round}");
+        }
+        assert_eq!(std::fs::read_dir(&stored).unwrap().count(), 100);
     }
 
     #[test]

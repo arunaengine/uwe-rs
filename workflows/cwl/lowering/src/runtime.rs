@@ -36,15 +36,30 @@ pub fn object(scope: &Scope, version: Version) -> Result<String, String> {
 
 /// The resources of a tool as uwe's CWL driver gives them to its task, when no expression
 /// sets them and the cores are whole.
-pub fn resources(scope: &Scope, version: Version) -> Option<Resources> {
+pub fn resources(scope: &Scope, version: Version, on_machine: bool) -> Option<Resources> {
     let (cores, ram, tmpdir, outdir) = amounts(scope, version).ok()?;
     let mebibytes = |amount: f64| (amount.ceil() as u64).saturating_mul(1_048_576);
     (cores.fract() == 0.0).then(|| Resources {
         cpus: Some(cores as u32),
-        memory: Some(mebibytes(ram)),
+        memory: match on_machine {
+            true => most(scope).map(mebibytes),
+            false => Some(mebibytes(ram)),
+        },
         disk: Some(mebibytes(tmpdir).saturating_add(mebibytes(outdir))),
         gpus: None,
     })
+}
+
+/// The MiB of memory that a tool may use at most, where it states any as a number.
+fn most(scope: &Scope) -> Option<f64> {
+    let resource = scope.find(|class| match class {
+        RequirementClass::Resource(resource) => Some(resource),
+        _ => None,
+    })?;
+    match resource.ram_max.as_ref().or(resource.ram_min.as_ref()) {
+        Some(Dynamic::Value(value)) => Some(*value),
+        _ => None,
+    }
 }
 
 /// The cores, RAM, temporary and output folder sizes of a tool, in MiB, or why expressions
@@ -84,7 +99,7 @@ pub const LIMITS: &str = "runtime.limits";
 
 /// The code of the `runtime` object and of the task limits, by the inputs, when expressions
 /// set the resources, the time limit or `enableReuse`, as uwe's CWL driver computes them.
-pub fn computed(scope: &Scope, version: Version) -> Option<(String, String)> {
+pub fn computed(scope: &Scope, version: Version, on_machine: bool) -> Option<(String, String)> {
     let resource = scope.find(|class| match class {
         RequirementClass::Resource(resource) => Some(resource),
         _ => None,
@@ -120,7 +135,7 @@ pub fn computed(scope: &Scope, version: Version) -> Option<(String, String)> {
         .flatten()
         .any(|(min, max)| dynamic(min) || dynamic(max));
     // Cores that are not whole fit no task attribute.
-    let whole = resources(scope, version).is_some();
+    let whole = resources(scope, version, on_machine).is_some();
     if whole && !set && !matches!(time, Some(Dynamic::Expression(_))) && reuse.is_none() {
         return None;
     }
@@ -166,8 +181,17 @@ pub fn computed(scope: &Scope, version: Version) -> Option<(String, String)> {
         ),
         None => "var cache = null;".into(),
     };
+    let most = match (on_machine, pairs) {
+        (false, _) => "ram".to_owned(),
+        (true, Some([_, (min, max), ..])) => {
+            let least = format!("pick({}, null, null)", amount(min));
+            format!("pick({}, null, {least})", amount(max))
+        }
+        (true, None) => "null".into(),
+    };
     let limits = format!(
-        "${{ {base} {cache} return {{\"cpus\": cores, \"memory\": mib(ram), \
+        "${{ {base} {cache} var most = {most}; \
+         return {{\"cpus\": cores, \"memory\": most === null ? null : mib(most), \
          \"disk\": mib(tmpdir) + mib(outdir), \"time\": time > 0 ? time : null, \
          \"cache\": cache}}; }}"
     );

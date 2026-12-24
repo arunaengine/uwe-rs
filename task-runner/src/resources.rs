@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use task_model::{Measured, Placement, right_sized};
-use workflow_graph::Task;
+use workflow_graph::{Task, Writable};
 
 /// The bytes of the input files of a task, counted as the run database counts them: literal
 /// content, and local files that are not directories. `None` when no input has a known size.
@@ -22,10 +22,17 @@ pub fn input_bytes(task: &Task) -> Option<u64> {
 /// step used. A retry keeps what the task asks for, since the first attempt may have failed
 /// for lack of memory.
 pub fn placement(task: &Task, asked: &Placement, attempt: u32, measured: &[Measured]) -> Placement {
-    match attempt <= 1 && !measured.is_empty() {
-        true => right_sized(asked, input_bytes(task), measured),
-        false => asked.clone(),
+    if attempt > 1 || measured.is_empty() {
+        return asked.clone();
     }
+    let mut sized = right_sized(asked, input_bytes(task), measured);
+    // A killed attempt leaves partial work in a folder that it changes where it is, and a second
+    // attempt would add to it.
+    let in_place = |writable| matches!(writable, Writable::Shared | Writable::InPlace);
+    if task.inputs.iter().any(|input| in_place(input.writable)) {
+        sized.memory_bytes = asked.memory_bytes;
+    }
+    sized
 }
 
 #[cfg(test)]

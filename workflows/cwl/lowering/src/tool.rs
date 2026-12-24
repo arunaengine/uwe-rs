@@ -64,7 +64,7 @@ pub fn lower(
     process: &Process,
     tool: &CommandLineTool,
     scope: &Scope,
-    (base, image): (&Path, &str),
+    (base, image, on_machine): (&Path, &str, bool),
 ) -> Result<Lowered, String> {
     let mut task = Task {
         image: Some(image.to_owned()),
@@ -81,7 +81,7 @@ pub fn lower(
         ..Task::default()
     };
     let mut attributes = requirements::apply(scope, &mut task)?;
-    attributes.resources = runtime::resources(scope, process.version);
+    attributes.resources = runtime::resources(scope, process.version, on_machine);
     let named = crate::types::named(scope);
     let runtime = runtime::object(scope, process.version);
     let javascript = (scope.requirements.iter().chain(&scope.hints))
@@ -89,7 +89,7 @@ pub fn lower(
     let names: Vec<&str> = (process.inputs.iter())
         .map(|input| short_name(&input.id))
         .collect();
-    let computed = runtime::computed(scope, process.version);
+    let computed = runtime::computed(scope, process.version, on_machine);
     let given = format!("inputs[{:?}]", runtime::VALUES);
     // Code that the runner evaluates sees the `runtime` object of a task input when the
     // resources are computed. References stay references, which need no JavaScript.

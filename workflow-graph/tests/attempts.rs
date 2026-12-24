@@ -18,6 +18,7 @@ struct Tasks {
     first: Vec<Task>,
     retries: u32,
     heard: Vec<(TaskId, u32, i32)>,
+    started: Vec<(TaskId, u32)>,
     cancel_on_finish: Option<CancellationToken>,
     retry_success: Option<TaskId>,
 }
@@ -40,6 +41,10 @@ impl Driver for Tasks {
             return Ok(vec![task(outcome.id.0, &[])]);
         }
         Ok(Vec::new())
+    }
+
+    fn started(&mut self, task: TaskId, attempt: u32) {
+        self.started.push((task, attempt));
     }
 
     fn finish(&mut self) -> Result<(), DriverError> {
@@ -96,11 +101,12 @@ fn planning_receives_cancellation() {
 }
 
 /// Sleeps as long as each task says, in milliseconds by its id, and fails the attempts it is
-/// told to: with the machine, or with an exit code.
+/// told to: with the machine, with too little memory, or with an exit code.
 #[derive(Default)]
 struct Sleeper {
     sleep: HashMap<u64, u64>,
     machine_failures: HashMap<(u64, u32), ()>,
+    memory_failures: HashMap<(u64, u32), ()>,
     exit_codes: HashMap<(u64, u32), i32>,
     /// Whether an attempt saw the run stop.
     cancelled: Arc<Mutex<Vec<TaskId>>>,
@@ -112,6 +118,7 @@ impl Executor for Sleeper {
         let key = (id.0, attempt.number);
         let sleep = Duration::from_millis(self.sleep.get(&id.0).copied().unwrap_or(0));
         let machine = self.machine_failures.contains_key(&key);
+        let memory = self.memory_failures.contains_key(&key);
         let exit_code = self.exit_codes.get(&key).copied().unwrap_or(0);
         let cancelled = self.cancelled.clone();
         Running::new(async move {
@@ -128,11 +135,18 @@ impl Executor for Sleeper {
                     message: "the container engine went away".into(),
                 });
             }
-            Ok(Outcome {
+            let outcome = Outcome {
                 id,
                 exit_code,
                 ..Outcome::default()
-            })
+            };
+            if memory {
+                return Err(ExecuteError::Memory {
+                    task: attempt.task.name.clone(),
+                    outcome: Box::new(outcome),
+                });
+            }
+            Ok(outcome)
         })
     }
 }
@@ -240,6 +254,100 @@ fn retries_machine_failures() {
         "{:?}",
         execution.error
     );
+}
+
+#[test]
+fn memory_keeps_retries() {
+    // Task 1 then loses its machine and task 2 fails itself, with one retry for each.
+    let mut driver = Tasks {
+        first: vec![task(1, &[]), task(2, &[])],
+        retries: 1,
+        ..Tasks::default()
+    };
+    let mut executor = Sleeper {
+        machine_failures: HashMap::from([((1, 2), ())]),
+        memory_failures: HashMap::from([((1, 1), ()), ((2, 1), ())]),
+        exit_codes: HashMap::from([((1, 1), 137), ((2, 1), 137), ((2, 2), 3)]),
+        ..Sleeper::default()
+    };
+    let mut retries = Retries::default();
+    let execution = Engine::new(&mut executor)
+        .observer(&mut retries)
+        .retries(1)
+        .retry_delay(Duration::ZERO)
+        .run("memory", &mut driver);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let of = |id| retries.0.iter().filter(move |ended| ended.0 == TaskId(id));
+    let again = |id| of(id).map(|ended| (ended.1, ended.2)).collect::<Vec<_>>();
+    assert_eq!(again(1), [(1, true), (2, true), (3, false)]);
+    assert_eq!(again(2), [(1, true), (2, false), (3, false)]);
+    driver.heard.sort();
+    assert_eq!(
+        driver.heard,
+        [(TaskId(1), 2, 0), (TaskId(2), 1, 3), (TaskId(2), 2, 0)]
+    );
+    // It hears once of each start that it counts, so an observer notes no task twice.
+    driver.started.sort();
+    assert_eq!(
+        driver.started,
+        [
+            (TaskId(1), 1),
+            (TaskId(1), 2),
+            (TaskId(2), 1),
+            (TaskId(2), 2)
+        ]
+    );
+}
+
+/// A task that lost a process to its memory limit but ended with exit code 0 gave no result,
+/// so it must not count as a success when the run drains or stops before it runs again.
+#[test]
+fn starved_attempts_fail() {
+    struct Starved(CancellationToken);
+    impl Executor for Starved {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let id = attempt.task.id;
+            if id == TaskId(1) {
+                return Running::ended(Ok(Outcome {
+                    id,
+                    exit_code: 1,
+                    ..Outcome::default()
+                }));
+            }
+            self.0.cancel();
+            Running::ended(Err(ExecuteError::Memory {
+                task: attempt.task.name.clone(),
+                outcome: Box::new(Outcome {
+                    id,
+                    ..Outcome::default()
+                }),
+            }))
+        }
+    }
+    for stops in [false, true] {
+        let mut driver = Draining {
+            first: vec![task(1, &[]), task(2, &[])],
+            ..Draining::default()
+        };
+        let token = CancellationToken::new();
+        let mut executor = Starved(match stops {
+            true => token.clone(),
+            false => CancellationToken::new(),
+        });
+        let mut finished = Retries::default();
+        let execution = Engine::new(&mut executor)
+            .options(options(2, Order::AsAsked))
+            .cancel(token)
+            .observer(&mut finished)
+            .run("starved", &mut driver);
+        assert!(execution.error.is_some(), "stops {stops}");
+        assert!(finished.0.contains(&(TaskId(2), 1, false)), "stops {stops}");
+        assert_eq!(
+            execution.graph.nodes[1].exit_code,
+            Some(137),
+            "stops {stops}"
+        );
+    }
 }
 
 #[test]

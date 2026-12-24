@@ -208,6 +208,16 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
         for input in &task.inputs {
             let place = got.join(input.path.trim_start_matches('/'));
             let (source, target) = (&input.source, place.display());
+            let known = [host, &host.with_file_name("out"), root];
+            if input.directory
+                && !known
+                    .iter()
+                    .any(|known| Path::new(source).starts_with(known))
+            {
+                let above = Path::new(source).parent().unwrap().metadata().unwrap();
+                let mode = above.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "nobody else reaches the copy of a volume");
+            }
             std::fs::create_dir_all(place.parent().unwrap()).unwrap();
             match &input.content {
                 Some(content) => std::fs::write(&place, content).unwrap(),

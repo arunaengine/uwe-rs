@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -1044,10 +1045,11 @@ impl Run {
         true
     }
 
-    /// A new empty folder that lasts as long as the run.
+    /// A new empty folder that lasts as long as the run, in one that nobody else can enter.
     pub(crate) fn private_folder(&mut self) -> std::io::Result<PathBuf> {
         if self.folders.is_none() {
-            self.folders = Some(tempfile::tempdir()?);
+            let closed = std::fs::Permissions::from_mode(0o700);
+            self.folders = Some(tempfile::Builder::new().permissions(closed).tempdir()?);
         }
         let root = self
             .folders

@@ -173,6 +173,7 @@ const DATA: &str = "{name: data, mountPath: /data}";
 /// Runs a step for each script, one after the other, with the `mounts` of `host` as `data` and
 /// of a ConfigMap as `map`, and gives the warnings. `during` runs in `host` before the first one
 /// ends; a script after `&` runs beside the one before. As in a real run, a link comes as a file.
+/// The volume `out` is the folder `out` beside `host`, and `work` holds the relative outputs.
 fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<String> {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
@@ -187,7 +188,7 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
         templates.push_str(&format!("  - name: t{index}\n    container: {{image: alpine, command: [run], volumeMounts: [{mounts}]}}\n"));
     }
     let target = root.join("workflow.yaml");
-    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}, {{name: map, configMap: {{name: settings}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: settings}}\ndata: {{key: value}}\n", host.display())).unwrap();
+    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}, {{name: map, configMap: {{name: settings}}}}, {{name: out, hostPath: {{path: '{}', type: Directory}}}}]\n  volumeClaimTemplates: [{{metadata: {{name: claim}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: settings}}\ndata: {{key: value}}\n", host.display(), host.with_file_name("out").display())).unwrap();
     let documents = load_file(&target).unwrap();
     let library = Library::new();
     library.add_documents(0, documents.iter().cloned());
@@ -204,42 +205,54 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
             root.join(format!("got{index}")),
             root.join(format!("back{index}")),
         );
-        std::fs::create_dir(&got).unwrap();
-        let source = &task.inputs[0].source;
-        shell(
-            &got,
-            &format!(
-                "cp -R '{source}/.' .; find . -type l | while read link; do if [ -f $link ]; then cp --remove-destination $(readlink -f $link) $link; fi; done"
-            ),
-        );
-        for input in &task.inputs[1..] {
-            let file = got.join(input.path.strip_prefix("/data/").unwrap());
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, input.content.as_ref().unwrap()).unwrap();
+        std::fs::create_dir_all(got.join("work")).unwrap();
+        for input in &task.inputs {
+            let place = got.join(input.path.trim_start_matches('/'));
+            let (source, target) = (&input.source, place.display());
+            std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+            match &input.content {
+                Some(content) => std::fs::write(&place, content).unwrap(),
+                None if source.is_empty() => std::fs::create_dir_all(&place).unwrap(),
+                None if input.directory => shell(
+                    root,
+                    &format!(
+                        "mkdir -p {target}; cp -R '{source}/.' {target}; cd {target}; chmod -R u+rwX,a+rX .; find . -type l | while read link; do if [ -f $link ]; then cp --remove-destination $(readlink -f $link) $link; fi; done"
+                    ),
+                ),
+                None => shell(root, &format!("cp '{source}' {target}")),
+            }
         }
-        shell(&got, script.trim_start_matches('&'));
+        shell(&got.join("data"), script.trim_start_matches('&'));
         if index == 0 {
             shell(host, during);
         }
-        shell(
-            root,
-            &format!(
-                "mkdir {0}; cp -RL {1}/. {0} 2> /dev/null || true; chmod -R a+rX {0}",
-                back.display(),
-                got.display()
-            ),
-        );
-        let file = OutputFile {
-            path: task.outputs[0].clone(),
-            location: back.to_string_lossy().into_owned(),
-            directory: true,
-            ..OutputFile::default()
-        };
+        let mut files = Vec::new();
+        for (at, path) in task.outputs.iter().enumerate() {
+            let place = match path.strip_prefix('/') {
+                Some(path) => got.join(path),
+                None => got.join("work").join(path),
+            };
+            let target = back.join(at.to_string());
+            shell(
+                root,
+                &format!(
+                    "mkdir -p {0}; cp -RL {1}/. {0} 2> /dev/null || true; chmod -R a+rX {0}",
+                    target.display(),
+                    place.display()
+                ),
+            );
+            files.push(OutputFile {
+                path: path.clone(),
+                location: target.to_string_lossy().into_owned(),
+                directory: true,
+                ..OutputFile::default()
+            });
+        }
         tasks.extend(
             driver
                 .complete(Outcome {
                     id: task.id,
-                    files: vec![file],
+                    files,
                     ..Outcome::default()
                 })
                 .unwrap(),
@@ -441,9 +454,13 @@ fn hides_private_copies() {
             }
             open
         });
-        run_steps(host.path(), DATA, &["echo more >> secret"], ":");
+        let ran = std::panic::catch_unwind(|| {
+            run_steps(host.path(), DATA, &["echo more >> secret"], ":");
+        });
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        watcher.join().unwrap()
+        let seen = watcher.join().unwrap();
+        ran.unwrap();
+        seen
     });
     assert!(seen.is_empty(), "{seen:?}");
 }

@@ -176,9 +176,12 @@ impl Planner {
         }
     }
 
-    /// Forgets the plan except the jobs that have tasks, before planning again.
+    /// Forgets the plan except the jobs that have tasks and the jobs before those, which a
+    /// new plan would else hold twice, before planning again.
     pub fn reset(&mut self) {
-        self.index.retain(|_, job| self.fixed.contains(job));
+        let fixed: Vec<usize> = self.fixed.iter().copied().collect();
+        let kept: HashSet<usize> = self.ordered_jobs(&fixed).into_iter().collect();
+        self.index.retain(|_, job| kept.contains(job));
         self.producers.clear();
         self.failed.clear();
         self.stack.clear();

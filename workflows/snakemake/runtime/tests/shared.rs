@@ -1437,3 +1437,44 @@ rule sort:
     end(driver.as_mut(), &mut tasks, "first", "first");
     assert_eq!(steps(&tasks), ["agg", "align"]);
 }
+
+/// A checkpoint ends while one reader of an up to date file runs and another one waits: the
+/// new plan has the job of that file once, and a temporary file stays for the second reader.
+#[test]
+fn plans_producers_once() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "one.txt", "two.txt", "agg.txt"
+rule map:
+    input: "raw.txt"
+    output: temp("x.bam")
+    shell: "unused"
+rule one:
+    input: "x.bam"
+    output: "one.txt"
+    shell: "unused"
+rule slow:
+    output: "slow.txt"
+    shell: "unused"
+rule two:
+    input: "x.bam", "slow.txt"
+    output: "two.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    let folder = folder();
+    let work = folder.path().join("work");
+    aged(&work, "raw.txt", "raw", 2);
+    aged(&work, "x.bam", "bam", 1);
+    let mut driver = shared_driver(folder.path(), &snakefile);
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(steps(&tasks), ["one", "pick", "slow"]);
+    end(driver.as_mut(), &mut tasks, "pick", "raw.txt");
+    end(driver.as_mut(), &mut tasks, "one", "one");
+    assert!(work.join("x.bam").exists(), "a waiting job reads it");
+    end(driver.as_mut(), &mut tasks, "slow", "slow");
+    assert_eq!(steps(&tasks), ["agg", "two"]);
+    end(driver.as_mut(), &mut tasks, "two", "two");
+    assert!(!work.join("x.bam").exists(), "no job reads it anymore");
+}

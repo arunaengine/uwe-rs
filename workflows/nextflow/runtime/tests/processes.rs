@@ -447,6 +447,81 @@ fn applies_task_config() {
     assert_eq!(cpus.as_deref(), Some("4"));
 }
 
+/// A setting reads the others of its task with their values, in any order and from any place,
+/// as Nextflow's `TaskConfig` resolves them when they are read.
+#[test]
+fn resolves_dependent_settings() {
+    let asked = |directives: &str, text: &str| {
+        let source = format!("process P {{\n{directives}\nscript:\n'true'\n}}\nworkflow {{ P() }}");
+        let options = Options {
+            config: config(text),
+            ..Options::default()
+        };
+        run(&source, &options).map(|(tasks, _)| {
+            let mut asked: Vec<String> = (tasks[0].directives.iter())
+                .filter(|directive| &*directive.name != "resourceLimits")
+                .map(|directive| format!("{} {}", directive.name, directive.arguments[0]))
+                .collect();
+            asked.sort();
+            asked.join(", ")
+        })
+    };
+    for (directives, text, expected) in [
+        (
+            "",
+            "process { memory = { 2.GB * task.cpus }\n cpus = 4 }",
+            "cpus 4, memory 8 GB",
+        ),
+        (
+            "",
+            "process { queue = { task.memory >= 128.GB ? 'big' : task.time <= 48.h ? 'short' : 'long' }\n\
+             memory = { '16 GB' }\n time = { 1.h * task.cpus }\n cpus = { 64 * task.attempt } }",
+            "cpus 64, memory 16 GB, queue long, time 2d 16h",
+        ),
+        (
+            "cpus { 4 }\n memory { 2.GB * task.cpus }",
+            "process { withName: P { cpus = 8 } }",
+            "cpus 8, memory 16 GB",
+        ),
+        (
+            "memory 2.GB * task.cpus\n cpus 4",
+            "",
+            "cpus 4, memory 8 GB",
+        ),
+        (
+            "cpus 16\n memory { 2.GB * task.cpus }",
+            "process { resourceLimits = [cpus: 4, memory: 6.GB]\n queue = { \"q${task.memory.toGiga()}\" } }",
+            "cpus 4, memory 6 GB, queue q6",
+        ),
+        (
+            "cpus '8'\n memory { 2.GB * task.cpus }",
+            "process { resourceLimits = [cpus: 4] }",
+            "cpus 4, memory 8 GB",
+        ),
+        (
+            "resourceLimits cpus: 2\n resourceLimits cpus: 8\n cpus 16\n memory { 1.GB * task.cpus }",
+            "",
+            "cpus 8, memory 8 GB",
+        ),
+    ] {
+        let asked = asked(directives, text);
+        assert_eq!(asked.as_deref(), Ok(expected), "{directives} {text}");
+    }
+    let cycle = asked(
+        "",
+        "process { cpus = { task.memory ? 2 : 1 }\n memory = { 2.GB * task.cpus } }",
+    );
+    assert!(cycle.unwrap_err().contains("StackOverflowError"));
+}
+
+#[test]
+fn settings_read_inputs() {
+    let source =
+        "process P {\ntag \"task $it\"\ninput:\nval it\nscript:\n'true'\n}\nworkflow { P('a') }";
+    let (tasks, _) = run(source, &Options::default()).expect("runs");
+    assert_eq!(tasks[0].directives[0].arguments[0].to_string(), "task a");
+}
+
 /// A tag of the config that fails names the task by its index, as Nextflow's
 /// `TaskRun.getName` ignores the error.
 #[test]

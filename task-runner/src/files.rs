@@ -146,7 +146,10 @@ impl Files for StorageFiles {
         LocalFiles.deliver(&Delivery {
             location: local.to_string_lossy().into_owned(),
             target: delivery.target.clone(),
-            mode: DeliveryMode::Copy,
+            mode: match delivery.mode {
+                DeliveryMode::Merge => DeliveryMode::Merge,
+                _ => DeliveryMode::Copy,
+            },
             overwrite: delivery.overwrite,
         })
     }
@@ -436,6 +439,34 @@ mod tests {
         // Drivers read a remote location through a local copy.
         let copy = files.local("s3://store/runs/1/x.txt").unwrap();
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn merges_remote_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let files = StorageFiles::new(&folders(root.path()), root.path().join("downloads"));
+        let write = |name: &str, text: &str| {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("store/runs/1/tree/a.txt", "new");
+        let here = root.path().join("here/tree").to_string_lossy().into_owned();
+        // Into a folder of this machine, and into one behind an address.
+        for (folder, target) in [("here", here.as_str()), ("results", "s3://results/tree")] {
+            write(&format!("{folder}/tree/a.txt"), "old");
+            write(&format!("{folder}/tree/notes.txt"), "mine");
+            let delivery = Delivery {
+                location: "s3://store/runs/1/tree".into(),
+                target: target.to_owned(),
+                mode: DeliveryMode::Merge,
+                overwrite: true,
+            };
+            files.deliver(&delivery).unwrap();
+            let read = |name: &str| std::fs::read_to_string(root.path().join(folder).join(name));
+            assert_eq!(read("tree/a.txt").unwrap(), "new");
+            assert_eq!(read("tree/notes.txt").ok().as_deref(), Some("mine"));
+        }
     }
 
     #[test]

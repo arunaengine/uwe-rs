@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 use wdl_runtime::{Options, WdlDriver};
-use workflow_graph::{Driver, Launch, Order, RunOptions, Simulator, Task, execute_with};
+use workflow_graph::{
+    Driver, Files, Launch, LocalFiles, Order, RunOptions, Simulator, Task, execute_with,
+};
 
 fn demo(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -302,6 +304,51 @@ fn keeps_delivered_sources() {
     );
     let results = driver.results().expect("the results");
     assert_eq!(results["pass.result"], json!(data.to_string_lossy()));
+}
+
+#[test]
+fn keeps_existing_files() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("makes the folder");
+        std::fs::write(&path, text).expect("writes a file");
+        path
+    };
+    let document = "version 1.2\n\nworkflow pass {\n  input {\n    Directory given\n    File one\n  }\n  \
+        output {\n    Directory tree = given\n    File note = one\n  }\n}\n";
+    let made = write("made/data/a.txt", "new");
+    let given = json!({"pass.given": made.parent(), "pass.one": write("made/one.txt", "new")});
+    let launch = Launch {
+        target: write("pass.wdl", document),
+        inputs: Some(write("inputs.json", &given.to_string())),
+        scratch: root.join("scratch"),
+        output_dir: Some(root.join("out")),
+        ..Launch::default()
+    };
+    let notes = [
+        write("out/tree/data/notes.txt", "mine"),
+        write("out/note/one.txt/notes.txt", "mine"),
+    ];
+    let options = Options {
+        print: false,
+        ..Options::default()
+    };
+    let mut driver = WdlDriver::new(&launch, options).expect("a driver");
+    assert!(driver.start().expect("starts").is_empty(), "no calls");
+    driver.finish().expect("finishes");
+    // The folder merges into the one there, and the file replaces no folder.
+    let delivered: Vec<bool> = (driver.deliveries().iter())
+        .map(|delivery| LocalFiles.deliver(delivery).is_ok())
+        .collect();
+    let kept = notes.map(|path| std::fs::read_to_string(path).unwrap_or_default());
+    assert_eq!(
+        (delivered, kept),
+        (vec![true, false], ["mine".to_owned(), "mine".to_owned()])
+    );
+    let merged = std::fs::read_to_string(root.join("out/tree/data/a.txt"));
+    assert_eq!(merged.expect("the new file"), "new");
 }
 
 #[test]

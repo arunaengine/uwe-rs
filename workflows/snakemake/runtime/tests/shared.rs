@@ -1282,6 +1282,15 @@ fn end(
     step: &str,
     text: &str,
 ) {
+    try_end(driver, tasks, step, text).unwrap();
+}
+
+fn try_end(
+    driver: &mut dyn workflow_graph::Driver,
+    tasks: &mut Vec<workflow_graph::Task>,
+    step: &str,
+    text: &str,
+) -> Result<(), workflow_graph::DriverError> {
     let position = tasks.iter().position(|task| task.step == step);
     let task = tasks.remove(position.expect("a running task"));
     std::fs::write(&task.outputs[0], text).unwrap();
@@ -1295,7 +1304,8 @@ fn end(
         files: vec![file],
         ..Outcome::default()
     };
-    tasks.extend(driver.complete(outcome).unwrap());
+    tasks.extend(driver.complete(outcome)?);
+    Ok(())
 }
 
 /// The steps of the running tasks in the order of their names.
@@ -1436,6 +1446,106 @@ rule sort:
     assert_eq!(steps(&tasks), ["agg", "first"]);
     end(driver.as_mut(), &mut tasks, "first", "first");
     assert_eq!(steps(&tasks), ["agg", "align"]);
+}
+
+/// The folder of a run whose `aligned.txt` is incomplete by a record in `marks`.
+fn half_aligned(marks: &str, settings: &str) -> tempfile::TempDir {
+    let folder = folder();
+    let work = folder.path().join("work");
+    aged(&work, "raw.txt", "raw", 2);
+    aged(&work, "aligned.txt", "half", 1);
+    let marks = work.join(".snakemake").join(marks);
+    std::fs::create_dir_all(&marks).unwrap();
+    // Snakemake names the record by the URL-safe Base64 of the path.
+    std::fs::write(marks.join("YWxpZ25lZC50eHQ="), "{}").unwrap();
+    let profile = work.join("profiles/default");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), settings).unwrap();
+    folder
+}
+
+/// `rerun-incomplete` cannot make a file again whose rule `allowed-rules` excludes, so the file
+/// stops the run as without that setting, whether a job reads it or the target asks for it.
+#[test]
+fn stops_unmade_incomplete() {
+    // The record of a job of Snakemake, and the one of uwe for a delivery that did not end.
+    for marks in ["incomplete", "uwe-incomplete"] {
+        for (asked, allowed) in [
+            (r#""sorted.txt", "agg.txt""#, "all, sort, pick, agg"),
+            (r#""sorted.txt", "agg.txt""#, "all, pick, agg"),
+            (r#""aligned.txt""#, "all, pick, agg"),
+        ] {
+            let snakefile = format!(
+                r#"
+rule all:
+    input: {asked}
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+rule sort:
+    input: "aligned.txt"
+    output: "sorted.txt"
+    shell: "unused"
+{PICK}"#
+            );
+            let settings = format!("rerun-incomplete: true\nallowed-rules: [{allowed}]\n");
+            let folder = half_aligned(marks, &settings);
+            let started = shared_driver(folder.path(), &snakefile).start();
+            let message =
+                started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+            let stops = message.contains("IncompleteFilesException");
+            assert!(
+                stops && message.ends_with("\naligned.txt"),
+                "{marks}, {asked}: {message}"
+            );
+        }
+    }
+}
+
+/// The same file stops the run when only a checkpoint brings its job into the plan.
+#[test]
+fn stops_picked_incomplete() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "agg.txt"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    for marks in ["incomplete", "uwe-incomplete"] {
+        for rerun in [false, true] {
+            let settings = format!("rerun-incomplete: {rerun}\nallowed-rules: [all, pick, agg]\n");
+            let folder = half_aligned(marks, &settings);
+            let mut driver = shared_driver(folder.path(), &snakefile);
+            let mut tasks = driver.start().unwrap();
+            assert_eq!(steps(&tasks), ["pick"]);
+            let ended = try_end(driver.as_mut(), &mut tasks, "pick", "aligned.txt");
+            let message = ended.map_or_else(|error| error.message, |()| steps(&tasks).join(" "));
+            let stops = message.contains("IncompleteFilesException");
+            assert!(stops, "{marks}, {rerun}: {message}");
+        }
+    }
+}
+
+/// The incomplete file of a checkpoint that `allowed-rules` excludes stops the run as well,
+/// though only the input function of a job reads it.
+#[test]
+fn stops_unmade_checkpoint() {
+    let snakefile = format!("rule all:\n    input: \"agg.txt\"\n{PICK}");
+    let settings = "rerun-incomplete: true\nallowed-rules: [all, agg]\n";
+    let folder = half_aligned("incomplete", settings);
+    let work = folder.path().join("work");
+    aged(&work, "choice.txt", "raw.txt", 1);
+    let started = shared_driver(folder.path(), &snakefile).start();
+    assert_eq!(steps(&started.unwrap()), ["agg"], "a whole file");
+    std::fs::write(work.join(".snakemake/incomplete/Y2hvaWNlLnR4dA=="), "{}").unwrap();
+    let started = shared_driver(folder.path(), &snakefile).start();
+    let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+    assert!(message.ends_with("\nchoice.txt"), "{message}");
 }
 
 /// A checkpoint ends while one reader of an up to date file runs and another one waits: the

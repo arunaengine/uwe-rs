@@ -743,6 +743,39 @@ fn finalizes_collected_files() {
     );
 }
 
+/// The entries of files join as bytes, like gzip files, also beside texts and without their
+/// first lines.
+#[test]
+fn collects_binary_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path().display();
+    let (a, b) = (b"h\n\x1f\x8b\x08\x00\n", b"h\n\xff\xe9\r\n\x00");
+    std::fs::write(directory.path().join("a.bin"), a).unwrap();
+    std::fs::write(directory.path().join("b.bin"), b).unwrap();
+    for (options, expected) in [
+        ("sort: { it.name }", [&a[..], b].concat()),
+        ("sort: { it.name }, skip: 1", [&a[2..], &b[2..]].concat()),
+        (
+            "sort: { it.name }, keepHeader: true, newLine: true",
+            [&a[..], b"\n", &b[2..], b"\n"].concat(),
+        ),
+        ("sort: false, seed: 'é'", ["é".as_bytes(), a, b].concat()),
+    ] {
+        run(&format!(
+            "channel.fromPath(['{d}/a.bin', '{d}/b.bin']).collectFile(name: 'all.gz', storeDir: '{d}', {options})"
+        ))
+        .unwrap();
+        let joined = std::fs::read(directory.path().join("all.gz")).unwrap();
+        assert_eq!(joined, expected, "{options}");
+    }
+    run(&format!(
+        "channel.of(['mixed', 'é\\n', file('{d}/a.bin')]).collectFile(sort: false, storeDir: '{d}')"
+    ))
+    .unwrap();
+    let mixed = std::fs::read(directory.path().join("mixed")).unwrap();
+    assert_eq!(mixed, ["é\n".as_bytes(), a].concat());
+}
+
 #[test]
 fn preserves_collection_sorting() {
     let directory = tempfile::tempdir().unwrap();
@@ -1197,4 +1230,63 @@ fn keeps_split_results() {
         "file r.fq.3.3 '@r5\\nA\\n+\\n!'",
     ];
     assert_eq!(printed, expected);
+}
+
+/// `pe` and a list as `elem` split the files of a tuple in step, as Nextflow's `SplitOp` does.
+#[test]
+fn splits_paired_reads() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let reads = |mate: &str, count: usize| -> String {
+        (1..=count)
+            .map(|read| format!("@r{read}/{mate}\nAC\n+\nII\n"))
+            .collect()
+    };
+    for (name, count) in [("s_1.fq", 3), ("s_2.fq", 3), ("short_2.fq", 2)] {
+        let mate = if name == "s_1.fq" { "1" } else { "2" };
+        std::fs::write(directory.path().join(name), reads(mate, count)).expect("writes the file");
+    }
+    let d = directory.path().display();
+    let ids = "{ k, a, b -> [k, a, b].collect { (it instanceof Path ? it.text : it).findAll(/r\\d.\\d/) ?: it } }";
+    let expected = ["[s, [r1/1, r2/1], [r1/2, r2/2]]", "[s, [r3/1], [r3/2]]"];
+    for options in [
+        "pe: true",
+        "elem: [1, 2]",
+        "pe: true, file: true",
+        "pe: true, file: 'part'",
+    ] {
+        let body = format!(
+            "channel.fromFilePairs('{d}/s_{{1,2}}.fq', flat: true).splitFastq(by: 2, {options}).view {ids}"
+        );
+        assert_eq!(lines(&body), expected, "{options}");
+    }
+    let source = format!("channel.of(['s', file('{d}/s_1.fq'), file('{d}/short_2.fq')])");
+    for (operator, message) in [
+        (
+            "splitFastq(by: 2, pe: true)",
+            "the paired files have different numbers of records",
+        ),
+        (
+            "map { it[0..1] }.splitFastq(pe: true)",
+            "`pe` needs two files in every tuple",
+        ),
+        (
+            "splitFastq(pe: true, elem: 1)",
+            "Parameter `pe` and `elem` conflicts",
+        ),
+        (
+            "map { it[0..1] }.splitFastq(elem: [1, 2], limit: 1)",
+            "`elem` names an element that a tuple does not have",
+        ),
+        (
+            "splitFastq(elem: [-1, -2])",
+            "Parameter `elem` has a negative index",
+        ),
+        (
+            "splitText(pe: true)",
+            "Unknown argument 'pe' for operator 'splitText'",
+        ),
+    ] {
+        let error = run(&format!("{source}.{operator}.view()")).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
 }

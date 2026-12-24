@@ -11,8 +11,10 @@ use serde_json::{Map, Value, json};
 use super::Backend;
 use crate::Resume;
 use crate::application::Policy;
+use crate::arguments::Arguments;
 use crate::forms::Form;
 use crate::run::{RunRequest, Settings};
+use crate::setup::Defaults;
 
 /// A text that is given and not empty.
 fn given(text: &Option<String>) -> Option<&str> {
@@ -280,9 +282,20 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "the command line of run {id} is not valid: {message}"
         ))
     })?;
+    if let Some(preset) = &given.preset {
+        return Err(Refusal::failed(format!(
+            "run {id} took values from the preset {preset}; start it with `uwe run -preset \
+             {preset}` and the same inputs and options"
+        )));
+    }
     if given.inputs.is_some() && inputs.is_none() {
         return Err(Refusal::failed(format!(
             "run {id} took its parameters from a file; repeat it with `uwe repeat {id}`"
+        )));
+    }
+    if let Some(option) = unkept(&given, &configured(backend)?) {
+        return Err(Refusal::failed(format!(
+            "a repeat from this page would lose `{option}` of run {id}; use `uwe repeat {id}`"
         )));
     }
     let executor = match run.simulated {
@@ -313,6 +326,63 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         output_dir: (given.output_dir).map(|folder| folder.to_string_lossy().into_owned()),
         ..LaunchRequest::default()
     })
+}
+
+/// The defaults that the config files of the server give each of its runs.
+fn configured(backend: &Backend) -> Result<Defaults, Refusal> {
+    let options = &backend.options;
+    let defaults = match options.setup.as_ref().map(|make| make().config) {
+        Some(Some(config)) => Defaults::from_config(&config),
+        Some(None) => Ok(Defaults::default()),
+        None => Defaults::load(&Arguments {
+            config_file: options.config_file.clone(),
+            ..Arguments::default()
+        }),
+    };
+    defaults.map_err(|failure| Refusal::failed(failure.message))
+}
+
+/// The first option of a recorded run that a launch request has no field for, other than where
+/// the run kept its records and showed its progress, and what the server is `configured` for.
+fn unkept(given: &Arguments, configured: &Defaults) -> Option<String> {
+    let rest = Arguments {
+        target: None,
+        language: None,
+        revision: None,
+        latest: false,
+        executor: None,
+        profiles: None,
+        targets: given.targets.iter().skip(1).cloned().collect(),
+        params: Vec::new(),
+        inputs: None,
+        no_network: false,
+        no_cache: false,
+        default_image: None,
+        output_dir: None,
+        config_file: None,
+        database: None,
+        store: None,
+        task_seconds: given
+            .task_seconds
+            .filter(|time| configured.task_seconds != Some(*time)),
+        machine_retries: given
+            .machine_retries
+            .filter(|count| configured.machine_retries != Some(*count)),
+        retry_delay_ms: given
+            .retry_delay_ms
+            .filter(|delay| configured.retry_delay_ms != Some(*delay)),
+        graph: None,
+        view: None,
+        direction: None,
+        fold: None,
+        format: None,
+        report: None,
+        page: false,
+        address: None,
+        port: None,
+        ..given.clone()
+    };
+    crate::record::run_arguments(&rest).into_iter().nth(1)
 }
 
 #[cfg(test)]
@@ -433,6 +503,16 @@ mod tests {
                 "run",
                 "main.nf",
                 "-lowered",
+                "-uwe-config",
+                "/etc/uwe.toml",
+                "-database",
+                "/data/runs.sqlite",
+                "-store",
+                "/data/store",
+                "-graph",
+                "run.svg",
+                "-view",
+                "steps",
                 "-no-network",
                 "-no-cache",
                 "-default-image",
@@ -443,12 +523,17 @@ mod tests {
                 "x",
             ],
         ];
-        // A line that does not read, one that names only the run it repeats, and one whose
-        // parameters are in a file.
-        let refused: [&[&str]; 3] = [
+        // A line that does not read, one that names only the run it repeats, one whose
+        // parameters are in a file, and options that a request has no field for.
+        let refused: [&[&str]; 8] = [
             &["run", "main.nf", "-no-network", "-gone"],
             &["repeat", "offline"],
             &["run", "main.nf", "-inputs", "params.json"],
+            &["run", "main.nf", "--until", "align", "--"],
+            &["run", "main.nf", "-task-minutes", "30"],
+            &["run", "main.nf", "-strict-provenance"],
+            &["run", "-preset", "demo", "-inputs", "params.json"],
+            &["run", "Snakefile", "one.txt", "two.txt"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {
             record(&store, &format!("run-{index}"), words);
@@ -472,8 +557,44 @@ mod tests {
         }
         for index in lines.len()..lines.len() + refused.len() {
             let request = runtime.block_on(recorded(&backend, &format!("run-{index}")));
-            assert!(request.is_err(), "run-{index}");
+            let message = request.err().map(|refusal| refusal.message);
+            let message = message.unwrap_or_else(|| panic!("run-{index} is refused"));
+            let preset = refused[index - lines.len()].contains(&"-preset");
+            assert_eq!(message.contains("-preset demo"), preset, "{message}");
         }
+    }
+
+    /// A run of the server records the limits that its config file gives every run.
+    #[test]
+    fn repeats_configured_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("uwe.toml");
+        let text = "[executor]\ntask_minutes = 30\n[retry]\nmachine_count = 5\n";
+        std::fs::write(&config, text).unwrap();
+        let store = Arc::new(MemoryStore::new().unwrap());
+        let words = |minutes| {
+            [
+                "run",
+                "main.nf",
+                "-task-minutes",
+                minutes,
+                "-machine-retries",
+                "5",
+            ]
+        };
+        record(&store, "configured", &words("30"));
+        record(&store, "typed", &words("10"));
+        let mut backend = backend(root.path(), store);
+        backend.options.setup = Some(Arc::new(move || {
+            crate::setup::Setup::from_files(std::slice::from_ref(&config), &Default::default())
+                .unwrap()
+        }));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(recorded(&backend, "configured")).is_ok());
+        let refusal = runtime.block_on(recorded(&backend, "typed")).err();
+        assert!(refusal.unwrap().message.contains("`-task-minutes`"));
     }
 
     #[test]

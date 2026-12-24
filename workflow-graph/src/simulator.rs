@@ -328,7 +328,7 @@ fn sized(file: &Path) -> Option<u64> {
 }
 
 /// `sha256:<hex>` of a file, read in parts.
-fn digest(file: &Path) -> std::io::Result<String> {
+pub fn digest(file: &Path) -> std::io::Result<String> {
     use sha2::Digest as _;
     use std::io::Read as _;
     let mut hasher = sha2::Sha256::new();

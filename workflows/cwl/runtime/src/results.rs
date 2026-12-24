@@ -95,6 +95,7 @@ fn relocate(
                     }
                     number += 1;
                 }
+                destination(&selected)?;
                 used.insert(selected.clone());
             }
             let folder = selected.as_path();
@@ -120,7 +121,7 @@ fn relocate(
                 overwrite: true,
                 location: source.to_string_lossy().into_owned(),
                 target: target.to_string_lossy().into_owned(),
-                mode: DeliveryMode::Copy,
+                mode: DeliveryMode::Merge,
             });
             name(map, &source, &target);
             if let Some(Value::List(secondary)) = map.get_mut("secondaryFiles") {
@@ -160,24 +161,21 @@ fn basename(map: &Map) -> Result<String, String> {
     Ok(name)
 }
 
+/// Refuses a link at a new place below the output folder. The folder that holds it was checked
+/// before, and the output folder itself may lie behind links of the user.
 fn destination(path: &Path) -> Result<(), String> {
     if path.to_string_lossy().contains("://") {
         return Ok(());
     }
-    for ancestor in path.ancestors() {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!(
-                    "the output destination {} is a symbolic link",
-                    ancestor.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("cannot inspect {}: {error}", ancestor.display())),
-        }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "the output destination {} is a symbolic link",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
     }
-    Ok(())
 }
 
 /// Writes a file literal with its `contents`, or makes a directory literal with its `listing`
@@ -353,6 +351,40 @@ mod tests {
             std::fs::read_to_string(sentinel).expect("sentinel"),
             "original"
         );
+    }
+
+    #[test]
+    fn delivers_through_links() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).expect("a folder");
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).expect("symlink");
+        for (out, place) in [
+            (alias.clone(), real.clone()),
+            (alias.join("a/b"), real.join("a/b")),
+        ] {
+            let text = "{lit: {class: File, basename: lit, contents: text}, \
+                        out: {class: File, location: 'file:///s/x.txt'}}";
+            let Value::Map(mut outputs) = Value::parse(text).expect("YAML") else {
+                panic!("map")
+            };
+            let deliveries = deliver(&mut outputs, &out).expect("a link above the outputs");
+            assert_eq!(Path::new(&deliveries[0].target), out.join("x.txt"));
+            let written = std::fs::read_to_string(place.join("lit"));
+            assert_eq!(written.expect("the literal"), "text");
+        }
+        // A link that is there for the numbered folder of a taken name is refused.
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).expect("a folder");
+        std::os::unix::fs::symlink(&outside, real.join("same-2")).expect("symlink");
+        let text = "{out: [{class: File, basename: same, contents: first}, \
+                    {class: File, basename: same, contents: second}]}";
+        let Value::Map(mut outputs) = Value::parse(text).expect("YAML") else {
+            panic!("map")
+        };
+        assert!(deliver(&mut outputs, &alias).is_err());
+        assert!(!outside.join("same").exists());
     }
 
     #[test]

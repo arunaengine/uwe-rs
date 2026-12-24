@@ -797,6 +797,13 @@ fn leaves_forbidden_rules() {
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("config.yaml"), "allowed-rules: [map]\n").unwrap();
         assert!(ran_steps(folder.path(), second).is_empty(), "{second}");
+        // New raw data runs the allowed rule, and the result of the other one stays.
+        let raw = (std::fs::File::options().write(true))
+            .open(folder.path().join("raw.txt"))
+            .unwrap();
+        raw.set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(ran_steps(folder.path(), second), ["map"], "{second}");
     }
 }
 

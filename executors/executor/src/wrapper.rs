@@ -379,6 +379,7 @@ collect() {
         fi
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
+        match=${match%/}
         case $match in
             /*) place=$control/root$match keep=-p dot= ;;
             *) place=${outbox:+$outbox/$match} keep= dot=./ ;;

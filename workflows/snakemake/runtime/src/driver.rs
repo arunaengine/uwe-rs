@@ -602,41 +602,53 @@ impl Session {
         // job that ran in place, of uwe or of Snakemake, stop the run unless the profile sets
         // `rerun-incomplete`, which also counts for jobs that wait when the run plans again.
         let started = |job: &usize| self.tasks.contains_key(job);
-        if self.tasks.is_empty() || self.state.borrow().profile.rerun_incomplete {
-            let mut incomplete = Vec::new();
-            for job in self.order.iter().filter(|job| !started(job)) {
-                let outputs = (planner.jobs[*job].output.values.iter())
-                    .filter(|value| value.tag("service").is_none())
-                    .filter_map(Value::as_str);
-                for output in outputs {
-                    let marked =
-                        crate::metadata::snakemake_incomplete(&self.workdir, output).is_file();
-                    let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
-                    if marked && std::fs::symlink_metadata(path).is_ok() {
-                        incomplete.push((*job, output.to_owned()));
-                    }
+        let runs = |job: usize| planner.runs(planner.jobs[job].rule);
+        let rerun = self.state.borrow().profile.rerun_incomplete;
+        let mut incomplete = Vec::new();
+        for job in self.order.iter().filter(|job| !started(job)) {
+            if runs(*job) && !rerun && !self.tasks.is_empty() {
+                continue;
+            }
+            let outputs = (planner.jobs[*job].output.values.iter())
+                .filter(|value| value.tag("service").is_none())
+                .filter_map(Value::as_str);
+            for output in outputs {
+                // An allowed job makes an output again whose delivery did not end, see below.
+                let marked = crate::metadata::snakemake_incomplete(&self.workdir, output).is_file()
+                    || !runs(*job)
+                        && crate::metadata::incomplete_path(&self.workdir, output).is_file();
+                let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
+                if marked && std::fs::symlink_metadata(path).is_ok() {
+                    incomplete.push((*job, output.to_owned()));
                 }
             }
-            if !incomplete.is_empty() && !self.state.borrow().profile.rerun_incomplete {
-                let files: Vec<&str> = incomplete.iter().map(|(_, file)| file.as_str()).collect();
-                let message = format!(
-                    "IncompleteFilesException: The files below seem to be incomplete. If you are \
-                     sure that certain files are not incomplete, mark them as complete by \
-                     removing their records in .snakemake/incomplete. To re-generate the \
-                     files, set \
-                     `rerun-incomplete: true` in a profile.\nIncomplete files:\n{}",
-                    files.join("\n")
-                );
-                return Err(DriverError::new(message));
-            }
-            for (job, _) in incomplete {
-                self.needrun.insert(job, true);
-            }
+        }
+        // `rerun-incomplete` cannot help where `allowed-rules` keeps the job from running.
+        let files: Vec<&str> = (incomplete.iter())
+            .filter(|(job, _)| !rerun || !runs(*job))
+            .map(|(_, file)| file.as_str())
+            .collect();
+        if !files.is_empty() {
+            let message = format!(
+                "IncompleteFilesException: The files below seem to be incomplete. If you are \
+                 sure that certain files are not incomplete, mark them as complete by \
+                 removing their records in .snakemake/incomplete and .snakemake/uwe-incomplete. \
+                 To re-generate the files, set `rerun-incomplete: true` in a profile that does \
+                 not exclude their rules with `allowed-rules`.\nIncomplete files:\n{}",
+                files.join("\n")
+            );
+            return Err(DriverError::new(message));
+        }
+        for (job, _) in incomplete {
+            self.needrun.insert(job, true);
         }
         self.prepared.clear();
         if !self.launch.simulated {
             for job in &self.order {
                 let entry = &planner.jobs[*job];
+                if !planner.runs(entry.rule) {
+                    continue;
+                }
                 if entry
                     .dependencies
                     .iter()
@@ -675,7 +687,7 @@ impl Session {
                 }
                 let recorded =
                     |output: &&str| crate::metadata::signature_path(&self.workdir, output).exists();
-                if !planner.runs(entry.rule) || !outputs.iter().any(recorded) {
+                if !outputs.iter().any(recorded) {
                     continue;
                 }
                 let state = self.state.borrow();
@@ -848,6 +860,9 @@ impl Session {
             ));
         }
         for job in &self.order {
+            if !planner.runs(planner.jobs[*job].rule) {
+                continue;
+            }
             if planner.jobs[*job]
                 .dependencies
                 .iter()

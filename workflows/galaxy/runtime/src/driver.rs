@@ -491,7 +491,7 @@ impl Driver for GalaxyDriver {
                         self.deliveries.push(Delivery {
                             location: file.location.clone(),
                             target: target.clone(),
-                            mode: DeliveryMode::Copy,
+                            mode: DeliveryMode::Merge,
                             overwrite: true,
                         });
                         target

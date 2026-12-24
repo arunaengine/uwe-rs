@@ -9,12 +9,13 @@ use std::rc::Rc;
 
 use nextflow_config::ProcessSettings;
 use nextflow_evaluator::exception::Exception;
+use nextflow_evaluator::interpreter::glob::{FileType, is_glob};
 use nextflow_evaluator::interpreter::{
     Error, Interpreter, RenderedOutput, RenderedPart, TaskDirective, TaskFrame,
 };
 use nextflow_evaluator::lower::AGENT_DIRECTIVES;
 use nextflow_evaluator::lowered::{Input, Module, Process};
-use nextflow_evaluator::units::{parse_duration, parse_memory};
+use nextflow_evaluator::units::{resource, resource_limit};
 use nextflow_evaluator::value::{ChannelId, Key, ListKind, MapKind, PathValue, Value};
 use nextflow_parser::ast::BodyKind;
 use nextflow_plugins::observer::Part;
@@ -129,6 +130,8 @@ pub struct TaskOutcome {
     pub failure: Option<Error>,
     /// The output files: their name relative to the task directory, and where they are now.
     pub files: Vec<(String, PathValue)>,
+    /// The names of those output files that are folders.
+    pub folders: Vec<String>,
     pub stdout: String,
     pub env: HashMap<String, String>,
     /// The output of each `eval` command, in the order of the request.
@@ -186,7 +189,7 @@ pub(crate) struct Limits {
 pub(crate) struct Asked {
     pub request: TaskRequest,
     pub flight: InFlight,
-    pub stored: Option<Vec<(String, PathValue)>>,
+    pub stored: Option<TaskOutcome>,
 }
 
 /// How a finished attempt ended, by its outputs.
@@ -492,15 +495,8 @@ impl ProcessNode {
         };
         let id = request.id;
         self.pending.insert(id, flight);
-        if let Some(files) = stored {
-            self.complete(
-                context,
-                TaskOutcome {
-                    id,
-                    files,
-                    ..TaskOutcome::default()
-                },
-            )?;
+        if let Some(stored) = stored {
+            self.complete(context, TaskOutcome { id, ..stored })?;
         } else {
             context.request(request);
         }
@@ -529,17 +525,41 @@ impl Binding {
         };
         for (name, value) in &self.settings.selected {
             if &**name != "ext" && !own.contains(name) {
-                let value = setting(interpreter, frame, name, value, base)?;
                 directives.retain(|directive| directive.name != *name);
-                directives.extend(value);
+                let (name, arguments) = (name.clone(), vec![value.clone()]);
+                directives.push(TaskDirective { name, arguments });
             }
         }
         for (name, value) in &self.settings.defaults {
             let current = directives.iter().find(|directive| directive.name == *name);
             if &**name != "ext" && current.is_none_or(built_in_default) {
-                let value = setting(interpreter, frame, name, value, base)?;
                 directives.retain(|directive| directive.name != *name);
-                directives.extend(value);
+                let (name, arguments) = (name.clone(), vec![value.clone()]);
+                directives.push(TaskDirective { name, arguments });
+            }
+        }
+        if let Value::Map(task) = base {
+            task.borrow_mut().kind = MapKind::Task;
+            for TaskDirective { name, arguments } in &directives {
+                let value = match arguments.as_slice() {
+                    [value] => value.clone(),
+                    values => Value::list(values.to_vec()),
+                };
+                (task.borrow_mut().entries).insert(Key(Value::String(name.clone())), value);
+            }
+        }
+        for TaskDirective { name, arguments } in std::mem::take(&mut directives) {
+            let arguments = (arguments.iter())
+                .map(|value| interpreter.resolve_setting(frame, value, base))
+                .collect::<Result<_, _>>();
+            match arguments {
+                Ok(arguments) => directives.push(TaskDirective { name, arguments }),
+                // Nextflow's `TaskRun.getName` ignores the error and names the task by its index;
+                // locating it forgets its script.
+                Err(error) if &*name == "tag" && error.exception().is_some() => {
+                    interpreter.locate(error);
+                }
+                Err(error) => return Err(error),
             }
         }
         for directive in &directives {
@@ -776,13 +796,9 @@ impl Binding {
     fn stored_outputs(
         &self,
         outputs: &[RenderedOutput],
-        files: &[(String, PathValue)],
+        outcome: &TaskOutcome,
         name: &str,
     ) -> bool {
-        let outcome = TaskOutcome {
-            files: files.to_vec(),
-            ..TaskOutcome::default()
-        };
         let mut bound = Bound {
             staged: Vec::new(),
             files: Vec::new(),
@@ -790,7 +806,7 @@ impl Binding {
         };
         let mut eval_index = 0;
         outputs.iter().all(|output| {
-            Self::output_value(output, &outcome, name, &mut eval_index, &mut bound).is_ok()
+            Self::output_value(output, outcome, name, &mut eval_index, &mut bound).is_ok()
         })
     }
 
@@ -840,9 +856,6 @@ impl Binding {
             };
             return Ok(Collected::Failed(failure));
         }
-        if !simulated && let Some(directory) = &flight.store {
-            crate::store::save(&mut outcome.files, directory, interpreter.host())?;
-        }
         let (task, outputs) = (&flight.name, &flight.outputs);
         // All outputs of a task bind together, in declaration order.
         // `eval` results come in the order of the `eval` parts over all outputs.
@@ -856,6 +869,19 @@ impl Binding {
             files: Vec::new(),
             simulated,
         };
+        if !simulated && let Some(directory) = &flight.store {
+            let mut kept = Vec::new();
+            for part in outputs.iter().flat_map(|output| &output.parts) {
+                if let RenderedPart::Path { patterns, options } = part {
+                    for pattern in patterns {
+                        let found = taken_files(pattern, options, outcome, &bound);
+                        kept.extend(found.iter().map(|(name, _)| name.clone()));
+                    }
+                }
+            }
+            outcome.files.retain(|(name, _)| kept.contains(name));
+            crate::store::save(&mut outcome.files, directory, interpreter.host())?;
+        }
         for output in outputs {
             match Self::output_value(output, outcome, task, &mut eval_index, &mut bound) {
                 Ok(value) => values.push(value),
@@ -1002,32 +1028,17 @@ impl Binding {
                 RenderedPart::Path { patterns, options } => {
                     let mut files: Vec<Value> = Vec::new();
                     let arity = output_arity(options)?;
-                    // As Nextflow, a glob does not match the staged inputs, unless the output
-                    // includes them; a name without wildcards may name one.
                     let inputs = option(options, "includeInputs").is_some_and(|v| v.truth());
                     for pattern in patterns {
-                        let glob = pattern.contains(['*', '?', '[', '{']);
-                        let matching = || {
-                            (outcome.files.iter()).filter(|(name, _)| glob_matches(pattern, name))
-                        };
-                        let mut found: Vec<&(String, PathValue)> = matching()
-                            .filter(|(name, _)| {
-                                inputs || !glob || !bound.staged.contains(&name.as_str())
-                            })
-                            .collect();
-                        // The simulator names outputs after their patterns, so the made-up
-                        // output of a step can have the name of the made-up input it read.
-                        if found.is_empty() && bound.simulated {
-                            found = matching().collect();
-                        }
+                        let found = taken_files(pattern, options, outcome, bound);
                         if found.is_empty()
                             && !output.optional
                             && arity.is_none_or(|(minimum, _)| minimum > 0)
                         {
-                            let excluded = glob
+                            let excluded = is_glob(pattern)
                                 && !inputs
-                                && (outcome.files.iter())
-                                    .any(|(name, _)| glob_matches(pattern, name));
+                                && (bound.staged.iter())
+                                    .any(|name| output_matches(pattern, options, name));
                             let note = match excluded {
                                 true => {
                                     " (note: input files are not included in the default \
@@ -1292,25 +1303,6 @@ fn ext_map(settings: &ProcessSettings) -> Result<Value, Error> {
     Ok(ext)
 }
 
-/// The directive of a config setting for a task. A `tag` whose closure fails is left out, as
-/// Nextflow's `TaskRun.getName` ignores the error and names the task by its index.
-fn setting(
-    interpreter: &mut Interpreter,
-    frame: &TaskFrame,
-    name: &Rc<str>,
-    value: &Value,
-    task_object: &Value,
-) -> Result<Option<TaskDirective>, Error> {
-    match interpreter.resolve_setting(frame, value, task_object) {
-        Ok(value) => Ok(Some(TaskDirective {
-            name: name.clone(),
-            arguments: vec![value],
-        })),
-        Err(error) if &**name == "tag" && error.exception().is_some() => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// Whether a directive has the value Nextflow gives it when nothing sets it, which a plain
 /// config setting replaces.
 fn built_in_default(directive: &TaskDirective) -> bool {
@@ -1367,13 +1359,7 @@ fn task_object(
     }
     for directive in directives {
         let value = match (directive.name.as_ref(), directive.arguments.as_slice()) {
-            ("memory" | "disk", [Value::String(text)]) => parse_memory(text)
-                .map(Value::MemoryUnit)
-                .unwrap_or(Value::Null),
-            ("time", [Value::String(text)]) => parse_duration(text)
-                .map(Value::Duration)
-                .unwrap_or(Value::Null),
-            (_, [value]) => value.clone(),
+            (name, [value]) => resource(name, value),
             (_, values) => Value::list(values.to_vec()),
         };
         entries.push((Value::string(&*directive.name), value));
@@ -1385,36 +1371,15 @@ fn task_object(
 fn limit_resources(directives: &mut [TaskDirective]) {
     let limits = directives
         .iter()
-        .find(|directive| &*directive.name == "resourceLimits")
+        .rfind(|directive| &*directive.name == "resourceLimits")
         .and_then(|directive| directive.arguments.first().cloned());
-    let Some(Value::Map(limits)) = limits else {
+    let Some(limits) = limits else {
         return;
     };
-    let unit = |name: &str, value: &Value| match (name, value) {
-        ("memory", Value::String(text)) => {
-            parse_memory(text).map_or(Value::Null, Value::MemoryUnit)
-        }
-        ("time", Value::String(text)) => parse_duration(text).map_or(Value::Null, Value::Duration),
-        _ => value.clone(),
-    };
     for directive in directives.iter_mut() {
-        let name = &*directive.name;
-        let limit = limits
-            .borrow()
-            .entries
-            .get(&Key(Value::string(name)))
-            .cloned();
-        let (Some(limit), [value]) = (limit, directive.arguments.as_slice()) else {
-            continue;
-        };
-        let (limit, value) = (unit(name, &limit), unit(name, value));
-        let larger = match (&value, &limit) {
-            (Value::Number(value), Value::Number(limit)) => value.to_f64() > limit.to_f64(),
-            (Value::MemoryUnit(value), Value::MemoryUnit(limit))
-            | (Value::Duration(value), Value::Duration(limit)) => value > limit,
-            _ => false,
-        };
-        if larger && matches!(name, "cpus" | "memory" | "time") {
+        if let [value] = directive.arguments.as_slice()
+            && let Some(limit) = resource_limit(&directive.name, value, &limits)
+        {
             directive.arguments = vec![limit];
         }
     }
@@ -1451,6 +1416,94 @@ pub(crate) fn glob_matches(pattern: &str, name: &str) -> bool {
     nextflow_evaluator::interpreter::glob::matches(pattern, name)
 }
 
+/// The files of a task that an output pattern takes. As in Nextflow, a glob leaves out the
+/// staged inputs unless `includeInputs` is set, and what is not of its type.
+fn taken_files<'a>(
+    pattern: &str,
+    options: &Value,
+    outcome: &'a TaskOutcome,
+    bound: &Bound,
+) -> Vec<&'a (String, PathValue)> {
+    let inputs =
+        !is_glob(pattern) || option(options, "includeInputs").is_some_and(|value| value.truth());
+    let kind = output_type(pattern, options);
+    let matching = |inputs: bool, kind: FileType| -> Vec<_> {
+        (outcome.files.iter())
+            .filter(|(name, _)| output_matches(pattern, options, name))
+            .filter(|(name, _)| inputs || !bound.staged.contains(&name.as_str()))
+            .filter(|(name, _)| match kind {
+                FileType::File => !outcome.folders.contains(name),
+                FileType::Directory => outcome.folders.contains(name),
+                FileType::Any => true,
+            })
+            .collect()
+    };
+    let mut found = matching(inputs, kind);
+    // The simulator names outputs after their patterns, so a made-up output can have the name
+    // of a made-up input, or be a file where the pattern takes folders.
+    for kind in [kind, FileType::Any] {
+        if found.is_empty() && bound.simulated {
+            found = matching(true, kind);
+        }
+    }
+    found
+}
+
+/// Whether an output pattern matches a file. As in Nextflow, a glob matches hidden names only
+/// when it names their dot itself, not with a wildcard, or has the option `hidden`.
+pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
+    let rooted = format!("/{name}");
+    let hidden = option(options, "hidden").is_some_and(|value| value.truth());
+    if hidden || !rooted.contains("/.") {
+        return glob_matches(pattern, name);
+    }
+    alternatives(pattern).iter().any(|pattern| {
+        // A wildcard that matched a dot also matches another character in or before its place.
+        let wild = |at: usize, dot: &str| {
+            let (before, after) = (&rooted[1..=at], &rooted[at + 2..]);
+            glob_matches(pattern, &format!("{before}{dot}{after}"))
+        };
+        let mut dots = rooted.match_indices("/.").map(|(at, _)| at);
+        glob_matches(pattern, name)
+            && (!is_glob(pattern) || dots.all(|at| !wild(at, "\u{1}") && !wild(at, "\u{1}.")))
+    })
+}
+
+/// Whether an output pattern can take hidden files or files in hidden folders.
+pub(crate) fn names_hidden(pattern: &str, options: &Value) -> bool {
+    // A dot may be written as `[.]` or `\.` too.
+    let plain = pattern.replace(['[', ']', '\\'], "");
+    option(options, "hidden").is_some_and(|value| value.truth())
+        || (alternatives(&plain).iter()).any(|pattern| format!("/{pattern}").contains("/."))
+}
+
+/// The patterns that a glob with choices like `{a,b}.txt` stands for.
+fn alternatives(pattern: &str) -> Vec<String> {
+    let group = pattern.split_once('{').and_then(|(before, rest)| {
+        let (choices, after) = rest.split_once('}')?;
+        (!before.ends_with('\\')).then_some((before, choices, after))
+    });
+    let Some((before, choices, after)) = group else {
+        return vec![pattern.to_owned()];
+    };
+    (choices.split(','))
+        .flat_map(|choice| alternatives(&format!("{before}{choice}{after}")))
+        .collect()
+}
+
+/// What an output pattern takes: what `type` says, else as in Nextflow only files with `**`.
+/// A name without wildcards takes what has the name.
+pub(crate) fn output_type(pattern: &str, options: &Value) -> FileType {
+    let kind = option(options, "type").filter(Value::truth);
+    match kind.map(|kind| kind.to_string()).as_deref() {
+        _ if !is_glob(pattern) => FileType::Any,
+        Some("file") => FileType::File,
+        Some("dir") => FileType::Directory,
+        None if pattern.contains("**") => FileType::File,
+        _ => FileType::Any,
+    }
+}
+
 /// Whether the process runs one task: none of its inputs is a queue channel, and it has no
 /// `each` input.
 pub(crate) fn singleton(process: &Process, queue_inputs: bool) -> bool {
@@ -1485,17 +1538,9 @@ fn typed_files(
     bound: &mut Bound,
 ) -> Result<Value, Error> {
     let optional = option(options, "optional").is_some_and(|value| value.truth());
-    let inputs = option(options, "includeInputs").is_some_and(|value| value.truth());
     let mut files = Vec::new();
     for pattern in patterns {
-        let glob = pattern.contains(['*', '?', '[', '{']);
-        let matching = || (outcome.files.iter()).filter(|(name, _)| glob_matches(pattern, name));
-        let mut found: Vec<&(String, PathValue)> = matching()
-            .filter(|(name, _)| inputs || !glob || !bound.staged.contains(&name.as_str()))
-            .collect();
-        if found.is_empty() && bound.simulated {
-            found = matching().collect();
-        }
+        let found = taken_files(pattern, options, outcome, bound);
         if found.is_empty() && !optional {
             let message =
                 format!("Missing output file(s) `{pattern}` expected by process `{task}`");

@@ -387,6 +387,7 @@ pub(crate) fn piece(
         Kind::Split {
             splitter,
             elem,
+            pair,
             each,
             decompress,
             count,
@@ -397,6 +398,7 @@ pub(crate) fn piece(
                 ("size", splitter.by.map(|size| json!(size))),
                 ("limit", splitter.limit.map(|limit| json!(limit))),
                 ("elem", elem.map(|elem| json!(elem))),
+                ("pair", pair.clone()),
                 ("decompress", (!decompress).then_some(json!("never"))),
                 ("files", files.then_some(json!({}))),
                 ("body", each.as_ref().map(&mut body)),

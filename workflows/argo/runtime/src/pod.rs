@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use argo_parser::model::{Container, Template};
 use argo_parser::{Node, Value as Yaml, decode};
 use workflow_graph::{
-    Container as TaskContainer, Input, Outcome, Resources, RunAs, Task, TaskId, Writable,
+    Container as TaskContainer, Input, Outcome, OutputFile, Resources, RunAs, Task, TaskId,
+    Writable,
 };
 
 use crate::http::{
@@ -305,23 +306,14 @@ impl Run {
         // Output files by the path the task asked for; paths the executor spelled
         // differently, like literal braces the simulator reads as a glob, by their position.
         let asked: Vec<String> = self.emitted_outputs(index, first + slot);
+        let simulated = self.options.assume_inputs;
         let file = |path: &str| {
-            let clean = |text: &str| {
-                text.trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .to_owned()
-            };
-            let wanted = clean(path);
-            let files: Vec<&workflow_graph::OutputFile> =
+            let files: Vec<&OutputFile> =
                 outcomes.iter().flat_map(|outcome| &outcome.files).collect();
-            files
-                .iter()
-                .find(|file| clean(&file.path) == wanted)
-                .copied()
-                .or_else(|| {
-                    let position = asked.iter().position(|output| clean(output) == wanted)?;
-                    (files.len() == asked.len()).then(|| files[position])
-                })
+            output_at(files.iter().copied(), &asked, path, simulated).or_else(|| {
+                let position = asked.iter().position(|output| output == path)?;
+                (files.len() == asked.len()).then(|| files[position])
+            })
         };
         let mut errors: Vec<String> = Vec::new();
         for parameter in &template.outputs.parameters {
@@ -536,7 +528,7 @@ impl Run {
     }
 
     /// The output paths the main task of a leaf asked for: its outputs, then its mounts.
-    fn emitted_outputs(&self, index: usize, slot: usize) -> Vec<String> {
+    pub(crate) fn emitted_outputs(&self, index: usize, slot: usize) -> Vec<String> {
         let node = &self.nodes[index];
         let mut paths = match &node.processed {
             Some(processed) => output_paths(&processed.template),
@@ -607,6 +599,21 @@ impl Run {
             }
         }
     }
+}
+
+/// The output of a task at `path`, where `data` is not `/data`. A simulated task gives an output
+/// without its first slash, which counts there unless the task asked for that one too.
+pub(crate) fn output_at<'a>(
+    files: impl Iterator<Item = &'a OutputFile> + Clone,
+    asked: &[String],
+    path: &str,
+    simulated: bool,
+) -> Option<&'a OutputFile> {
+    let is = |path: &str, wanted: &str| path.trim_end_matches('/') == wanted;
+    let find = |wanted: &str| files.clone().find(|file| is(&file.path, wanted));
+    let short = path.trim_matches('/');
+    let other = (asked.iter()).any(|output| is(output.trim_start_matches("./"), short));
+    find(path.trim_end_matches('/')).or_else(|| find(short).filter(|_| simulated && !other))
 }
 
 /// The init containers of a template that runs containers, each with whether it mirrors the

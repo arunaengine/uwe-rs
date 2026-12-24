@@ -13,7 +13,10 @@ use wdl_ast::v1::{BoundDecl, CommandSection, WorkflowStatement};
 use wdl_ast::{AstToken, Diagnostic, Severity, Span};
 use wdl_runtime::Value;
 use wdl_runtime::expression::{self, Environment};
+use wdl_runtime::places::{Places, WORK};
 use wir::{Document, KeyType, Op, Type, TypeDef, resolve};
+
+use crate::task::basename;
 
 /// The WDL version that code is parsed as when its op names no WDL source.
 const VERSION: &str = "1.2";
@@ -34,17 +37,32 @@ pub fn evaluate(
         written: command.then(Vec::new),
         ..Scope::default()
     };
+    let mut places = super::source(document, op).map(|_| Places::default());
+    if places.is_some() {
+        scope.root = format!("{WORK}/");
+    }
     for port in &op.inputs {
         let json = bound.get(&port.name).unwrap_or(&Json::Null);
-        // A command runs in a task op, which stages the files of input `p` below `inputs/p`.
+        // A command runs in a task op, which stages the files of input `p` below `inputs/p`,
+        // or, from a WDL source, those of one folder together.
         let folder = command.then(|| format!("inputs/{}", port.name));
-        let value = to_wdl(
+        let mut value = to_wdl(
             json,
             &port.r#type,
             defs,
             folder.as_deref(),
             &mut scope.files,
         );
+        if let (Some(places), Some(folder)) = (&mut places, &folder) {
+            value.visit_paths(&mut |path, _| {
+                let file =
+                    (scope.files.get(path.as_str())).filter(|_| path.starts_with(folder.as_str()));
+                if let Some(place) = file.and_then(|file| super::folder(places, file)) {
+                    let name = path.rsplit('/').next().unwrap_or_default();
+                    *path = format!("{}{place}/{name}", scope.root);
+                }
+            });
+        }
         scope.names.insert(port.name.clone(), value);
     }
     let mut structs = BTreeMap::new();
@@ -91,10 +109,8 @@ pub fn evaluate(
 
 /// The WDL version of the source that the op comes from.
 fn version<'d>(document: &'d Document, op: &Op) -> &'d str {
-    let id = op.origin.as_ref().map(|origin| origin.source.as_str());
-    let source = (document.sources.iter()).find(|source| Some(source.id.as_str()) == id);
-    let wdl = source.filter(|source| source.language == wir::Language::Wdl);
-    wdl.and_then(|source| source.version.as_deref())
+    super::source(document, op)
+        .and_then(|source| source.version.as_deref())
         .unwrap_or(VERSION)
 }
 
@@ -105,6 +121,9 @@ struct Scope {
     files: HashMap<String, Json>,
     /// In a command section, the files that the write functions gave, by path.
     written: Option<Vec<(String, String)>>,
+    /// What starts the paths of files in a command section from a WDL source: the mark of its
+    /// working folder, so that the command finds them in any folder.
+    root: String,
 }
 
 /// The lines that make the written files of a command before it runs, at the paths where
@@ -128,7 +147,7 @@ impl Environment for Scope {
             let message = "the write functions are only available in a command";
             return Err(expression::Error::failed(message));
         };
-        let path = format!(".wdl/written/{}", written.len());
+        let path = format!("{}.wdl/written/{}", self.root, written.len());
         written.push((path.clone(), content));
         Ok(Value::File(path))
     }
@@ -230,7 +249,10 @@ fn to_wdl(
         (_, Json::Object(object)) if entry(object).is_some() => {
             let (class, location) = entry(object).unwrap_or_default();
             let path = match folder {
-                Some(folder) => format!("{folder}/{}", basename(object, location)),
+                Some(folder) => {
+                    let name = basename(json).unwrap_or_else(|| "input".into());
+                    format!("{folder}/{name}")
+                }
                 None => cwl_parser::iri::file_path(location).map_or(location.to_owned(), |path| {
                     path.to_string_lossy().into_owned()
                 }),
@@ -300,15 +322,6 @@ fn entry(object: &Map<String, Json>) -> Option<(&str, &str)> {
         .and_then(Json::as_str)
         .unwrap_or_default();
     matches!(class, "File" | "Directory").then_some((class, location))
-}
-
-/// The name of a staged file, as a task op picks it: its basename, else the end of its
-/// location.
-fn basename<'a>(object: &'a Map<String, Json>, location: &'a str) -> &'a str {
-    (object.get("basename").and_then(Json::as_str))
-        .or_else(|| location.trim_end_matches('/').rsplit('/').next())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("input")
 }
 
 fn map_key(text: &str, key: KeyType) -> Value {
@@ -512,6 +525,21 @@ mod tests {
         let text = run(code, &[], inputs, json!("string"));
         let staged = "cat inputs/reads/a.txt inputs/more/0/b.txt inputs/more/1/c.txt none";
         assert_eq!(text, Ok(json!(staged)));
+    }
+
+    #[test]
+    fn names_are_decoded() {
+        let value = json!({"class": "File", "location": "file:///data/a%20b.txt"});
+        let staged = crate::task::basename(&value);
+        let inputs = json!({"text": {"type": {"file": {}}, "value": value}});
+        let text = run(
+            "command <<<\n  cat '~{text}'\n>>>",
+            &[],
+            inputs,
+            json!("string"),
+        );
+        assert_eq!(text, Ok(json!("cat 'inputs/text/a b.txt'")));
+        assert_eq!(staged.as_deref(), Some("a b.txt"), "as a task op stages it");
     }
 
     #[test]

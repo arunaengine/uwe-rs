@@ -30,6 +30,10 @@ tab=$(printf '\t')
 fail() { case " $1 " in *" $status "*) status=${1%% *};; esac; }
 place() {
   folder=.wdl/out/$1/$(printf '%06d' "$2")
+  source=$(cd "$(dirname "$3")" && pwd -P)
+  source=${source#"$(pwd -P)"}
+  [ -z "$source" ] ||
+    folder=$folder-$(printf '%s' "$source" | cksum | cut -d' ' -f1)
   mkdir -p "$folder" && cp -R "$3" "$folder/"
 }
 printf '%s\n' "$4" | while IFS="$tab" read -r name pattern; do
@@ -394,7 +398,14 @@ mod tests {
         assert_eq!(status.code(), Some(3), "the exit code of the command");
         let read = |path: &str| std::fs::read_to_string(work.join(path)).ok();
         assert_eq!(read(".wdl/stdout").as_deref(), Some("shown\n"));
-        assert_eq!(read(".wdl/out/first/000001/a.txt").as_deref(), Some("x\n"));
+        // The checksum of the folder `d`, so that files from it stay together.
+        let sum = Command::new("bash")
+            .args(["-c", "printf '%s' /d | cksum | cut -d' ' -f1"])
+            .output()
+            .expect("bash runs");
+        let sum = String::from_utf8_lossy(&sum.stdout).trim().to_owned();
+        let first = read(&format!(".wdl/out/first/000001-{sum}/a.txt"));
+        assert_eq!(first.as_deref(), Some("x\n"));
         assert_eq!(read(".wdl/out/list/000002/b c.txt").as_deref(), Some("y\n"));
         assert!(
             !work.join(".wdl/out/list/000003").exists(),
@@ -404,6 +415,22 @@ mod tests {
             work.join(".wdl/out/list/000004/d/a.txt").is_file(),
             "a folder is copied"
         );
+    }
+
+    #[test]
+    fn runner_keeps_links() {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let work = folder.path().canonicalize().expect("a folder");
+        let (staged, source) = (work.join("inputs/0/r.fa"), work.join("refs/r.fa"));
+        std::fs::create_dir_all(work.join("inputs/0")).expect("makes a folder");
+        std::os::unix::fs::symlink(&source, &staged).expect("links");
+        let status = Command::new("bash")
+            .args(["-c", RUNNER, "wdl", "true", "", "1 0", ""])
+            .current_dir(&work)
+            .status()
+            .expect("bash runs");
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(std::fs::read_link(&staged).expect("a link"), source);
     }
 
     #[test]

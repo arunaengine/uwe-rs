@@ -636,16 +636,28 @@ impl Run {
             for link in folders.extract_if(.., |link| !free(&link.to_string_lossy())) {
                 notes.insert(note(&link.to_string_lossy()));
             }
+            // Whether another task changed or removed a file since this one got it.
+            let raced = |inside: &str| {
+                let there = |root: &Option<PathBuf>| {
+                    (root.as_ref()).is_some_and(|root| root.join(inside).symlink_metadata().is_ok())
+                };
+                match (
+                    known.get(&format!("{}{inside}", mount.sub_path)),
+                    &mount.start,
+                ) {
+                    (Some(other), Some(start)) => !same(other, &start.join(inside)),
+                    (_, start) => there(start) && !there(&selected),
+                }
+            };
+            let twice = |inside: &str| {
+                format!(
+                    "{inside} was changed or removed twice at the same time; only the last change stays"
+                )
+            };
             for (relative, file) in &files {
                 let other = known.get(&format!("{}{relative}", mount.sub_path));
-                let start = mount.start.as_ref().map(|start| start.join(relative));
-                let both = |(other, start): (&PathBuf, PathBuf)| {
-                    !same(other, &start) && !same(other, file)
-                };
-                if other.zip(start).is_some_and(both) {
-                    notes.insert(format!(
-                        "{relative} changed twice at the same time; only the last change stays"
-                    ));
+                if raced(relative) && !other.is_some_and(|other| same(other, file)) {
+                    notes.insert(twice(relative));
                 }
             }
             let places = (files.iter().map(|(relative, _)| Path::new(relative)))
@@ -699,6 +711,9 @@ impl Run {
                     if !free(inside) {
                         notes.insert(note(inside));
                         continue;
+                    }
+                    if known.contains_key(relative) && raced(inside) {
+                        notes.insert(twice(inside));
                     }
                     volume.remove(relative);
                     // On a real host path, the task removed the file of the host.

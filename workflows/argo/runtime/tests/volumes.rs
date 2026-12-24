@@ -592,25 +592,27 @@ fn keeps_content_private() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Of two tasks that change one file at the same time the last one wins, and uwe says so.
+/// Of two tasks that change or remove one file at the same time the last one wins, and uwe
+/// says so.
 #[test]
 fn names_lost_changes() {
     let host = tempfile::tempdir().unwrap();
-    shell(host.path(), "echo old > log; echo old > calm");
+    shell(
+        host.path(),
+        "for name in log calm cut moved both; do echo old > $name; done",
+    );
     let scripts = [
-        "echo a >> log; echo a > new; echo same > calm",
-        "&echo b >> log; echo b > new; echo same > calm",
-        "echo c >> log",
+        "echo a >> log; echo a > new; echo same > calm; echo a >> cut; rm moved both",
+        "&echo b >> log; echo b > new; echo same > calm; rm cut both; echo b >> moved",
+        "echo c >> log; rm calm",
     ];
     let warnings = run_steps(host.path(), DATA, &scripts, ":");
-    assert_eq!(
-        listed(host.path()),
-        ["calm = same", "log = old\nb\nc", "new = b"]
-    );
+    let expected = ["log = old\nb\nc", "moved = old\nb", "new = b"];
+    assert_eq!(listed(host.path()), expected);
     let mut named: Vec<&str> = (warnings.iter())
-        .filter_map(|warning| warning.split_once(" changed twice at the same time"))
-        .filter_map(|(start, _)| start.split(' ').next_back())
+        .filter_map(|warning| warning.split_once(" changed or removed twice"))
+        .filter_map(|(start, _)| start.split(' ').rev().nth(1))
         .collect();
     named.sort();
-    assert_eq!(named, ["log", "new"], "{warnings:?}");
+    assert_eq!(named, ["cut", "log", "moved", "new"], "{warnings:?}");
 }

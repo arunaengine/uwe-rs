@@ -370,6 +370,8 @@ fn matches_hidden_files() {
         ("path '.b.txt'", ".b.txt"),
         ("path '{.b,a}*'", ".b.txt a.txt"),
         ("path '*{.txt,.sh}'", "a.txt"),
+        ("path '{.b.txt,*.txt}'", ".b.txt a.txt"),
+        ("path '{*,.b}{.txt,.sh}'", ".b.txt a.txt"),
         ("path 'out/{.c,e}{/d,}.txt'", "out/.c/d.txt out/e.txt"),
         ("path 'out/.c/*'", "out/.c/d.txt"),
         ("all = files('*')", "a.txt"),

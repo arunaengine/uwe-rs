@@ -376,7 +376,7 @@ impl Run {
         self.deliveries.push(Delivery {
             location,
             target,
-            mode: DeliveryMode::Copy,
+            mode: DeliveryMode::Merge,
             overwrite: true,
         });
     }

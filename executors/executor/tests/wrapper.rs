@@ -509,3 +509,44 @@ fn leaves_attempt_folder() {
         assert_eq!((exit.as_str(), manifest.as_str()), ("0\n", expected));
     }
 }
+
+/// The plan in the folder of the attempt has signed addresses, so no way to write a work folder
+/// or a pattern collects it.
+#[test]
+fn hides_signed_plan() {
+    let mut leaked = Vec::new();
+    for (work, base, pattern) in [
+        ("tmp/", "", "**/*.json"),
+        ("/tmp/.", "", "**/*.json"),
+        ("alias", "", "**/*.json"),
+        ("tmp", "tmp/", "**/*.json"),
+        ("tmp", "tmp//./", "**/*.json"),
+        ("tmp", "alias/", "**/*.json"),
+        ("tmp", "tmp/", "attempt/plan.json"),
+        ("tmp", "tmp/", "*/plan.json"),
+        ("other", "tmp/", "**/*.json"),
+        ("tmp/attempt/work", "tmp/", "**/*.json"),
+    ] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let at = |name: &str| format!("{}/{name}", root.path().display());
+        std::os::unix::fs::symlink("tmp", root.path().join("alias")).expect("links");
+        let folder = root.path().join("tmp");
+        std::fs::create_dir_all(folder.join("attempt/control")).expect("makes the folders");
+        std::fs::write(folder.join("attempt/plan.json"), "signed").expect("writes the plan");
+        std::fs::create_dir_all(folder.join("sub")).expect("makes a folder");
+        std::fs::write(folder.join("sub/made.json"), "made").expect("writes an output");
+        let pattern = match base {
+            "" => pattern.to_owned(),
+            base => format!("{}{pattern}", at(base)),
+        };
+        let mut spec = spec(&[&pattern]);
+        spec.workdir = Some(at(work));
+        spec.arguments = vec!["true".into()];
+        let (exit, manifest) = collected(&folder, &spec);
+        let found = pattern.contains("**") == manifest.contains("sub/made.json");
+        if exit != "0\n" || manifest.contains("plan.json") || !found {
+            leaked.push(format!("{work}, {pattern}: {exit}{manifest}"));
+        }
+    }
+    assert!(leaked.is_empty(), "{}", leaked.join("\n"));
+}

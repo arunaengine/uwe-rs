@@ -351,22 +351,31 @@ merge() {
     done
     return 0
 }
-# Whether $1 is or holds the folder of the attempt, or is in it or beside it for the attempt.
-# A work folder like `/tmp` may hold that folder, whose plan has signed addresses.
+# Whether $1 belongs to the attempt and is no output: its plan, which has signed addresses, and
+# its control files, and for a pattern from outside also its folder, what is beside it for the
+# attempt, and a folder that holds it, as `/tmp` may.
 attempt() {
-    local own=${control%/*}
-    case $work in "$own"/*) return 1 ;; esac
+    case $1 in "$own/plan.json" | "$own/control" | "$own/control"/*) return 0 ;; esac
+    case $real/ in "$own"/*) return 1 ;; esac
     case $1 in "$own"*) return 0 ;; esac
     case $own in "$1"/*) return 0 ;; esac
     return 1
 }
 collect() {
     local IFS='
-' match place keep
+' match place keep from real own
+    own=$(CDPATH= cd "${control%/*}" && pwd -P)
+    # The real folder that the matches start from, which a pattern can name in several ways.
+    from=${1%%[*?[]*}
+    case $from in */*) from=${from%/*}/ ;; *) from= ;; esac
+    real=$(CDPATH= cd "${from:-.}" 2> /dev/null && pwd -P) || return 0
     for match in $1; do
+        # A volume that holds the attempt goes on to `merge`, which fails for it.
+        if attempt "$real/${match#"$from"}"; then
+            case $1 in /*) [ "$match" = "$1" ] && [ -d "$match" ] || continue ;; *) continue ;; esac
+        fi
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
-        case $match in /*) ;; *) ! attempt "$work/$match" || continue ;; esac
         case $match in
             /*) place=$control/root$match keep=-p ;;
             *) place=${outbox:+$outbox/$match} keep= ;;

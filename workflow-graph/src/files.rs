@@ -69,12 +69,20 @@ impl Files for LocalFiles {
     fn deliver(&self, delivery: &Delivery) -> io::Result<()> {
         let source = Path::new(&delivery.location);
         let target = Path::new(&delivery.target);
-        // Through a link to its folder, a target can be the delivered file itself.
+        // Through a link to its folder, a target can be the delivered file itself. That does for
+        // a link, while a copy is a file of its own.
         let entry = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-        if entry(source).is_some_and(|source| entry(target) == Some(source)) {
+        let same = || entry(source).is_some_and(|source| entry(target) == Some(source));
+        let link = matches!(
+            delivery.mode,
+            DeliveryMode::Link | DeliveryMode::RelativeLink
+        );
+        if !(link && same()) {
+            unfold_links(target)?;
+        }
+        if same() {
             return Ok(());
         }
-        unfold_links(target)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -141,8 +149,12 @@ fn unfold_links(target: &Path) -> io::Result<()> {
             let entry = entry?;
             std::os::unix::fs::symlink(entry.path(), made.join(entry.file_name()))?;
         }
-        std::fs::remove_file(folder)?;
-        std::fs::rename(&made, folder)?;
+        let (here, swap) = (rustix::fs::CWD, rustix::fs::RenameFlags::EXCHANGE);
+        // A file system without an atomic exchange has no folder here for a moment.
+        if rustix::fs::renameat_with(here, &made, here, folder, swap).is_err() {
+            std::fs::remove_file(folder)?;
+            std::fs::rename(&made, folder)?;
+        }
     }
     Ok(())
 }
@@ -513,6 +525,10 @@ mod tests {
                     deliver("old", name, name, mode);
                     assert_eq!(read(stored("old").join(name)), "old", "{mode:?} {name}");
                     assert_eq!(read(results.join(name)), "old", "{mode:?} {name}");
+                    let real = results.join(name).canonicalize().unwrap();
+                    let own = real.starts_with(results.canonicalize().unwrap());
+                    let copies = matches!(mode, DeliveryMode::Copy | DeliveryMode::HardLink);
+                    assert_eq!(own, copies, "{mode:?} {name}");
                 }
                 // A later run gives only files, while the folder still links to the old run.
                 for (name, target) in [

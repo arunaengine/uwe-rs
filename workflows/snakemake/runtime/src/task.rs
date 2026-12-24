@@ -1118,6 +1118,45 @@ impl Template<'_> {
     }
 }
 
+/// The part of a job's signature that is known while an input is gone, as Snakemake compares
+/// jobs: the text of the rule rather than its command, and no params of functions that may use
+/// the input. A job that cannot be built without the input has no `signature`.
+pub fn known(
+    setting: &TaskSetting<'_>,
+    rule: &Rule,
+    job: &Job,
+    signature: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let params = rule.params.named_entries();
+    let params: Vec<Value> = params
+        .into_iter()
+        .flat_map(|(_, values, _)| values)
+        .collect();
+    let mut known = signature.unwrap_or_else(|| {
+        serde_json::json!({
+            "code": code_identity(rule, job, setting),
+            "inputs": job.input.values.iter().filter_map(Value::as_str).collect::<Vec<_>>(),
+            "params": vec![serde_json::Value::Null; params.len()],
+        })
+    });
+    // The text of an f-string does not show a changed variable, which Snakemake would notice,
+    // so its command still counts.
+    if let Some(fields) = known.as_object_mut().filter(|_| rule.shell_code.is_none()) {
+        fields.remove("command");
+        fields.remove("script");
+    }
+    let recorded = known["params"].as_array_mut().into_iter().flatten();
+    for (recorded, param) in recorded.zip(&params) {
+        let derived = crate::functions::parameters(param).is_some_and(|(names, all)| {
+            all || (names.iter()).any(|name| ["input", "threads", "resources"].contains(&&**name))
+        });
+        if derived {
+            *recorded = serde_json::Value::Null;
+        }
+    }
+    known
+}
+
 fn code_identity(rule: &Rule, job: &Job, setting: &TaskSetting<'_>) -> serde_json::Value {
     let (kind, code) = match &rule.action {
         Action::None => ("none", String::new()),

@@ -580,3 +580,244 @@ fn reads_present_checkpoints() {
     let steps: Vec<_> = tasks.iter().map(|task| task.step.as_str()).collect();
     assert_eq!(steps, ["i", "i"]);
 }
+
+/// A changed job whose temporary input is gone runs after the job that makes it again, with a
+/// task that reads the new file and has the resources for its size.
+#[test]
+fn rebuilds_changed_tasks() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    std::fs::write(path("raw.txt"), "raw").unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: path("scratch"),
+        ..Launch::default()
+    };
+    for (command, expected) in [
+        ("first", &["map", "call"][..]),
+        ("first", &[]),
+        ("second", &["map", "call"]),
+    ] {
+        let snakefile = format!(
+            "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    params: half=lambda wildcards, input: input.size / 2\n    resources: size=lambda wildcards, input: input.size\n    shell: '{command} {{resources.size}} {{params.half}}'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n"
+        );
+        std::fs::write(path("Snakefile"), snakefile).unwrap();
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut tasks = driver.start().unwrap();
+        assert_eq!(tasks.len(), expected.len().min(1), "{command}: {tasks:?}");
+        for step in expected {
+            assert_eq!(tasks.len(), 1);
+            let task = tasks.remove(0);
+            assert_eq!(task.step, *step);
+            let made = path(&format!("{command}-{step}"));
+            std::fs::write(&made, "made").unwrap();
+            if *step == "call" {
+                let input = task.inputs.iter().find(|input| input.path == "x.bam");
+                let source = path(&format!("{command}-map"));
+                assert_eq!(input.unwrap().source, source.to_string_lossy());
+                let script = task.script.unwrap_or_default();
+                assert!(script.contains(&format!("{command} 4 2.0")), "{script}");
+            }
+            let file = workflow_graph::OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let outcome = workflow_graph::Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Default::default()
+            };
+            tasks = driver.complete(outcome).unwrap();
+            for delivery in driver.deliveries() {
+                workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+        }
+        driver.finish().unwrap();
+        assert!(!path("x.bam").exists());
+    }
+}
+
+/// The first tasks of a run of `snakefile` in a folder with files of the given ages in hours.
+fn first_steps(snakefile: &str, files: &[(&str, u64)]) -> Vec<String> {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    for (name, hours) in files {
+        std::fs::write(folder.path().join(name), name).unwrap();
+        age(&folder.path().join(name), *hours);
+    }
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    tasks.into_iter().map(|task| task.step).collect()
+}
+
+/// Newer raw data counts through files that are gone, like temporary ones: Snakemake 9.27
+/// gives a job without outputs the time of the jobs that read them (`update_output_mintime`).
+#[test]
+fn notices_newer_sources() {
+    let snakefile = "rule all:\n    input: 'c.txt'\nrule one:\n    input: 'raw.txt'\n    output: temp('a.txt')\n    shell: 'unused'\nrule two:\n    input: 'a.txt'\n    output: 'b.txt'\n    shell: 'unused'\nrule three:\n    input: 'b.txt'\n    output: 'c.txt'\n    shell: 'unused'\n";
+    let newer = [("raw.txt", 1), ("c.txt", 2)];
+    assert_eq!(first_steps(snakefile, &newer), ["one"]);
+    let older = [("raw.txt", 3), ("c.txt", 2)];
+    assert!(first_steps(snakefile, &older).is_empty(), "nothing changed");
+    let ancient = snakefile.replace("'raw.txt'", "ancient('raw.txt')");
+    assert!(first_steps(&ancient, &newer).is_empty(), "ancient input");
+}
+
+/// Of several readers of a missing file, Snakemake 9.27 takes the time of the first one in
+/// its plan; its dry runs of this workflow do the same in both orders.
+#[test]
+fn follows_first_reader() {
+    for (targets, expected) in [
+        ("'new.txt', 'old.txt'", &[][..]),
+        ("'old.txt', 'new.txt'", &["map"]),
+    ] {
+        let snakefile = format!(
+            "rule all:\n    input: {targets}\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\nrule call:\n    input: 'x.bam'\n    output: '{{name}}.txt'\n    wildcard_constraints: name='old|new'\n    shell: 'unused'\n"
+        );
+        let files = [("raw.txt", 2), ("new.txt", 1), ("old.txt", 3)];
+        assert_eq!(first_steps(&snakefile, &files), expected, "{targets}");
+    }
+}
+
+/// Snakemake 9.27 gives a folder the time of its `.snakemake_timestamp`, as output and as
+/// input, also beside a script: what changed in the folder after its job ended does not count.
+#[test]
+fn reads_folder_stamps() {
+    let output = "rule all:\n    input: 'parts'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\nrule split:\n    input: 'x.bam'\n    output: directory('parts')\n    shell: 'unused'\n";
+    let input = "rule join:\n    input: 'parts'\n    output: 'out.txt'\n    shell: 'unused'\n";
+    let script = "rule make:\n    output: directory('parts')\n    script: 'make.py'\n";
+    for (snakefile, file, expected) in [
+        (output, "raw.txt", 1),
+        (input, "out.txt", 0),
+        (script, "make.py", 1),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::write(path("Snakefile"), snakefile).unwrap();
+        std::fs::create_dir(path("parts")).unwrap();
+        for name in [file, "parts/.snakemake_timestamp"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        age(&path("parts/.snakemake_timestamp"), 3);
+        age(&path(file), 2);
+        age(&path("parts"), 1);
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: path("scratch"),
+            ..Launch::default()
+        };
+        let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+        assert_eq!(tasks.len(), expected, "{file}");
+    }
+}
+
+/// While the temporary input of a job is gone, its text and the params known without the input
+/// tell of a change, as Snakemake 9.27 compares the text of the rule and not its command. So a
+/// changed variable in braces is not noticed, as there.
+#[test]
+fn compares_known_parts() {
+    let rule = |directive: &str, shell: &str| {
+        format!(
+            "import os\nTOOL = 'old'\nrule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    {directive}\n    shell: '{shell}'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n"
+        )
+    };
+    for directive in [
+        "params: x=lambda wildcards, input: '--large file' if input.size > 2 else ''",
+        "params: x=lambda wildcards, input: TOOL if os.path.exists(input[0]) else 'pending'",
+        "params: x=lambda wildcards, input: 'some' if 0 < input.size < 100 else 'none'",
+        "params: x=lambda wildcards, input: open(input[0]).read()",
+        "params: x=lambda wildcards, resources: resources.mem_mb, y='known'\n    resources: mem_mb=lambda wildcards, input: 5 if input.size == 4 else 6",
+    ] {
+        let first = rule(directive, "{TOOL} {params.x}");
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+        assert_eq!(
+            ran_steps(folder.path(), &first),
+            ["map", "call"],
+            "{directive}"
+        );
+        let none: [&str; 0] = [];
+        assert_eq!(ran_steps(folder.path(), &first), none, "{directive}");
+        let variable = first.replace("'old'", "'new'");
+        assert_eq!(ran_steps(folder.path(), &variable), none, "{directive}");
+        let text = rule(directive, "{TOOL} -v {params.x}");
+        assert_eq!(
+            ran_steps(folder.path(), &text),
+            ["map", "call"],
+            "{directive}"
+        );
+        let param = text.replace("'known'", "'other'");
+        let expected: &[&str] = if param == text { &[] } else { &["map", "call"] };
+        assert_eq!(ran_steps(folder.path(), &param), expected, "{directive}");
+    }
+}
+
+/// A changed variable of an f-string counts also while the temporary input is gone, as
+/// Snakemake 9.27 records the text that the f-string gave.
+#[test]
+fn notices_formatted_variables() {
+    let snakefile = "TOOL = 'old'\nrule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    shell: f'{TOOL} {{input}}'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    assert_eq!(ran_steps(folder.path(), snakefile), ["map", "call"]);
+    assert!(ran_steps(folder.path(), snakefile).is_empty());
+    let changed = snakefile.replace("'old'", "'new'");
+    assert_eq!(ran_steps(folder.path(), &changed), ["map", "call"]);
+}
+
+/// A pipe or service is never there after a run, which is no missing input: the command of its
+/// reader still counts as a whole, with its variables.
+#[test]
+fn compares_stream_readers() {
+    for flag in ["pipe", "service"] {
+        let snakefile = format!(
+            "TOOL = 'old'\nrule read:\n    input: 'stream'\n    output: 'out.txt'\n    shell: '{{TOOL}} {{input}}'\nrule make:\n    output: {flag}('stream')\n    shell: 'unused'\n"
+        );
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(ran_steps(folder.path(), &snakefile).len(), 1, "{flag}");
+        assert!(ran_steps(folder.path(), &snakefile).is_empty(), "{flag}");
+        let changed = snakefile.replace("'old'", "'new'");
+        assert_eq!(ran_steps(folder.path(), &changed).len(), 1, "{flag}");
+    }
+}
+
+/// Runs `snakefile` in `folder`, where each job writes four bytes, and gives the steps.
+fn ran_steps(folder: &std::path::Path, snakefile: &str) -> Vec<String> {
+    std::fs::write(folder.join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.into(),
+        scratch: folder.join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut steps = Vec::new();
+    let mut tasks = driver.start().unwrap();
+    while let Some(task) = tasks.pop() {
+        let made = folder.join(format!("made-{}", task.step));
+        std::fs::write(&made, "made").unwrap();
+        let file = workflow_graph::OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files: vec![file],
+            ..Default::default()
+        };
+        tasks.extend(driver.complete(outcome).unwrap());
+        for delivery in driver.deliveries() {
+            workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+        steps.push(task.step);
+    }
+    driver.finish().unwrap();
+    steps
+}

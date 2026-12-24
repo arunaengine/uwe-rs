@@ -280,6 +280,11 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "the command line of run {id} is not valid: {message}"
         ))
     })?;
+    if given.inputs.is_some() && inputs.is_none() {
+        return Err(Refusal::failed(format!(
+            "run {id} took its parameters from a file; repeat it with `uwe repeat {id}`"
+        )));
+    }
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -438,10 +443,12 @@ mod tests {
                 "x",
             ],
         ];
-        // A line that does not read, and one that names only the run it repeats.
-        let refused: [&[&str]; 2] = [
+        // A line that does not read, one that names only the run it repeats, and one whose
+        // parameters are in a file.
+        let refused: [&[&str]; 3] = [
             &["run", "main.nf", "-no-network", "-gone"],
             &["repeat", "offline"],
+            &["run", "main.nf", "-inputs", "params.json"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {
             record(&store, &format!("run-{index}"), words);

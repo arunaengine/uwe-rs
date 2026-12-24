@@ -243,10 +243,16 @@ fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
     // In a line that uwe wrote, a parameter named `config` looks like Snakemake's `--config`.
     parsed.params = run.parameters.clone();
     let launch = PathBuf::from(run.launch.clone().unwrap_or_else(|| ".".into()));
-    let absolute = |path: &PathBuf| match path.is_absolute() {
+    let absolute = |path: &PathBuf| match path.is_absolute() || arguments::is_address(path) {
         true => path.clone(),
         false => launch.join(path),
     };
+    // `uwe graph` simulates unless its line names an executor; a line of `uwe repeat` that
+    // names none keeps that of the run before.
+    let repeats = run.arguments.first().is_some_and(|word| word == "repeat");
+    if run.simulated && !repeats && parsed.executor.is_none() {
+        parsed.executor = Some("simulator".into());
+    }
     parsed.target = Some(PathBuf::from(&run.workflow));
     parsed.revision = None;
     parsed.latest = false;
@@ -673,6 +679,16 @@ mod tests {
         read(&["run", "main.nf", "--config=a=1"], &[("config", "a=1")]);
     }
 
+    /// `uwe graph` simulates without saying so, and a storage address is no local path.
+    #[test]
+    fn keeps_unsaid_choices() {
+        let read = |words: &[&str]| parsed_arguments(&recorded("main.nf", words, &[]));
+        let graph = read(&["graph", "main.nf"]).expect("reads");
+        assert_eq!(graph.executor.as_deref(), Some("simulator"));
+        let run = read(&["run", "main.nf", "-output-dir", "s3://bucket/results"]).expect("reads");
+        assert_eq!(run.output_dir, Some("s3://bucket/results".into()));
+    }
+
     /// A line that does not read stops the repeat, which must not lose a limit of the run.
     #[test]
     fn refuses_unreadable_lines() {
@@ -680,6 +696,7 @@ mod tests {
             &["run", "main.nf", "--no-network", "--", "-x"][..],
             &["run", "main.nf", "-no-network", "-gone"],
             &["gone", "main.nf", "-no-network"],
+            &[],
         ] {
             let error = parsed_arguments(&recorded("main.nf", words, &[])).err();
             let message = error.expect("no arguments").message;

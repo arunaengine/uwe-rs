@@ -29,6 +29,11 @@ pub fn parse_command(command: &str, arguments: &[String]) -> Result<Arguments, S
     Ok(parsed)
 }
 
+/// Whether an option names a place in a storage, like `s3://bucket/results`, and no local path.
+pub(crate) fn is_address(path: &std::path::Path) -> bool {
+    path.to_string_lossy().contains("://")
+}
+
 /// Reads the command line that a run recorded, from its command on, as the run read it.
 pub(crate) fn parse_recorded(words: &[String]) -> Result<Arguments, String> {
     // Runs asked for wir with `-lowered` before every run compiled into it.
@@ -37,7 +42,7 @@ pub(crate) fn parse_recorded(words: &[String]) -> Result<Arguments, String> {
         .cloned()
         .collect();
     let Some((first, rest)) = words.split_first() else {
-        return Ok(Arguments::default());
+        return Err("it is empty".into());
     };
     let (command, rest) = ungroup(first, rest)?;
     if !COMMANDS.contains(&command.as_str()) {

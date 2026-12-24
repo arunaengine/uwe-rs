@@ -135,8 +135,8 @@ pub fn start(arguments: &Arguments, run: &Started) -> Result<Recording, Failure>
 pub(crate) fn run_arguments(arguments: &Arguments) -> Vec<String> {
     let mut words = vec!["run".into()];
     let path = |path: &std::path::PathBuf| {
-        std::path::absolute(path)
-            .unwrap_or_else(|_| path.clone())
+        let local = (!crate::arguments::is_address(path)).then(|| std::path::absolute(path).ok());
+        (local.flatten().unwrap_or_else(|| path.clone()))
             .to_string_lossy()
             .into_owned()
     };
@@ -463,6 +463,7 @@ mod tests {
             target: Some("/restored/workflow/Snakefile".into()),
             language: Some(Language::Snakemake),
             format: Some("dot".into()),
+            output_dir: Some("s3://bucket/results".into()),
             ..arguments.clone()
         };
         for arguments in [arguments, snakemake] {

@@ -21,7 +21,7 @@ pub(crate) use options::options_of;
 #[cfg(test)]
 pub use parse::parse;
 pub use parse::parse_command;
-pub(crate) use parse::{language, parse_recorded};
+pub(crate) use parse::{is_address, language, parse_recorded};
 
 /// The options of a command.
 #[derive(Clone, Default, PartialEq)]

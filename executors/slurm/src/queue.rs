@@ -18,11 +18,32 @@ pub const QUERY_GRACE: Duration = Duration::from_secs(60);
 /// The longest pause between two asks of a queue whose answers failed.
 const MOST_BACKOFF: Duration = Duration::from_secs(600);
 
+/// Settings of the user that hide jobs from `squeue` and `scancel`, or make `scancel` ask.
+const FILTERS: [&str; 15] = [
+    "SQUEUE_ACCOUNT",
+    "SQUEUE_LICENSES",
+    "SQUEUE_NAMES",
+    "SQUEUE_PARTITION",
+    "SQUEUE_QOS",
+    "SQUEUE_STATES",
+    "SQUEUE_USERS",
+    "SCANCEL_ACCOUNT",
+    "SCANCEL_INTERACTIVE",
+    "SCANCEL_NAME",
+    "SCANCEL_PARTITION",
+    "SCANCEL_QOS",
+    "SCANCEL_STATE",
+    "SCANCEL_USER",
+    "SCANCEL_WCKEY",
+];
+
 pub(crate) async fn output(
     command: &mut Command,
     grace: Duration,
 ) -> std::io::Result<std::process::Output> {
-    unfiltered(command, std::env::vars_os().map(|(name, _)| name));
+    for name in FILTERS {
+        command.env_remove(name);
+    }
     tokio::time::timeout(grace, command.kill_on_drop(true).output())
         .await
         .map_err(|_| {
@@ -31,17 +52,6 @@ pub(crate) async fn output(
                 "SLURM tool did not finish before its deadline",
             )
         })?
-}
-
-/// Keeps settings of the user like `SQUEUE_PARTITION`, which hide jobs from these tools, out of
-/// the call.
-fn unfiltered(command: &mut Command, names: impl Iterator<Item = std::ffi::OsString>) {
-    for name in names {
-        let text = name.to_string_lossy();
-        if text.starts_with("SQUEUE_") || text.starts_with("SCANCEL_") {
-            command.env_remove(&name);
-        }
-    }
 }
 
 pub(crate) async fn look_one(
@@ -674,21 +684,21 @@ mod tests {
         assert!(status.unwrap().success());
     }
 
-    #[test]
-    fn drops_user_filters() {
-        let mut command = Command::new("squeue");
-        command.env("TZ", "UTC");
-        let names = ["SQUEUE_PARTITION", "SCANCEL_STATE", "SLURM_CONF", "PATH"];
-        unfiltered(&mut command, names.into_iter().map(Into::into));
-        let changed: Vec<_> = command.as_std().get_envs().collect();
-        assert_eq!(
-            changed,
-            [
-                ("SCANCEL_STATE".as_ref(), None),
-                ("SQUEUE_PARTITION".as_ref(), None),
-                ("TZ".as_ref(), Some("UTC".as_ref()))
-            ]
+    /// A filter of the user hides no job from uwe; a setting that shows more jobs stays.
+    #[tokio::test]
+    async fn drops_user_filters() {
+        let folder = tempfile::tempdir().unwrap();
+        let tool = folder.path().join("squeue");
+        write_tool(
+            &tool,
+            "#!/bin/sh\necho \"$SQUEUE_PARTITION|$SCANCEL_STATE|$SQUEUE_ALL\"",
         );
+        let mut command = Command::new(&tool);
+        for name in ["SQUEUE_PARTITION", "SCANCEL_STATE", "SQUEUE_ALL"] {
+            command.env(name, "set");
+        }
+        let answer = output(&mut command, QUERY_GRACE).await.unwrap();
+        assert_eq!(answer.stdout, b"||set\n");
     }
 
     #[tokio::test]

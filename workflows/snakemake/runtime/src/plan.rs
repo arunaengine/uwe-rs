@@ -423,6 +423,13 @@ impl Planner {
         self.allows(rule, true)
     }
 
+    /// Whether `file` is one that a rule makes which `allowed-rules` keeps from running.
+    pub(crate) fn excludes(&self, file: &str) -> bool {
+        let mut rules = 0..self.rules.len();
+        let makes = |rule: usize| self.wildcards_for(rule, file, None).is_some();
+        self.allowed.is_some() && rules.any(|rule| !self.runs(rule) && makes(rule))
+    }
+
     fn allows(&self, rule: usize, running: bool) -> bool {
         let checkpoints = self.rules.iter().any(|rule| rule.checkpoint);
         let name = &self.rules[rule].name;

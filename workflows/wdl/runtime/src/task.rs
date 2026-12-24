@@ -15,6 +15,7 @@ use workflow_graph::{Files, Input, Resources, Task, TaskId};
 use crate::document::declared;
 use crate::expression::{self, Environment, Error, names};
 use crate::library::memory_bytes;
+use crate::places::Places;
 use crate::value::Value;
 
 #[path = "outputs.rs"]
@@ -85,6 +86,7 @@ pub fn plan(
     let mut frame = Frame {
         names: BTreeMap::new(),
         staged: BTreeMap::new(),
+        places: Places::default(),
         written: Vec::new(),
         settings: settings.clone(),
     };
@@ -286,6 +288,7 @@ fn task_object(
 struct Frame {
     names: BTreeMap<String, Value>,
     staged: BTreeMap<String, String>,
+    places: Places,
     written: Vec<(String, String)>,
     settings: Settings,
 }
@@ -324,27 +327,18 @@ impl Frame {
             if !outside || self.staged.contains_key(path.as_str()) {
                 return;
             }
-            let known = self
-                .staged
-                .iter()
-                .find(|(_, source)| *source == path)
-                .map(|(inside, _)| inside.clone());
-            let inside = known.unwrap_or_else(|| {
-                let name = path
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("input")
-                    .to_owned();
-                let inside = format!("inputs/{}/{name}", self.staged.len());
-                let key = if directory {
-                    format!("{inside}/")
-                } else {
-                    inside.clone()
-                };
-                self.staged.insert(key, path.clone());
-                inside
-            });
+            let name = path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("input");
+            let inside = format!("{}/{name}", self.places.folder(path, name));
+            let key = if directory {
+                format!("{inside}/")
+            } else {
+                inside.clone()
+            };
+            self.staged.insert(key, path.clone());
             *path = inside;
         });
         value

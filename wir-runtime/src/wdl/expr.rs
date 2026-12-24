@@ -13,6 +13,7 @@ use wdl_ast::v1::{BoundDecl, CommandSection, WorkflowStatement};
 use wdl_ast::{AstToken, Diagnostic, Severity, Span};
 use wdl_runtime::Value;
 use wdl_runtime::expression::{self, Environment};
+use wdl_runtime::places::Places;
 use wir::{Document, KeyType, Op, Type, TypeDef, resolve};
 
 /// The WDL version that code is parsed as when its op names no WDL source.
@@ -34,17 +35,29 @@ pub fn evaluate(
         written: command.then(Vec::new),
         ..Scope::default()
     };
+    let mut places = super::source(document, op).map(|_| Places::default());
     for port in &op.inputs {
         let json = bound.get(&port.name).unwrap_or(&Json::Null);
-        // A command runs in a task op, which stages the files of input `p` below `inputs/p`.
+        // A command runs in a task op, which stages the files of input `p` below `inputs/p`,
+        // or, from a WDL source, those of one folder together.
         let folder = command.then(|| format!("inputs/{}", port.name));
-        let value = to_wdl(
+        let mut value = to_wdl(
             json,
             &port.r#type,
             defs,
             folder.as_deref(),
             &mut scope.files,
         );
+        if let (Some(places), Some(folder)) = (&mut places, &folder) {
+            value.visit_paths(&mut |path, _| {
+                let file =
+                    (scope.files.get(path.as_str())).filter(|_| path.starts_with(folder.as_str()));
+                if let Some(place) = file.and_then(|file| super::folder(places, file)) {
+                    let name = path.rsplit('/').next().unwrap_or_default();
+                    *path = format!("{place}/{name}");
+                }
+            });
+        }
         scope.names.insert(port.name.clone(), value);
     }
     let mut structs = BTreeMap::new();
@@ -91,10 +104,8 @@ pub fn evaluate(
 
 /// The WDL version of the source that the op comes from.
 fn version<'d>(document: &'d Document, op: &Op) -> &'d str {
-    let id = op.origin.as_ref().map(|origin| origin.source.as_str());
-    let source = (document.sources.iter()).find(|source| Some(source.id.as_str()) == id);
-    let wdl = source.filter(|source| source.language == wir::Language::Wdl);
-    wdl.and_then(|source| source.version.as_deref())
+    super::source(document, op)
+        .and_then(|source| source.version.as_deref())
         .unwrap_or(VERSION)
 }
 

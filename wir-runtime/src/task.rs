@@ -9,6 +9,7 @@ use cwl_runtime::JavaScriptSettings;
 use cwl_runtime::files::Access;
 
 use serde_json::{Map, Value as Json, json};
+use wdl_runtime::places::Places;
 use wir::{Argument, CaptureRule, Content, FileName, Op, Port, Type, TypeDef, resolve};
 use workflow_graph::simulator::glob_matches;
 use workflow_graph::{
@@ -25,13 +26,15 @@ pub const WORKDIR: &str = "/work";
 const CONTENTS_LIMIT: usize = 64 * 1024;
 
 /// The task of a task op with its input values, or why its code arguments fail. Inputs are
-/// staged below `inputs/<port>`, and the attributes only set what no cache key covers.
+/// staged below `inputs/<port>`, or at the `places` of a WDL task, and the attributes only
+/// set what no cache key covers.
 pub fn build(
     id: TaskId,
     (path, step): (&str, &str),
     (op, spec, defs): (&Op, &wir::Task, &[TypeDef]),
     (bound, omitted): (&Map<String, Json>, &HashSet<String>),
     (settings, simulated): (&JavaScriptSettings, bool),
+    places: Option<Places>,
 ) -> Result<Task, String> {
     let mut param_fallbacks: HashMap<&str, &Json> = HashMap::new();
     let mut param_ports: HashSet<&str> = HashSet::new();
@@ -59,7 +62,10 @@ pub fn build(
         }
     }
     let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
-    let mut staging = Staging::default();
+    let mut staging = Staging {
+        places,
+        ..Staging::default()
+    };
     let may_stage = |input: &str| {
         !param_ports.contains(input)
             && match op.inputs.iter().find(|port| port.name == input) {
@@ -951,6 +957,8 @@ struct Staging {
     placing: Option<String>,
     /// How many numbered folders the staging folder has.
     folders: usize,
+    /// The folders of the files of a WDL task, by where the files come from.
+    places: Option<Places>,
 }
 
 impl Staging {
@@ -969,10 +977,14 @@ impl Staging {
             Json::Array(items) => (items.iter().enumerate())
                 .flat_map(|(index, item)| self.texts(item, &format!("{folder}/{index}")))
                 .collect(),
-            Json::Object(_) => match self.stage(value, folder) {
-                Some(path) => vec![path],
-                None => vec![value.to_string()],
-            },
+            Json::Object(_) => {
+                let place =
+                    (self.places.as_mut()).and_then(|places| crate::wdl::folder(places, value));
+                match self.stage(value, place.as_deref().unwrap_or(folder)) {
+                    Some(path) => vec![path],
+                    None => vec![value.to_string()],
+                }
+            }
         }
     }
 
@@ -1171,7 +1183,7 @@ fn class(object: &Map<String, Json>) -> Option<&str> {
 }
 
 /// The basename of a File or Directory, else the last part of its location, decoded.
-fn basename(value: &Json) -> Option<String> {
+pub(crate) fn basename(value: &Json) -> Option<String> {
     if let Some(name) = value.get("basename").and_then(Json::as_str) {
         return Some(name.to_owned());
     }
@@ -1550,7 +1562,8 @@ mod tests {
                     ("step", "step"),
                     (&op, &spec, &[]),
                     (&Map::new(), &none),
-                    (&settings, true)
+                    (&settings, true),
+                    None
                 )
                 .is_err(),
                 "{bad_glob}"
@@ -1570,7 +1583,8 @@ mod tests {
                 ("step", "step"),
                 (&op, &spec, &[]),
                 (&Map::new(), &none),
-                (&settings, true)
+                (&settings, true),
+                None
             )
             .is_err()
         );
@@ -1607,6 +1621,7 @@ mod tests {
             (&op, &spec, &[]),
             (&Map::from_iter([("threads".into(), json!(4))]), &none),
             (&settings, true),
+            None,
         )
         .expect("valid threads");
         assert!(ok.replaces_entrypoint);
@@ -1616,6 +1631,7 @@ mod tests {
             (&op, &spec, &[]),
             (&Map::from_iter([("threads".into(), json!(0))]), &none),
             (&settings, true),
+            None,
         )
         .expect_err("threads=0 violates minimum: 1");
         assert!(rejected.contains("invalid task parameters"), "{rejected}");
@@ -1656,6 +1672,7 @@ mod tests {
             (&op, &spec, &[]),
             (&Map::new(), &none),
             (&settings, true),
+            None,
         )
         .expect("builds");
         assert_eq!(built.outputs, ["first.stdout"]);
@@ -1700,7 +1717,8 @@ mod tests {
                 ("step", "step"),
                 (&op, &spec, &[]),
                 (&Map::new(), &none),
-                (&settings, true)
+                (&settings, true),
+                None
             )
             .is_err()
         );
@@ -1719,7 +1737,8 @@ mod tests {
                 ("step", "step"),
                 (&op, &spec, &[]),
                 (&Map::new(), &none),
-                (&settings, true)
+                (&settings, true),
+                None
             )
             .is_err()
         );
@@ -1757,7 +1776,8 @@ mod tests {
                 ("step", "step"),
                 (&op, &spec, &[]),
                 (&Map::from_iter([("out_name".into(), json!(""))]), &none),
-                (&settings, true)
+                (&settings, true),
+                None
             )
             .is_err(),
             "empty dynamic stdout filename must fail"
@@ -1795,6 +1815,7 @@ mod tests {
             (&op, &spec, &[]),
             (&null_bound, &none),
             (&settings, true),
+            None,
         )
         .expect("explicit null passes required $ref nullable schema");
         assert!(
@@ -1804,6 +1825,7 @@ mod tests {
                 (&op, &spec, &[]),
                 (&null_bound, &omitted_seed),
                 (&settings, true),
+                None
             )
             .is_err(),
             "omitted optional input must fail required even when nullable"
@@ -1843,6 +1865,7 @@ mod tests {
             (&op, &spec, &[]),
             (&Map::new(), &none),
             (&settings, true),
+            None,
         )
         .expect("explicit null constant passes required nullable schema");
 
@@ -1904,6 +1927,7 @@ mod tests {
                 &none,
             ),
             (&settings, true),
+            None,
         )
         .expect("builds without staging param");
         assert!(
@@ -1944,6 +1968,7 @@ mod tests {
                 &none,
             ),
             (&settings, true),
+            None,
         )
         .expect("builds container task with named file type");
         assert_eq!(named_task.inputs.len(), 1, "{:?}", named_task.inputs);
@@ -2352,6 +2377,7 @@ mod tests {
             (&op, &spec, &[]),
             (&bound, &HashSet::new()),
             (&settings, false),
+            None,
         );
         assert_eq!(
             task.unwrap().outputs,
@@ -2564,6 +2590,7 @@ mod tests {
                 (&op, &spec, &[]),
                 (&bound, &HashSet::new()),
                 (&settings, false),
+                None,
             );
             task.unwrap().command
         };
@@ -2620,6 +2647,7 @@ mod tests {
             (&op, &spec, &[]),
             (&bound, &HashSet::new()),
             (&settings, false),
+            None,
         );
         let task = task.unwrap();
         assert_eq!(task.command, ["cat", "/var/lib/cwl/inputs/0/a.txt"]);
@@ -2706,6 +2734,7 @@ mod tests {
             (&nested_op, &nested_task, &[]),
             (&Map::new(), &none),
             (&settings, false),
+            None,
         )
         .expect("builds nested stream task");
         let script = built.script.as_deref().expect("shell script");
@@ -2760,6 +2789,7 @@ mod tests {
             (&flat_op, &flat_task, &[]),
             (&Map::new(), &none),
             (&settings, false),
+            None,
         )
         .expect("builds flat stream task");
         let flat_script = flat_built.script.as_deref().expect("flat shell script");

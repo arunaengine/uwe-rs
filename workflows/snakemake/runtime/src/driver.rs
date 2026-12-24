@@ -630,13 +630,17 @@ impl Session {
                 return Err(DriverError::new(message));
             }
             for (job, _) in incomplete {
-                self.needrun.insert(job, true);
+                self.needrun
+                    .insert(job, planner.runs(planner.jobs[job].rule));
             }
         }
         self.prepared.clear();
         if !self.launch.simulated {
             for job in &self.order {
                 let entry = &planner.jobs[*job];
+                if !planner.runs(entry.rule) {
+                    continue;
+                }
                 if entry
                     .dependencies
                     .iter()
@@ -675,7 +679,7 @@ impl Session {
                 }
                 let recorded =
                     |output: &&str| crate::metadata::signature_path(&self.workdir, output).exists();
-                if !planner.runs(entry.rule) || !outputs.iter().any(recorded) {
+                if !outputs.iter().any(recorded) {
                     continue;
                 }
                 let state = self.state.borrow();
@@ -848,6 +852,9 @@ impl Session {
             ));
         }
         for job in &self.order {
+            if !planner.runs(planner.jobs[*job].rule) {
+                continue;
+            }
             if planner.jobs[*job]
                 .dependencies
                 .iter()

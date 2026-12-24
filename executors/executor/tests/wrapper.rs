@@ -550,3 +550,34 @@ fn hides_signed_plan() {
     }
     assert!(leaked.is_empty(), "{}", leaked.join("\n"));
 }
+
+/// Next to a helper that runs as the user of the task, the modes in a named work folder, which
+/// may be a shared volume, stay as they are.
+#[test]
+fn keeps_foreign_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    for (within, mode) in [(true, 0o600), (false, 0o666)] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let at = |name: &str| format!("{}/{name}", root.path().display());
+        std::fs::create_dir(root.path().join("shared")).expect("makes the folder");
+        let theirs = root.path().join("shared/theirs");
+        std::fs::write(&theirs, "theirs").expect("writes a file");
+        std::fs::set_permissions(&theirs, PermissionsExt::from_mode(0o600)).expect("a mode");
+        let folders = Folders {
+            owner: "",
+            work: &at("shared"),
+            control: &at("attempt/control"),
+            home: &at("attempt/home"),
+            outbox: &at("attempt/outbox"),
+        };
+        let mut spec = spec(&[]);
+        spec.arguments = vec!["true".into()];
+        let file = root.path().join("wrapper.sh");
+        std::fs::write(&file, wrapper(&spec, &folders)).expect("writes the wrapper");
+        let mut command = Command::new("sh");
+        command.arg(&file).args(within.then_some("within"));
+        assert!(command.status().expect("runs sh").success());
+        let found = std::fs::metadata(&theirs).expect("the file").permissions();
+        assert_eq!(found.mode() & 0o777, mode, "within: {within}");
+    }
+}

@@ -172,7 +172,7 @@ pub fn command(root: &str, plan: &str, source: Source<'_>, seconds: Option<u64>)
             words.extend([path.to_owned(), sha256.to_owned()]);
         }
     }
-    let run = timed("sh \"$1/control/wrapper.sh\"", seconds).replace('\n', "\n    ");
+    let run = timed("sh \"$1/control/wrapper.sh\" within", seconds).replace('\n', "\n    ");
     script.push_str(&format!(
         "if \"$helper\" __stage in \"$1\" \"$2\"; then\n    {}\nelse\n    status=125\nfi\n\
          \"$helper\" __stage out \"$1\" || exit 125\nexit \"$status\"\n",
@@ -254,7 +254,7 @@ mod tests {
         );
         let expected = "mkdir -p \"$1\" || exit 125\nhelper=\"$3\"\n\
             if \"$helper\" __stage in \"$1\" \"$2\"; then\n    \
-            sh \"$1/control/wrapper.sh\"\n    status=$?\nelse\n    status=125\nfi\n\
+            sh \"$1/control/wrapper.sh\" within\n    status=$?\nelse\n    status=125\nfi\n\
             \"$helper\" __stage out \"$1\" || exit 125\nexit \"$status\"\n";
         assert_eq!(words[2], expected);
         let source = Source::Download {

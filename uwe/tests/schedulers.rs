@@ -453,3 +453,36 @@ output {
         assert_eq!(read(&stored.join("x.tsv")), "first\n");
     }
 }
+
+/// `path '*'` takes what the script made, without its hidden files and those of uwe.
+#[test]
+fn leaves_hidden_files() {
+    let script = "process MAKE {
+    container 'docker://debian:stable-slim'
+    publishDir 'FOLDER/results', mode: 'copy'
+    output: path '*'
+    script: 'echo made > a.txt; echo hidden > .b.txt'
+}
+process READ {
+    container 'docker://debian:stable-slim'
+    input: path made
+    output: stdout
+    script: \"cat $made\"
+}
+workflow {
+    made = MAKE()
+    made.view { files -> \"list ${files instanceof List}\" }
+    READ(made).view { text -> \"read $text\" }
+}
+";
+    for native in [false, true] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let script = script.replace("FOLDER", &folder.path().to_string_lossy());
+        let output = slurm(folder.path(), &script, native);
+        assert!(output.contains("list false"), "{output}");
+        assert!(output.contains("read made"), "{output}");
+        let published = std::fs::read_dir(folder.path().join("results")).expect("results");
+        let names: Vec<_> = published.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["a.txt"], "native {native}");
+    }
+}

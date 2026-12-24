@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use nextflow_config::ProcessSettings;
 use nextflow_evaluator::exception::Exception;
+use nextflow_evaluator::interpreter::glob::is_glob;
 use nextflow_evaluator::interpreter::{
     Error, Interpreter, RenderedOutput, RenderedPart, TaskDirective, TaskFrame,
 };
@@ -841,6 +842,15 @@ impl Binding {
             return Ok(Collected::Failed(failure));
         }
         if !simulated && let Some(directory) = &flight.store {
+            outcome.files.retain(|(name, _)| {
+                let mut parts = flight.outputs.iter().flat_map(|output| &output.parts);
+                parts.any(|part| match part {
+                    RenderedPart::Path { patterns, options } => {
+                        (patterns.iter()).any(|pattern| output_matches(pattern, options, name))
+                    }
+                    _ => false,
+                })
+            });
             crate::store::save(&mut outcome.files, directory, interpreter.host())?;
         }
         let (task, outputs) = (&flight.name, &flight.outputs);
@@ -1008,7 +1018,8 @@ impl Binding {
                     for pattern in patterns {
                         let glob = pattern.contains(['*', '?', '[', '{']);
                         let matching = || {
-                            (outcome.files.iter()).filter(|(name, _)| glob_matches(pattern, name))
+                            (outcome.files.iter())
+                                .filter(|(name, _)| output_matches(pattern, options, name))
                         };
                         let mut found: Vec<&(String, PathValue)> = matching()
                             .filter(|(name, _)| {
@@ -1026,8 +1037,8 @@ impl Binding {
                         {
                             let excluded = glob
                                 && !inputs
-                                && (outcome.files.iter())
-                                    .any(|(name, _)| glob_matches(pattern, name));
+                                && matching()
+                                    .any(|(name, _)| bound.staged.contains(&name.as_str()));
                             let note = match excluded {
                                 true => {
                                     " (note: input files are not included in the default \
@@ -1451,6 +1462,17 @@ pub(crate) fn glob_matches(pattern: &str, name: &str) -> bool {
     nextflow_evaluator::interpreter::glob::matches(pattern, name)
 }
 
+/// Whether an output pattern takes a file. As in Nextflow, a glob takes hidden files, and those
+/// in hidden folders, only when it names a hidden part itself or has the option `hidden`.
+fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
+    let dotted = |part: &str| part.starts_with('.') && !matches!(part, "." | "..");
+    let mut parts = pattern.split(['/', '{', ',']);
+    let hidden = !is_glob(pattern)
+        || parts.any(|part| dotted(part.trim_start_matches('\\')))
+        || option(options, "hidden").is_some_and(|value| value.truth());
+    glob_matches(pattern, name) && (hidden || !name.split('/').any(dotted))
+}
+
 /// Whether the process runs one task: none of its inputs is a queue channel, and it has no
 /// `each` input.
 pub(crate) fn singleton(process: &Process, queue_inputs: bool) -> bool {
@@ -1489,7 +1511,8 @@ fn typed_files(
     let mut files = Vec::new();
     for pattern in patterns {
         let glob = pattern.contains(['*', '?', '[', '{']);
-        let matching = || (outcome.files.iter()).filter(|(name, _)| glob_matches(pattern, name));
+        let matching =
+            || (outcome.files.iter()).filter(|(name, _)| output_matches(pattern, options, name));
         let mut found: Vec<&(String, PathValue)> = matching()
             .filter(|(name, _)| inputs || !glob || !bound.staged.contains(&name.as_str()))
             .collect();

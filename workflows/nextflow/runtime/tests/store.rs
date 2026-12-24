@@ -78,6 +78,40 @@ fn stores_completed_outputs() {
 }
 
 #[test]
+fn stores_visible_outputs() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    let source = format!(
+        "process P {{\n storeDir '{}'\n output:\n path '*'\n script:\n 'true'\n}}\nworkflow {{ P(); P.out.view {{ it.text }} }}",
+        store.display()
+    );
+    let parsed = parse_script(&source);
+    let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+    let mut output = Output::default();
+    let (mut run, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+    let files = [".command.sh", "out.txt"].map(|name| {
+        let original = root.path().join(name);
+        std::fs::write(&original, name).unwrap();
+        let path = PathValue::parse(&original.to_string_lossy(), "/");
+        (name.to_owned(), path)
+    });
+    run.complete(
+        TaskOutcome {
+            id: requests[0].id,
+            files: files.to_vec(),
+            ..TaskOutcome::default()
+        },
+        &mut output,
+    )
+    .unwrap();
+    run.finish(&mut output).unwrap();
+    assert_eq!(output.0, "out.txt\n");
+    let stored = std::fs::read_dir(&store).unwrap();
+    let names: Vec<_> = stored.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, ["out.txt"]);
+}
+
+#[test]
 fn simulation_keeps_store() {
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("stored");

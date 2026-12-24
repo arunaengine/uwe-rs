@@ -192,21 +192,32 @@ fn knows_stored_folders() {
 fn reuses_named_hidden() {
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("stored");
-    std::fs::create_dir(&store).unwrap();
-    for name in [".b.txt", ".c.txt", "a.txt"] {
+    // A copy that another run has not finished, and a folder that nobody may read.
+    let private = store.join(".private");
+    for folder in [&store, &store.join(".storing-1"), &private] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    for name in [".b.txt", ".c.txt", "a.txt", ".storing-1/a.txt"] {
         std::fs::write(store.join(name), "stored").unwrap();
     }
-    for (pattern, expected) in [
-        ("'*.txt'", "a.txt\n"),
-        ("'{.b.txt,*.txt}'", "[.b.txt, a.txt]\n"),
-        ("'*.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
-    ] {
+    let reused = |pattern: &str| {
         let body = format!(
             "storeDir '{}'\n input:\n path text\n output:\n path {pattern}",
             store.display()
         );
         // No task runs, so one that ends without files would fail.
-        assert_eq!(ended(root.path(), &body, &[], false), expected, "{pattern}");
+        ended(root.path(), &body, &[], false)
+    };
+    let mode = std::os::unix::fs::PermissionsExt::from_mode;
+    std::fs::set_permissions(&private, mode(0o000)).unwrap();
+    assert_eq!(reused("'**.txt'"), "a.txt\n");
+    std::fs::set_permissions(&private, mode(0o700)).unwrap();
+    for (pattern, expected) in [
+        ("'{.b.txt,*.txt}'", "[.b.txt, a.txt]\n"),
+        ("'*.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
+        ("'**.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
+    ] {
+        assert_eq!(reused(pattern), expected, "{pattern}");
     }
 }
 

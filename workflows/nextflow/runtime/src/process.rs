@@ -1475,13 +1475,29 @@ fn taken_files<'a>(
 /// when it names their dot itself, not with a wildcard, or has the option `hidden`.
 fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
     let rooted = format!("/{name}");
-    // A wildcard that matched the dot also matches another character in or before its place.
-    let wild = |dot: &str| glob_matches(pattern, &rooted.replace("/.", dot)[1..]);
-    glob_matches(pattern, name)
-        && (!is_glob(pattern)
-            || !rooted.contains("/.")
-            || option(options, "hidden").is_some_and(|value| value.truth())
-            || !(wild("/\u{1}") || wild("/\u{1}.")))
+    let hidden = option(options, "hidden").is_some_and(|value| value.truth());
+    if hidden || !rooted.contains("/.") {
+        return glob_matches(pattern, name);
+    }
+    alternatives(pattern).iter().any(|pattern| {
+        // A wildcard that matched the dot also matches another character in or before its place.
+        let wild = |dot: &str| glob_matches(pattern, &rooted.replace("/.", dot)[1..]);
+        glob_matches(pattern, name) && (!is_glob(pattern) || !(wild("/\u{1}") || wild("/\u{1}.")))
+    })
+}
+
+/// The patterns that a glob with choices like `{a,b}.txt` stands for.
+fn alternatives(pattern: &str) -> Vec<String> {
+    let group = pattern.split_once('{').and_then(|(before, rest)| {
+        let (choices, after) = rest.split_once('}')?;
+        (!before.ends_with('\\')).then_some((before, choices, after))
+    });
+    let Some((before, choices, after)) = group else {
+        return vec![pattern.to_owned()];
+    };
+    (choices.split(','))
+        .flat_map(|choice| alternatives(&format!("{before}{choice}{after}")))
+        .collect()
 }
 
 /// What an output pattern takes: what `type` says, else as in Nextflow only files with `**`.

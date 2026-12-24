@@ -248,6 +248,14 @@ impl Run {
                 mount.get("readOnly").map(|node| &node.value),
                 Some(Yaml::Bool(true))
             );
+            // The places inside this mount that other mounts cover.
+            let covered: Vec<PathBuf> = (mounts.iter())
+                .filter_map(|other| other.get("mountPath").map(scalar_text))
+                .map(|other| PathBuf::from(clean(&other)))
+                .filter_map(|other| other.strip_prefix(&path).ok().map(Path::to_owned))
+                .filter(|inner| !inner.as_os_str().is_empty())
+                .collect();
+            let first = task.inputs.len();
             let Some(source) = self.volume(index, template, &name)? else {
                 self.warn(format!(
                     "template {} mounts volume {name}, which neither the template nor the workflow declares; it is left out",
@@ -297,8 +305,16 @@ impl Run {
                         folder => format!("{folder}/"),
                     };
                     // A real task gets a writable volume as one folder, so it can remove files;
-                    // its changes are committed on completion, to the host for a host path.
-                    let whole = !self.options.assume_inputs && !read_only && !file;
+                    // its changes are committed on completion, to the host for a host path. One
+                    // that it only reads is such a folder where another mount covers files of it.
+                    let apart = host_folder.as_ref().map_or(!covered.is_empty(), |folder| {
+                        let mut places = covered.iter().map(|inner| folder.join(inner));
+                        places.any(|place| match place.read_dir() {
+                            Ok(mut entries) => entries.next().is_some(),
+                            Err(_) => place.exists(),
+                        })
+                    });
+                    let whole = !self.options.assume_inputs && !file && (!read_only || apart);
                     if let Some(selected) = host_folder.as_ref().filter(|_| !whole) {
                         task.inputs.push(Input {
                             path: path.clone(),
@@ -309,7 +325,7 @@ impl Run {
                         });
                     }
                     // Volume files are writable copies; mounted host paths stay read-only.
-                    let writable = match (read_only || host_input) && !whole {
+                    let writable = match read_only || (host_input && !whole) {
                         true => workflow_graph::Writable::No,
                         false => workflow_graph::Writable::Copy,
                     };
@@ -382,33 +398,25 @@ impl Run {
                     if task.inputs.len() == before {
                         task.inputs.push(empty(&path));
                     }
+                    // A mount at a link lies where the link leads. As in a cluster, the task does
+                    // not get what the mount covers.
+                    let hidden = (covered.iter())
+                        .flat_map(|inner| {
+                            let start = start.as_deref();
+                            let place = start.and_then(|start| resolved(start, inner));
+                            if let Some(start) = start.filter(|_| place.is_some()) {
+                                discard(&start.join(inner));
+                            }
+                            std::iter::once(inner.clone()).chain(place)
+                        })
+                        .collect();
                     if !read_only && !file {
                         task.outputs
                             .push(format!("{}/", path.trim_end_matches('/')));
-                        let hidden = (mounts.iter())
-                            .filter_map(|other| other.get("mountPath").map(scalar_text))
-                            .filter_map(|other| {
-                                let inner = Path::new(&clean(&other))
-                                    .strip_prefix(&path)
-                                    .ok()?
-                                    .to_owned();
-                                (!inner.as_os_str().is_empty()).then_some(inner)
-                            })
-                            // A mount at a link lies where the link leads. As in a cluster, the
-                            // task does not get what the mount covers.
-                            .flat_map(|inner| {
-                                let start = start.as_deref();
-                                let place = start.and_then(|start| resolved(start, &inner));
-                                if let Some(start) = start.filter(|_| place.is_some()) {
-                                    discard(&start.join(&inner));
-                                }
-                                std::iter::once(inner).chain(place)
-                            })
-                            .collect();
                         self.nodes[index].written.push(Written {
                             slot,
                             key,
-                            path,
+                            path: path.clone(),
                             sub_path: prefix,
                             given,
                             start: start.clone(),
@@ -506,6 +514,11 @@ impl Run {
                     }
                 }
             }
+            let own = task.inputs.split_off(first);
+            task.inputs.extend(own.into_iter().filter(|input| {
+                let inside = Path::new(&input.path).strip_prefix(&path);
+                !inside.is_ok_and(|inside| covered.iter().any(|inner| inside.starts_with(inner)))
+            }));
         }
         Ok(())
     }

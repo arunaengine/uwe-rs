@@ -187,7 +187,7 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
         templates.push_str(&format!("  - name: t{index}\n    container: {{image: alpine, command: [run], volumeMounts: [{mounts}]}}\n"));
     }
     let target = root.join("workflow.yaml");
-    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}, {{name: map, configMap: {{name: settings}}}}, {{name: out, hostPath: {{path: '{}', type: Directory}}}}]\n  volumeClaimTemplates: [{{metadata: {{name: claim}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: settings}}\ndata: {{key: value}}\n", host.display(), host.with_file_name("out").display())).unwrap();
+    std::fs::write(&target, format!("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: links}}\nspec:\n  entrypoint: main\n  volumes: [{{name: data, hostPath: {{path: '{}', type: Directory}}}}, {{name: map, configMap: {{name: settings}}}}, {{name: deep, configMap: {{name: settings, items: [{{key: key, path: hold/key}}, {{key: key, path: hold/more}}]}}}}, {{name: out, hostPath: {{path: '{}', type: Directory}}}}]\n  volumeClaimTemplates: [{{metadata: {{name: claim}}}}]\n  templates:\n  - name: main\n    steps:\n{steps}{templates}---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: settings}}\ndata: {{key: value}}\n", host.display(), host.with_file_name("out").display())).unwrap();
     let documents = load_file(&target).unwrap();
     let library = Library::new();
     library.add_documents(0, documents.iter().cloned());
@@ -433,31 +433,35 @@ fn leaves_nested_mounts() {
     }
 }
 
-/// The files of a folder that another mount covers do not get into the folder of that mount.
+/// The files of a volume that another mount covers do not get into the folder of that mount,
+/// whatever the volume is and in both orders.
 #[test]
 fn separates_nested_folders() {
-    let covering = "{name: out, mountPath: /data/hold}";
-    for mounts in [format!("{DATA}, {covering}"), format!("{covering}, {DATA}")] {
-        let folder = tempfile::tempdir().unwrap();
-        let setup =
-            "mkdir -p in/hold out; echo mine | tee in/hold/key in/hold/more; echo theirs > out/key";
-        shell(folder.path(), setup);
-        run_steps(
-            &folder.path().join("in"),
-            &mounts,
-            &["echo n > hold/new"],
-            ":",
-        );
-        let expected = [
-            "in/",
-            "in/hold/",
-            "in/hold/key = mine",
-            "in/hold/more = mine",
-            "out/",
-            "out/key = theirs",
-            "out/new = n",
-        ];
-        assert_eq!(listed(folder.path()), expected, "{mounts}");
+    let fill = "mkdir -p ../claim/hold; echo mine | tee ../claim/hold/key ../claim/hold/more";
+    let read_only = DATA.replace("/data", "/data, readOnly: true");
+    let claim = "{name: claim, mountPath: /claim}, {name: claim, mountPath: /data, readOnly: true}";
+    let config = "{name: deep, mountPath: /data}";
+    for outer in [DATA, &read_only, claim, config] {
+        let inner = "{name: out, mountPath: /data/hold}";
+        for mounts in [format!("{outer}, {inner}"), format!("{inner}, {outer}")] {
+            let folder = tempfile::tempdir().unwrap();
+            shell(
+                folder.path(),
+                "mkdir -p in/hold out; echo mine | tee in/hold/key in/hold/more; echo theirs > out/key",
+            );
+            let host = folder.path().join("in");
+            run_steps(&host, &mounts, &[fill, "echo n > hold/new"], ":");
+            let expected = [
+                "in/",
+                "in/hold/",
+                "in/hold/key = mine",
+                "in/hold/more = mine",
+                "out/",
+                "out/key = theirs",
+                "out/new = n",
+            ];
+            assert_eq!(listed(folder.path()), expected, "{mounts}");
+        }
     }
 }
 

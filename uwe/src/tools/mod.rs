@@ -220,8 +220,7 @@ pub fn prepare(target: &Path, folder: &Path) -> Result<Option<Prepared>, String>
     let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
     let digest = task_model::Digest::sha256(format!("{}\n{text}", base.display()).as_bytes());
     let path = folder.join(format!("{}.wir.json", digest.hex()));
-    (std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, text)))
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    write_files(&[(path.clone(), text)])?;
     Ok(Some(Prepared {
         path,
         base,

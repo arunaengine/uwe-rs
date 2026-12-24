@@ -38,6 +38,9 @@ impl Interpreter<'_> {
                     span,
                 ));
             }
+            Value::Map(map) if map.borrow().kind == MapKind::Task => {
+                self.task_setting(map, name, span)?
+            }
             Value::Map(map) => {
                 let key = Key(Value::string(name));
                 let value = map.borrow().entries.get(&key).cloned();
@@ -280,6 +283,9 @@ impl Interpreter<'_> {
         }
         Ok(match (object, index) {
             (Value::Namespace(namespace), key) if &**namespace == "secrets" => {
+                return self.property(object, &key.to_string(), span);
+            }
+            (Value::Map(map), key) if map.borrow().kind == MapKind::Task => {
                 return self.property(object, &key.to_string(), span);
             }
             (Value::Path(path), Value::Number(position)) => {

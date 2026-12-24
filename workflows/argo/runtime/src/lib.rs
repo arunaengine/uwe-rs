@@ -322,7 +322,7 @@ impl Driver for ArgoDriver {
                         .join(artifact)
                         .to_string_lossy()
                         .into_owned(),
-                    mode: DeliveryMode::Copy,
+                    mode: DeliveryMode::Merge,
                     overwrite: true,
                 });
             }

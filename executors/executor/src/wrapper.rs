@@ -316,6 +316,7 @@ collect() {
     for match in $1; do
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
+        match=${match%/}
         case $match in
             /*) [ -e "$control/root$match" ] || {
                     mkdir -p "$control/root${match%/*}" && cp -RLp "$match" "$control/root$match"

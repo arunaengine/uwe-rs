@@ -245,6 +245,33 @@ fn uwe(folder: &Path, target: &str, settings: &str, options: &[&str]) -> (i32, S
     (output.status.code().unwrap_or(-1), text)
 }
 
+/// Runs a Nextflow script on SLURM, compiled or as one native op, and gives what it printed.
+fn slurm(folder: &Path, script: &str, native: bool) -> String {
+    std::fs::write(folder.join("main.nf"), script).expect("writes the script");
+    let config = format!("outputDir = '{}'\n", folder.join("results").display());
+    std::fs::write(folder.join("nextflow.config"), config).expect("writes the config");
+    let mut target = "main.nf";
+    if native {
+        let lowered = (common::command()
+            .args(["lower", target])
+            .current_dir(folder))
+        .env("XDG_CACHE_HOME", folder.join("cache"))
+        .output()
+        .expect("runs uwe");
+        let compiled = serde_json::from_slice(&lowered.stdout).expect("a document");
+        let source = serde_json::json!({
+            "id": "workflow", "language": "nextflow", "location": folder.join(target),
+        });
+        target = "native.wir.json";
+        let document = common::native_document(&compiled, source).to_string();
+        std::fs::write(folder.join(target), document).expect("writes the document");
+    }
+    let options = ["-executor", "slurm"];
+    let (code, output) = uwe(folder, target, "[executor.slurm]\n", &options);
+    assert_eq!(code, 0, "native {native}: {output}");
+    output
+}
+
 /// nf-ospool's `process.executor = 'ospool'` picks the HTCondor executor; the jobs get the
 /// resources and cluster options of their tasks, then the lines of `[executor.htcondor]`.
 #[test]
@@ -374,5 +401,135 @@ fn resumes_pinned_pipelines() {
         assert!(output.contains("big"), "{output}");
         let submitted = std::fs::read_to_string(folder.path().join("tools/state/last"));
         assert_eq!(submitted.expect("a job count").trim(), last, "{output}");
+    }
+}
+
+/// A folder and a file inside it are published as links, while later tasks read the file, and
+/// a later run that publishes the file first leaves the files of the earlier run alone.
+#[test]
+fn publishes_nested_outputs() {
+    let script = "process MAKE {
+    container 'docker://debian:stable-slim'
+    publishDir 'FOLDER/results'
+    output:
+    path 'out', emit: folder
+    path 'out/x.tsv', emit: table
+    script: 'mkdir out; echo first > out/x.tsv'
+}
+process READ {
+    container 'docker://debian:stable-slim'
+    input: path table
+    output: stdout
+    script: \"cat $table\"
+}
+workflow {
+    main:
+    MAKE()
+    READ(MAKE.out.table).view { text -> \"read $text\" }
+    publish:
+    made = MAKE.out.folder.mix(MAKE.out.table)
+}
+output {
+    made { path 'block' }
+}
+";
+    for native in [false, true] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let script = script.replace("FOLDER", &folder.path().to_string_lossy());
+        let results = folder.path().join("results");
+        let read = |path: &Path| std::fs::read_to_string(path).expect("a readable file");
+        let output = slurm(folder.path(), &script, native);
+        assert!(output.contains("read first"), "{output}");
+        assert_eq!(read(&results.join("out/x.tsv")), "first\n");
+        assert_eq!(read(&results.join("block/out/x.tsv")), "first\n");
+        let stored = results.join("out").canonicalize().expect("a stored folder");
+        let (folders, tables) = ("path 'out', emit: folder", "path 'out/x.tsv', emit: table");
+        let script = (script.replace(folders, "SWAP").replace(tables, folders))
+            .replace("SWAP", tables)
+            .replace("first", "second");
+        let output = slurm(folder.path(), &script, native);
+        assert!(output.contains("read second"), "{output}");
+        assert_eq!(read(&results.join("out/x.tsv")), "second\n");
+        assert_eq!(read(&stored.join("x.tsv")), "first\n");
+    }
+}
+
+/// `path '*'` takes what the script made, without its hidden files and those of uwe.
+#[test]
+fn leaves_hidden_files() {
+    let script = "process MAKE {
+    container 'docker://debian:stable-slim'
+    publishDir 'FOLDER/results', mode: 'copy'
+    output: path '*'
+    script: 'echo made > a.txt; echo hidden > .b.txt'
+}
+process READ {
+    container 'docker://debian:stable-slim'
+    input: path made
+    output: stdout
+    script: \"cat $made\"
+}
+workflow {
+    made = MAKE()
+    made.view { files -> \"list ${files instanceof List}\" }
+    READ(made).view { text -> \"read $text\" }
+}
+";
+    for native in [false, true] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let script = script.replace("FOLDER", &folder.path().to_string_lossy());
+        let output = slurm(folder.path(), &script, native);
+        assert!(output.contains("list false"), "{output}");
+        assert!(output.contains("read made"), "{output}");
+        let published = std::fs::read_dir(folder.path().join("results")).expect("results");
+        let names: Vec<_> = published.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["a.txt"], "native {native}");
+    }
+}
+
+/// A double star finds files at every depth, and gives no folders unless `type` asks for them.
+#[test]
+fn collects_nested_outputs() {
+    let script = "process MAKE {
+    container 'docker://debian:stable-slim'
+    output:
+    path '**.txt', emit: texts
+    path 'out/s**.gz', emit: parts
+    script: 'mkdir -p out/s1/b; touch top.txt out/a.txt out/s1/x.txt out/s1/b/y.gz out/s.gz'
+}
+process TREE {
+    container 'docker://debian:stable-slim'
+    output:
+    path 'out/**', emit: all
+    path 'out/**', type: 'any', emit: any
+    script: 'mkdir -p out/s1/b; touch out/a.txt out/s1/b/y.gz'
+}
+process LANES {
+    container 'docker://debian:stable-slim'
+    output: path 'sample**/reads**.gz'
+    script: 'mkdir -p sample1/lane; touch sample1/lane/reads1.gz'
+}
+workflow {
+    LANES().view { file -> \"lanes ${file.name}\" }
+    MAKE()
+    MAKE.out.texts.view { files -> \"texts \" + files.collect { it.name }.sort().join(' ') }
+    MAKE.out.parts.view { files -> \"parts \" + files.collect { it.name }.sort().join(' ') }
+    TREE()
+    TREE.out.all.view { files -> \"all \" + files.collect { it.name }.sort().join(' ') }
+    TREE.out.any.view { files -> \"any \" + files.collect { it.name }.sort().join(' ') }
+}
+";
+    for native in [false, true] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let output = slurm(folder.path(), script, native);
+        for line in [
+            "texts a.txt top.txt x.txt\n",
+            "parts s.gz y.gz\n",
+            "lanes reads1.gz\n",
+            "all a.txt y.gz\n",
+            "any a.txt b s1 y.gz\n",
+        ] {
+            assert!(output.contains(line), "native {native}: {line} in {output}");
+        }
     }
 }

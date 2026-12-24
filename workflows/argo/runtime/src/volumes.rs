@@ -603,7 +603,7 @@ impl Run {
                 };
                 if other.zip(start).is_some_and(both) {
                     notes.insert(format!(
-                        "another task changed {relative} too; only the last change stays"
+                        "{relative} changed twice at the same time; only the last change stays"
                     ));
                 }
             }

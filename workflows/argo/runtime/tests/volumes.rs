@@ -490,8 +490,8 @@ fn names_lost_changes() {
         ["calm = same", "log = old\nb\nc", "new = b"]
     );
     let mut named: Vec<&str> = (warnings.iter())
-        .filter_map(|warning| warning.split("another task changed ").nth(1))
-        .filter_map(|rest| rest.split(' ').next())
+        .filter_map(|warning| warning.split_once(" changed twice at the same time"))
+        .filter_map(|(start, _)| start.split(' ').next_back())
         .collect();
     named.sort();
     assert_eq!(named, ["log", "new"], "{warnings:?}");

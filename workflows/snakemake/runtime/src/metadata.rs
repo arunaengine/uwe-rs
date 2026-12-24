@@ -65,13 +65,10 @@ pub(crate) fn clear_incomplete(workdir: &Path, output: &str) -> std::io::Result<
     std::fs::File::open(path.parent().unwrap_or(workdir))?.sync_all()
 }
 
-/// Whether a job has another signature than the record of its output. `resized` is the
-/// signature with another size of the missing inputs: what differs there counts as unknown.
 pub(crate) fn signature_changed(
     workdir: &Path,
     output: &str,
     current: &serde_json::Value,
-    resized: Option<&serde_json::Value>,
     triggers: Option<&[String]>,
 ) -> bool {
     // An output without a record, like one that Snakemake or a person made, is up to date,
@@ -83,8 +80,9 @@ pub(crate) fn signature_changed(
         return true;
     };
     let mut current = current.clone();
-    if let Some(resized) = resized {
-        settle(&mut current, resized, &recorded);
+    // What the current signature leaves out is not known, and so no change.
+    if let Some(fields) = recorded.as_object_mut() {
+        fields.retain(|name, _| current.get(name).is_some());
     }
     let (Some(old), Some(new)) = (
         recorded
@@ -117,45 +115,6 @@ pub(crate) fn signature_changed(
         });
     }
     recorded != current
-}
-
-/// Takes the recorded value for each value of `current` that is another one in `resized`; of
-/// a text only the words that differ, so that a change of the others still counts.
-fn settle(
-    current: &mut serde_json::Value,
-    resized: &serde_json::Value,
-    recorded: &serde_json::Value,
-) {
-    use serde_json::Value::{Array, Object, String};
-    if current == resized {
-        return;
-    }
-    match (current, resized, recorded) {
-        (Object(current), Object(resized), Object(recorded)) => {
-            for (name, value) in current {
-                if let (Some(resized), Some(recorded)) = (resized.get(name), recorded.get(name)) {
-                    settle(value, resized, recorded);
-                }
-            }
-        }
-        (Array(current), Array(resized), Array(recorded))
-            if current.len() == resized.len() && current.len() == recorded.len() =>
-        {
-            for ((value, resized), recorded) in current.iter_mut().zip(resized).zip(recorded) {
-                settle(value, resized, recorded);
-            }
-        }
-        (String(current), String(resized), String(recorded)) => {
-            let words = |text: &str| text.split_whitespace().map(str::to_owned).collect();
-            let [one, other, old]: [Vec<_>; 3] = [&*current, resized, recorded].map(|t| words(t));
-            let kept = (one.iter().zip(&other).zip(&old))
-                .all(|((one, other), old)| one != other || one == old);
-            if one.len() != other.len() || (one.len() == old.len() && kept) {
-                current.clone_from(recorded);
-            }
-        }
-        (current, ..) => current.clone_from(recorded),
-    }
 }
 
 pub(crate) fn protect(path: &Path) -> std::io::Result<()> {

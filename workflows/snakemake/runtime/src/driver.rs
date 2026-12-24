@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -690,40 +690,48 @@ impl Session {
                 let id = TaskId(self.next_task.get());
                 self.next_task.set(id.0 + 1);
                 let rule = &planner.rules[entry.rule];
-                let mut build =
-                    || crate::task::build(&mut self.interpreter, &setting, rule, entry, id, 1);
+                let built = crate::task::build(&mut self.interpreter, &setting, rule, entry, id, 1);
+                let changed = |signature: &serde_json::Value| {
+                    outputs.iter().any(|output| {
+                        crate::metadata::signature_changed(
+                            &self.workdir,
+                            output,
+                            signature,
+                            state.profile.rerun_triggers.as_deref(),
+                        )
+                    })
+                };
+                let needed = !matches!(&built, Ok(built) if !changed(&built.signature));
+                // Pipes and services are never there after a run, so they hide nothing.
+                let stream = |value: &Value, file: &str| {
+                    let flagged = value.tag("pipe").or(value.tag("service")).is_some();
+                    flagged && value.as_str() == Some(file)
+                };
+                let gone = |file: &str| {
+                    let makers = entry.dependencies.iter().filter(|(input, _)| input == file);
+                    let mut made = makers.flat_map(|(_, job)| &planner.jobs[*job].output.values);
+                    self.files.stat(&self.files.resolve(file)).is_none()
+                        && !made.any(|value| stream(value, file))
+                };
+                let mut inputs = entry.input.values.iter().filter_map(Value::as_str);
+                // Without an input only what is known without it counts, and the job is built
+                // once the input is there.
+                if needed && inputs.any(gone) {
+                    let signature = built.ok().map(|built| built.signature);
+                    if changed(&crate::task::known(&setting, rule, entry, signature)) {
+                        self.needrun.insert(*job, true);
+                    }
+                    continue;
+                }
                 let crate::task::Built {
                     task,
                     signature,
                     usage,
                     cwl,
                     priority,
-                } = build().map_err(|error| driver_error(&error, &self.workdir))?;
+                } = built.map_err(|error| driver_error(&error, &self.workdir))?;
                 self.usages.insert(*job, usage);
                 self.priorities.insert(*job, priority);
-                let changed = |resized: Option<&serde_json::Value>| {
-                    outputs.iter().any(|output| {
-                        crate::metadata::signature_changed(
-                            &self.workdir,
-                            output,
-                            &signature,
-                            resized,
-                            state.profile.rerun_triggers.as_deref(),
-                        )
-                    })
-                };
-                let mut needed = changed(None);
-                let missing: BTreeSet<PathBuf> = (entry.input_files().iter())
-                    .map(|file| self.files.resolve(file))
-                    .filter(|path| needed && self.files.stat(path).is_none())
-                    .collect();
-                // A removed input counts as empty, which is no change of the job.
-                if !missing.is_empty() {
-                    self.files.assumed.replace(missing);
-                    let resized = build();
-                    self.files.assumed.take();
-                    needed = !resized.is_ok_and(|built| !changed(Some(&built.signature)));
-                }
                 if needed {
                     self.needrun.insert(*job, true);
                     self.signatures.insert(*job, signature);

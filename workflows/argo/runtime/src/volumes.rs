@@ -398,12 +398,14 @@ impl Run {
                     if task.inputs.len() == before {
                         task.inputs.push(empty(&path));
                     }
-                    // A mount at a link lies where the link leads. As in a cluster, the task does
-                    // not get what the mount covers.
+                    // A mount behind a link lies where the link leads. As in a cluster, the task
+                    // does not get what the mount covers.
                     let hidden = (covered.iter())
                         .flat_map(|inner| {
                             let start = start.as_deref();
-                            let place = start.and_then(|start| resolved(start, inner));
+                            let place = start.and_then(|start| {
+                                Some(resolved(start, inner.parent()?)?.join(inner.file_name()?))
+                            });
                             if let Some(start) = start.filter(|_| place.is_some()) {
                                 discard(&start.join(inner));
                             }

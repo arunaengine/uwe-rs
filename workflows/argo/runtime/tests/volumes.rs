@@ -465,6 +465,18 @@ fn separates_nested_folders() {
     }
 }
 
+/// A mount in the place of a link leaves the folder that the link led to for the task.
+#[test]
+fn keeps_link_targets() {
+    let host = tempfile::tempdir().unwrap();
+    shell(host.path(), "mkdir v2; echo x > v2/x; ln -s v2 current");
+    let mounts = format!("{DATA}, {{name: map, mountPath: /data/current}}");
+    let script = "echo n > v2/x; echo n > v2/new; echo n > current/lost";
+    run_steps(host.path(), &mounts, &[script], ":");
+    let expected = ["current -> v2", "v2/", "v2/new = n", "v2/x = n"];
+    assert_eq!(listed(host.path()), expected);
+}
+
 /// A relative output is not the mount of the same name.
 #[test]
 fn separates_relative_outputs() {

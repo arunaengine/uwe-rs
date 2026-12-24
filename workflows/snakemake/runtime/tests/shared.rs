@@ -1438,6 +1438,58 @@ rule sort:
     assert_eq!(steps(&tasks), ["agg", "align"]);
 }
 
+/// An incomplete file that `allowed-rules` keeps from being made again stops the run when an
+/// allowed rule reads it, and only then.
+#[test]
+fn stops_unmade_incomplete() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "sorted.txt", "agg.txt"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+rule sort:
+    input: "aligned.txt"
+    output: "sorted.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    // The mark is one of Snakemake, or the one of uwe for a delivery that did not end.
+    for (allowed, marks, stops) in [
+        ("all, sort, pick, agg", "incomplete", true),
+        ("all, sort, pick, agg", "uwe-incomplete", true),
+        ("all, pick, agg", "incomplete", false),
+        ("all, pick, agg", "uwe-incomplete", false),
+    ] {
+        let folder = folder();
+        let work = folder.path().join("work");
+        aged(&work, "raw.txt", "raw", 2);
+        aged(&work, "aligned.txt", "half", 1);
+        let marks = work.join(".snakemake").join(marks);
+        std::fs::create_dir_all(&marks).unwrap();
+        // Snakemake names the record by the URL-safe Base64 of the path.
+        std::fs::write(marks.join("YWxpZ25lZC50eHQ="), "{}").unwrap();
+        let profile = work.join("profiles/default");
+        std::fs::create_dir_all(&profile).unwrap();
+        let settings = format!("rerun-incomplete: true\nallowed-rules: [{allowed}]\n");
+        std::fs::write(profile.join("config.yaml"), settings).unwrap();
+        let started = shared_driver(folder.path(), &snakefile).start();
+        match started {
+            Ok(tasks) => assert!(!stops, "{allowed}: {:?}", steps(&tasks)),
+            Err(error) => {
+                let message = error.message;
+                assert!(
+                    stops && message.contains("IncompleteFilesException"),
+                    "{message}"
+                );
+                assert!(message.ends_with("aligned.txt"), "{message}");
+            }
+        }
+    }
+}
+
 /// A checkpoint ends while one reader of an up to date file runs and another one waits: the
 /// new plan has the job of that file once, and a temporary file stays for the second reader.
 #[test]

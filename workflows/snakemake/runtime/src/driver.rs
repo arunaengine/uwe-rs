@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -752,27 +752,6 @@ impl Session {
                     .any(|(_, producer)| self.needrun[producer])
             });
         }
-        // A rule that may not run makes no file again, so no job may start on one of its files
-        // that is incomplete, or whose delivery did not end.
-        let marked = |file: &str| {
-            crate::metadata::snakemake_incomplete(&self.workdir, file).is_file()
-                || crate::metadata::incomplete_path(&self.workdir, file).is_file()
-        };
-        let unmade: Vec<&str> = (self.order.iter())
-            .filter(|job| self.needrun.get(job).copied().unwrap_or(false) && !started(job))
-            .flat_map(|job| &planner.jobs[*job].dependencies)
-            .filter(|(file, producer)| !planner.runs(planner.jobs[*producer].rule) && marked(file))
-            .map(|(file, _)| file.as_str())
-            .collect();
-        if !unmade.is_empty() {
-            return Err(DriverError::new(format!(
-                "IncompleteFilesException: The files below seem to be incomplete, and \
-                 `allowed-rules` keeps their rules from making them again. If you are sure that \
-                 certain files are not incomplete, remove their records in .snakemake/incomplete \
-                 and .snakemake/uwe-incomplete.\nIncomplete files:\n{}",
-                unmade.join("\n")
-            )));
-        }
         // Snakemake's `check_directory_outputs`: no output of a job lies in a directory
         // output of another job. Logs and benchmarks do not count, as in Snakemake.
         let mut outputs: Vec<(PathBuf, usize)> = (self.order.iter())
@@ -915,6 +894,37 @@ impl Session {
             &mut self.components,
         )
         .map_err(DriverError::new)?;
+        // A rule that may not run makes no file again, so no job may start on one of its files
+        // that is incomplete, or whose delivery did not end, and no target may ask for it.
+        let marked = |file: &str| {
+            crate::metadata::snakemake_incomplete(&self.workdir, file).is_file()
+                || crate::metadata::incomplete_path(&self.workdir, file).is_file()
+        };
+        let made = |file: &String| {
+            let mut jobs = self.order.iter().map(|job| &planner.jobs[*job]);
+            jobs.any(|job| planner.runs(job.rule) && job.output_files().contains(file))
+        };
+        let unmade: BTreeSet<String> = (self.order.iter())
+            .filter(|job| self.needrun.get(job).copied().unwrap_or(false) && !started(job))
+            .flat_map(|job| {
+                // The file of a checkpoint that an input function reads is only a dependency.
+                let read = planner.jobs[*job].dependencies.iter();
+                let mut files = planner.jobs[*job].input_files();
+                files.extend(read.map(|(file, _)| file.clone()));
+                files
+            })
+            .chain(self.kept.iter().cloned())
+            .filter(|file| planner.excludes(file) && marked(file) && !made(file))
+            .collect();
+        if !unmade.is_empty() {
+            return Err(DriverError::new(format!(
+                "IncompleteFilesException: The files below seem to be incomplete, and \
+                 `allowed-rules` keeps their rules from making them again. If you are sure that \
+                 certain files are not incomplete, remove their records in .snakemake/incomplete \
+                 and .snakemake/uwe-incomplete.\nIncomplete files:\n{}",
+                Vec::from_iter(unmade).join("\n")
+            )));
+        }
         self.position = self
             .order
             .iter()

@@ -418,7 +418,7 @@ fn leaves_nested_mounts() {
             &format!("{setup}; mkdir config; echo mine > config/mine; echo mine > config/key"),
         );
         let nested = format!("{DATA}, {{name: map, mountPath: /data/{place}}}");
-        let script = "rm config/mine; echo n > new; echo n > config/made; echo n > config-new";
+        let script = "rm -f config/mine; echo n > new; echo n > config/made; echo n > config-new";
         run_steps(host.path(), &nested, &[script], ":");
         let mut found = listed(host.path());
         found.retain(|entry| !entry.starts_with("current"));
@@ -430,6 +430,34 @@ fn leaves_nested_mounts() {
             "new = n",
         ];
         assert_eq!(found, expected, "{place}");
+    }
+}
+
+/// The files of a folder that another mount covers do not get into the folder of that mount.
+#[test]
+fn separates_nested_folders() {
+    let covering = "{name: out, mountPath: /data/hold}";
+    for mounts in [format!("{DATA}, {covering}"), format!("{covering}, {DATA}")] {
+        let folder = tempfile::tempdir().unwrap();
+        let setup =
+            "mkdir -p in/hold out; echo mine | tee in/hold/key in/hold/more; echo theirs > out/key";
+        shell(folder.path(), setup);
+        run_steps(
+            &folder.path().join("in"),
+            &mounts,
+            &["echo n > hold/new"],
+            ":",
+        );
+        let expected = [
+            "in/",
+            "in/hold/",
+            "in/hold/key = mine",
+            "in/hold/more = mine",
+            "out/",
+            "out/key = theirs",
+            "out/new = n",
+        ];
+        assert_eq!(listed(folder.path()), expected, "{mounts}");
     }
 }
 

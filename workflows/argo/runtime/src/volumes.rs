@@ -357,9 +357,6 @@ impl Run {
                             ..Default::default()
                         });
                     }
-                    if let Some(host) = host_folder.filter(|_| !self.options.assume_inputs) {
-                        self.note_private(&host, start.as_deref());
-                    }
                     for (relative, location) in files.into_iter().filter(|_| !whole) {
                         if file && relative == sub_path {
                             task.inputs.push(Input {
@@ -397,10 +394,14 @@ impl Run {
                                     .to_owned();
                                 (!inner.as_os_str().is_empty()).then_some(inner)
                             })
-                            // A mount at a link lies where the link leads.
+                            // A mount at a link lies where the link leads. As in a cluster, the
+                            // task does not get what the mount covers.
                             .flat_map(|inner| {
                                 let start = start.as_deref();
                                 let place = start.and_then(|start| resolved(start, &inner));
+                                if let Some(start) = start.filter(|_| place.is_some()) {
+                                    discard(&start.join(&inner));
+                                }
                                 std::iter::once(inner).chain(place)
                             })
                             .collect();
@@ -410,9 +411,12 @@ impl Run {
                             path,
                             sub_path: prefix,
                             given,
-                            start,
+                            start: start.clone(),
                             hidden,
                         });
+                    }
+                    if let Some(host) = host_folder.filter(|_| !self.options.assume_inputs) {
+                        self.note_private(&host, start.as_deref());
                     }
                 }
                 Source::ConfigMap { reference, items } => {
@@ -547,8 +551,8 @@ impl Run {
                 open & (0o700 | (7 * (bits & 0o011)))
             });
             let Ok(found) = file.metadata() else { continue };
-            if open != 0o777 && found.is_file() && found.len() > 0 {
-                let content = start.map_or(file.clone(), |start| start.join(&inside));
+            let content = start.map_or(file.clone(), |start| start.join(&inside));
+            if open != 0o777 && found.is_file() && found.len() > 0 && content.exists() {
                 let key = (found.len(), file, found.modified().ok());
                 // A copy that a task got stays as it is; the file on the host may change.
                 if start.is_some() || !self.private.contains_key(&key) {

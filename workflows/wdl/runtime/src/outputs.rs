@@ -12,7 +12,9 @@ use wdl_ast::AstToken;
 use wdl_ast::v1::BoundDecl;
 use workflow_graph::{Outcome, OutputFile};
 
-use super::{Frame, STDERR, STDOUT, Settings, State, read_location, size_location};
+use super::{
+    FOLDER, Frame, STDERR, STDOUT, Settings, State, WORK, inner, read_location, size_location,
+};
 use crate::document::declared;
 use crate::expression::{self, Environment, Error, Stream};
 use crate::value::Value;
@@ -47,11 +49,14 @@ pub(super) fn plan_output(
                 .coerce(&ty)
                 .map_err(|error| Error::failed(format!("output `{name}`: {error}")))?;
             value.visit_paths(&mut |path, directory| {
-                if !planning.frame.staged.contains_key(path.as_str()) {
+                if planning.frame.staged.contains_key(path.as_str()) {
+                    planning.frame.passed.insert(inner(path).to_owned());
+                } else {
+                    let path = inner(path);
                     found.insert(if directory {
                         format!("{path}/")
                     } else {
-                        path.clone()
+                        path.to_owned()
                     });
                 }
             });
@@ -82,14 +87,15 @@ fn has_files(ty: &Type) -> bool {
 /// Reads the outputs of a task that ran, as the outputs object of its call.
 pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<Value, String> {
     let code = i64::from(outcome.exit_code);
-    if let Some(codes) = &state.codes
-        && !codes.contains(&code)
-    {
+    // A task that did not end by itself has a negative code, which `*` does not mean.
+    if (state.codes.as_ref()).map_or(code < 0, |codes| !codes.contains(&code)) {
         return Err(format!("the command exited with code {code}"));
     }
-    let made: BTreeMap<String, OutputFile> = (outcome.files.iter())
+    let mut made: BTreeMap<String, OutputFile> = (outcome.files.iter())
         .map(|file| (file.path.trim_end_matches('/').to_owned(), file.clone()))
         .collect();
+    // The note of the runner is no output, so no glob finds it.
+    let folder = made.remove(FOLDER);
     let mut names = state.names.clone();
     if let Some(Value::Object(task)) = names.get_mut("task") {
         task.insert("return_code".into(), Value::Int(code));
@@ -98,6 +104,7 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
         names,
         staged: &state.staged,
         made: &made,
+        folder: folder.and_then(|file| read_location(settings, &file.location).ok()),
         settings,
     };
     let mut outputs = IndexMap::new();
@@ -121,10 +128,8 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
     let mut outputs = Value::Object(outputs);
     // Outputs that refer to other outputs read them at the paths the task sees.
     outputs.visit_paths(&mut |path, _| {
-        if let Some(file) = made.get(path.as_str()) {
-            *path = file.location.clone();
-        } else if let Some(source) = state.staged.get(path.as_str()) {
-            *path = source.clone();
+        if let Some(location) = results.location(path) {
+            *path = location;
         }
     });
     Ok(outputs)
@@ -177,13 +182,13 @@ impl Environment for Planning<'_> {
         {
             return self.frame.read(file);
         }
-        self.found.insert(file.to_owned());
+        self.found.insert(inner(file).to_owned());
         self.guessed.set(true);
         Ok(String::new())
     }
 
     fn glob(&mut self, pattern: &str) -> Result<Vec<String>, Error> {
-        self.found.insert(pattern.to_owned());
+        self.found.insert(inner(pattern).to_owned());
         self.guessed.set(true);
         Ok(Vec::new())
     }
@@ -202,7 +207,7 @@ impl Environment for Planning<'_> {
         if self.frame.source(file).is_some() {
             return self.frame.size(file);
         }
-        self.found.insert(file.to_owned());
+        self.found.insert(inner(file).to_owned());
         self.guessed.set(true);
         Ok(0)
     }
@@ -213,18 +218,28 @@ struct Results<'a> {
     names: BTreeMap<String, Value>,
     staged: &'a BTreeMap<String, String>,
     made: &'a BTreeMap<String, OutputFile>,
+    /// The real path of the work folder, where the task noted it.
+    folder: Option<String>,
     settings: &'a Settings,
 }
 
 impl Results<'_> {
     fn location(&self, file: &str) -> Option<String> {
-        let file = file.trim_end_matches('/');
+        let file = self.inside(file);
         (self.made.get(file).map(|made| made.location.clone())).or_else(|| {
             self.staged
-                .get(file)
-                .or_else(|| self.staged.get(&format!("{file}/")))
+                .get(&format!("{WORK}/{file}"))
+                .or_else(|| self.staged.get(&format!("{WORK}/{file}/")))
                 .cloned()
         })
+    }
+
+    /// A path relative to the work folder, also from its real path.
+    fn inside<'p>(&self, path: &'p str) -> &'p str {
+        let path = path.trim_end_matches('/');
+        let folder = self.folder.as_deref();
+        let rest = folder.and_then(|folder| path.strip_prefix(folder)?.strip_prefix('/'));
+        rest.unwrap_or_else(|| inner(path))
     }
 
     /// Checks that the files of an output exist; a missing optional file is `None`.
@@ -236,7 +251,7 @@ impl Results<'_> {
             {
                 match ty.is_optional() || self.settings.simulated {
                     true => Ok(Value::None),
-                    false => Err(format!("the task did not make {path}")),
+                    false => Err(format!("the task did not make {}", inner(&path))),
                 }
             }
             (Value::Array(items), Type::Compound(CompoundType::Array(array), _)) => (items
@@ -259,7 +274,7 @@ impl Results<'_> {
                 });
                 match missing {
                     Some(path) if !self.settings.simulated => {
-                        Err(format!("the task did not make {path}"))
+                        Err(format!("the task did not make {}", inner(&path)))
                     }
                     _ => Ok(value),
                 }
@@ -276,14 +291,14 @@ impl Environment for Results<'_> {
     fn read(&mut self, file: &str) -> Result<String, Error> {
         let location = self
             .location(file)
-            .ok_or_else(|| Error::failed(format!("the task did not make {file}")))?;
+            .ok_or_else(|| Error::failed(format!("the task did not make {}", inner(file))))?;
         read_location(self.settings, &location)
     }
 
     fn glob(&mut self, pattern: &str) -> Result<Vec<String>, Error> {
         Ok((self.made.iter())
             .filter(|(path, file)| {
-                !file.directory && workflow_graph::simulator::glob_matches(pattern, path)
+                !file.directory && workflow_graph::simulator::glob_matches(inner(pattern), path)
             })
             .map(|(path, _)| path.clone())
             .collect())
@@ -300,16 +315,12 @@ impl Environment for Results<'_> {
     }
 
     fn size(&mut self, file: &str) -> Result<u64, Error> {
-        if let Some(size) = self
-            .made
-            .get(file.trim_end_matches('/'))
-            .and_then(|made| made.size)
-        {
+        if let Some(size) = self.made.get(self.inside(file)).and_then(|made| made.size) {
             return Ok(size);
         }
         let location = self
             .location(file)
-            .ok_or_else(|| Error::failed(format!("the task did not make {file}")))?;
+            .ok_or_else(|| Error::failed(format!("the task did not make {}", inner(file))))?;
         size_location(self.settings, &location)
     }
 }

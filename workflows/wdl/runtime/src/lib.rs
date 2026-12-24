@@ -6,6 +6,7 @@ pub mod document;
 mod driver;
 pub mod expression;
 pub mod library;
+pub mod places;
 mod schema;
 pub mod task;
 pub mod value;

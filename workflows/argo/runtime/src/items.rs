@@ -258,13 +258,19 @@ pub(crate) fn yaml_value(node: &Node) -> Value {
     }
 }
 
-/// An item as text, as `fmt.Sprintf("%v", item)` prints Argo's `Item`: numbers as JSON.
+/// An item or a field of one as text, as `fmt.Sprintf("%v", item)` prints Argo's `Item`: a
+/// string without quotes, all else as JSON that keeps `<`, `>` and `&`.
 fn item_text(item: &Value) -> String {
     match item {
-        Value::Float(number) => argo_parser::model::json_float(*number),
         Value::String(text) => text.clone(),
-        Value::Array(_) | Value::Map(_) => item.to_json(),
-        other => other.to_go_string(),
+        other => {
+            // What follows an escaped backslash is text of the item and no escape.
+            let json = other.to_json();
+            let parts = json.split("\\\\").map(|part| {
+                (part.replace("\\u003c", "<").replace("\\u003e", ">")).replace("\\u0026", "&")
+            });
+            parts.collect::<Vec<_>>().join("\\\\")
+        }
     }
 }
 
@@ -279,16 +285,18 @@ pub(crate) fn item_variables(
         Value::Map(map) => {
             let mut parts = Vec::new();
             for (key, value) in map {
-                values.insert(format!("item.{key}"), value.to_go_string());
-                parts.push(format!("{key}:{}", value.to_go_string()));
+                let text = item_text(value);
+                parts.push(format!("{key}:{text}"));
+                values.insert(format!("item.{key}"), text);
             }
             values.insert("item".to_owned(), item.to_json());
             parts.sort();
             parts.join(",")
         }
-        Value::Array(_) => {
+        Value::Array(items) => {
             values.insert("item".to_owned(), item.to_json());
-            item.to_go_string()
+            let texts: Vec<String> = items.iter().map(item_text).collect();
+            format!("[{}]", texts.join(" "))
         }
         Value::Nil => {
             return Err(format!(
@@ -446,5 +454,34 @@ mod tests {
         let list = Value::parse_json(r#"["a", "b(c)"]"#).expect("JSON");
         let (_, name) = item_variables("x", 2, &list).expect("an item");
         assert_eq!(name, "x(2:[a bc])");
+    }
+
+    #[test]
+    fn fields_print_json() {
+        let text = r#"{"n": 5000000, "f": 0.5, "b": true, "z": null, "s": "<a>",
+            "e": ["x\\u0026y"],
+            "l": ["<a>", 1000000], "m": {"k": 2000000}}"#;
+        let map = Value::parse_json(text).expect("JSON");
+        let (variables, name) = item_variables("x", 0, &map).expect("an item");
+        let fields = [
+            ("item.n", "5000000"),
+            ("item.f", "0.5"),
+            ("item.b", "true"),
+            ("item.e", r#"["x\\u0026y"]"#),
+            ("item.z", "null"),
+            ("item.s", "<a>"),
+            ("item.l", r#"["<a>",1000000]"#),
+            ("item.m", r#"{"k":2000000}"#),
+        ];
+        for (field, expected) in fields {
+            assert_eq!(variables.get(field).map(String::as_str), Some(expected));
+        }
+        assert_eq!(
+            name,
+            r#"x(0:b:true,e:["x\\u0026y"],f:0.5,l:["<a>",1000000],m:{"k":2000000},n:5000000,s:<a>,z:null)"#
+        );
+        let list = Value::parse_json(r#"[1000000, ["a", "b"]]"#).expect("JSON");
+        let (_, name) = item_variables("x", 1, &list).expect("an item");
+        assert_eq!(name, r#"x(1:[1000000 ["a","b"]])"#);
     }
 }

@@ -7,8 +7,9 @@ pub(crate) mod closure;
 pub(crate) mod expr;
 
 use serde_json::{Map, Value as Json, json};
+use wdl_runtime::places::Places;
 use wdl_runtime::{Options, WdlDriver};
-use wir::{Port, Type, TypeDef, resolve};
+use wir::{Document, Op, Port, Source, Type, TypeDef, resolve};
 use workflow_graph::{DriverError, Launch};
 
 use crate::child::Block;
@@ -27,6 +28,29 @@ impl Block for WdlDriver {
     fn exported(&self) -> Result<Option<Json>, DriverError> {
         Ok(WdlDriver::exported(self))
     }
+}
+
+/// The WDL source that an op comes from. Its task ops stage files as uwe's WDL driver does.
+pub(crate) fn source<'d>(document: &'d Document, op: &Op) -> Option<&'d Source> {
+    let id = op.origin.as_ref().map(|origin| origin.source.as_str());
+    (document.sources.iter())
+        .find(|source| Some(source.id.as_str()) == id && source.language == wir::Language::Wdl)
+}
+
+/// The folder of a File or Directory value in a task op from WDL; other values have none.
+pub(crate) fn folder(places: &mut Places, value: &Json) -> Option<String> {
+    let class = value.get("class").and_then(Json::as_str);
+    if !matches!(class, Some("File" | "Directory")) {
+        return None;
+    }
+    let name = crate::task::basename(value).unwrap_or_else(|| "input".into());
+    Some(match value.get("location").and_then(Json::as_str) {
+        Some(location) => match cwl_parser::iri::file_path(location) {
+            Some(path) => places.folder(&path.to_string_lossy(), &name),
+            None => places.folder(location, &name),
+        },
+        None => places.folder(&format!("literal://{value}"), &name),
+    })
 }
 
 /// The WDL input file of a native op: the inputs that are not None, and None for an input

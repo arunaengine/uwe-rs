@@ -74,6 +74,7 @@ pub(crate) async fn prepare(
         request.scope = ReuseScope::None;
     }
     Ok(Prepared {
+        asked_memory: request.placement.memory_bytes,
         request,
         sources,
         step: task.step.clone(),
@@ -162,6 +163,7 @@ pub fn request(
             user: run_as.user,
             group: run_as.group,
         }),
+        success_codes: task.success_codes.clone(),
     };
     let scope = if task.reuse == Reuse::Disabled {
         ReuseScope::None

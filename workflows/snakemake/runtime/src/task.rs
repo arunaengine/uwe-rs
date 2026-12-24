@@ -949,6 +949,7 @@ pub fn build(
             output_manifest: None,
             run_as: None,
             site: None,
+            success_codes: Default::default(),
             id,
             name: label,
             step: rule.name.clone(),
@@ -966,6 +967,11 @@ pub fn build(
                 // A local run of Snakemake only counts `gpu` against the global resources.
                 if setting.embedded.local {
                     asked.gpus = None;
+                }
+                if setting.embedded.on_machine
+                    && !crate::resources::states_memory(rule, setting.state)
+                {
+                    asked.memory_bytes = None;
                 }
                 asked
             },
@@ -1110,6 +1116,36 @@ impl Template<'_> {
             .map_err(wrap)?;
         Ok((rendered, output.clone()))
     }
+}
+
+/// The part of a job's signature that is known while an input is gone, as Snakemake compares
+/// jobs: the text of the rule rather than its command, and no params of functions that may use
+/// the input.
+pub fn known(rule: &Rule, mut signature: serde_json::Value) -> serde_json::Value {
+    let params = rule.params.named_entries();
+    let params: Vec<Value> = params
+        .into_iter()
+        .flat_map(|(_, values, _)| values)
+        .collect();
+    // The text of an f-string does not show a changed variable, which Snakemake would notice,
+    // so its command still counts.
+    if let Some(fields) = signature
+        .as_object_mut()
+        .filter(|_| rule.shell_code.is_none())
+    {
+        fields.remove("command");
+        fields.remove("script");
+    }
+    let recorded = signature["params"].as_array_mut().into_iter().flatten();
+    for (recorded, param) in recorded.zip(&params) {
+        let derived = crate::functions::parameters(param).is_some_and(|(names, all)| {
+            all || (names.iter()).any(|name| ["input", "threads", "resources"].contains(&&**name))
+        });
+        if derived {
+            *recorded = serde_json::Value::Null;
+        }
+    }
+    signature
 }
 
 fn code_identity(rule: &Rule, job: &Job, setting: &TaskSetting<'_>) -> serde_json::Value {

@@ -248,6 +248,7 @@ fn probe(socket: &Path, helper: bool) {
             containers: Vec::new(),
             replaces_entrypoint: true,
             run_as: None,
+            success_codes: Default::default(),
         };
         let job = Job {
             name: "task-name",

@@ -308,3 +308,52 @@ fn refuses_broken_workflows() {
         assert!(error.contains(expected), "{error}");
     }
 }
+
+/// A tool that reads one file and a list of files.
+const JOIN: &str = r#"<tool id="join" name="Join" version="1.0" profile="22.05">
+    <command><![CDATA[join.py --one '$one' --all '$all' > '$output']]></command>
+    <inputs><param name="one" type="data"/><param name="all" type="data" multiple="true"/></inputs>
+    <outputs><data name="output" format="txt"/></outputs>
+</tool>"#;
+
+#[test]
+fn refuses_mapped_collections() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(folder.path().join("join.xml"), JOIN).expect("writes the tool");
+    let target = |one: u64, all: u64| {
+        let link = |id: u64| json!({"id": id, "output_name": "output"});
+        let steps = json!({
+            "0": {"id": 0, "type": "data_collection_input", "label": "samples", "tool_state": "{}"},
+            "1": {"id": 1, "type": "data_input", "label": "lines", "tool_state": "{}"},
+            "2": {"id": 2, "type": "tool", "tool_id": "count_lines", "tool_version": "1.0",
+                "tool_state": "{}", "input_connections": {"input": link(1)}},
+            "3": {"id": 3, "type": "tool", "tool_id": "join", "tool_version": "1.0",
+                "tool_state": "{}", "input_connections": {"one": link(one), "all": link(all)}},
+        });
+        workflow(folder.path(), steps)
+    };
+    let two = json!({"samples": ["a.txt", "b.txt"], "lines": "lines.txt"});
+    let ran = simulate(target(2, 0), two.clone()).expect("a list input takes every file");
+    let script = script(&ran.tasks[1]);
+    assert_eq!(script.matches("/galaxy/inputs/").count(), 3, "{script}");
+    let one = json!({"samples": ["a.txt"], "lines": "lines.txt"});
+    let ran = simulate(target(0, 2), one).expect("one file fits an input of one file");
+    assert_eq!(ran.tasks.len(), 2);
+
+    // The step that gets the collection waits for another step, but the run must not start.
+    let inputs = folder.path().join("job.json");
+    std::fs::write(&inputs, two.to_string()).expect("writes the job");
+    let launch = Launch {
+        target: target(0, 2),
+        inputs: Some(inputs),
+        simulated: true,
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = GalaxyDriver::new(&launch, Options::default()).expect("a workflow");
+    let error = driver.start().expect_err("no task may start").message;
+    assert!(
+        error.contains("join: the input one takes one file but gets 2"),
+        "{error}"
+    );
+}

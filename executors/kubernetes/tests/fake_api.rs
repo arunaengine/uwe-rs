@@ -764,6 +764,7 @@ fn spec(image: &str, script: &str) -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     }
 }
 

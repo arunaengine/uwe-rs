@@ -66,6 +66,8 @@ pub struct Setting {
     pub shared: bool,
     /// Whether jobs run on this machine, where Snakemake only counts `gpu` resources.
     pub local: bool,
+    /// Whether all jobs run on this machine, where a job without a statement on memory gets none.
+    pub on_machine: bool,
     /// The image of the Python container that the user gave (`-python-image`), which
     /// `run:` blocks without a container of their own run in.
     pub python_image: Option<String>,
@@ -80,6 +82,7 @@ impl Setting {
             simulated,
             shared: false,
             local: false,
+            on_machine: false,
             python_image: None,
         }
     }

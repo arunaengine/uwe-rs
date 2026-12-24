@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map, Value as Json, json};
+use wdl_runtime::places::Places;
 use wir::{Document, Effect, Kind, Language as Dialect, Native, Status};
 use workflow_graph::{
     CancellationToken, Delivery, DeliveryMode, Driver, DriverError, ExecuteError, Files, Inputs,
@@ -761,6 +762,7 @@ impl WirDriver {
             (&op, &spec, &self.document.types),
             (bound, omitted),
             script,
+            crate::wdl::source(&self.document, &op).map(|_| Places::default()),
         )?;
         task.site = op.attributes.place.clone();
         // A task of a CWL tool keeps its output streams as files, as uwe's CWL driver does.

@@ -1492,11 +1492,12 @@ async fn finish(
         }
         _ => Vec::new(),
     };
+    let killed = matches!(&ended, Ended::Exited(_, reason) if reason == "OOMKilled");
     let mut finished = Finished {
         address: None,
         exit_code: Some(exit_code),
         files,
-        usage: executor::Usage::of(&root),
+        usage: executor::Usage::with_kill(&root, killed),
         root,
         receipts: Vec::new(),
     };
@@ -1627,5 +1628,25 @@ mod tests {
         let own = outcome(Some(124), &exited(124, "Error"), Some(9));
         assert_eq!(own, Ok((124, None)), "a task that ends with 124 itself");
         assert!(outcome(None, &Ended::Stopped("Evicted".into()), None).is_err());
+    }
+    #[tokio::test]
+    async fn reports_memory_kill() {
+        let root = tempfile::tempdir().expect("a folder");
+        let control = root.path().join(CONTROL);
+        std::fs::create_dir_all(&control).expect("makes the folder");
+        // The wrapper ended, and no cgroup counted the kill.
+        std::fs::write(control.join("exit"), "0\n").expect("writes");
+        std::fs::write(control.join("usage"), "vmem 4096\n").expect("writes");
+        let spec = serde_json::from_value(serde_json::json!({
+            "format": task_model::FORMAT, "namespace": "", "image": null, "arguments": ["true"],
+            "workdir": null, "environment": {}, "inputs": [], "outputs": [], "stdin": null,
+        }));
+        let spec: TaskSpec = spec.expect("a specification");
+        let ended = Ended::Exited(0, "OOMKilled".into());
+        let finished = finish(ended, root.path().to_owned(), None, &spec, false)
+            .await
+            .expect("a result");
+        assert_eq!(finished.exit_code, Some(0));
+        assert_eq!(finished.usage.and_then(|usage| usage.oom_kills), Some(1));
     }
 }

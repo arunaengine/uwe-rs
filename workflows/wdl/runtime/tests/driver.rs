@@ -390,3 +390,35 @@ fn confines_local_reads() {
     let error = error.expect("an isolated run cannot read the file");
     assert!(error.contains("outside the folders of the run"), "{error}");
 }
+
+#[test]
+fn rejects_unknown_codes() {
+    use workflow_graph::{Attempt, Executor, Outcome, Running};
+    struct Exits(i32);
+    impl Executor for Exits {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            Running::ended(Ok(Outcome {
+                id: attempt.task.id,
+                exit_code: self.0,
+                ..Outcome::default()
+            }))
+        }
+    }
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let target = folder.path().join("any.wdl");
+    let text = "version 1.1\ntask t {\n  command <<< true >>>\n  output { Int one = 1 }\n  \
+                runtime { returnCodes: \"*\" }\n}\nworkflow w { call t }\n";
+    std::fs::write(&target, text).expect("writes the workflow");
+    // A task that did not end by itself has the code -1, which `*` does not mean.
+    for (code, accepted) in [(0, true), (7, true), (-1, false)] {
+        let launch = Launch {
+            target: target.clone(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = WdlDriver::new(&launch, Options::default()).expect("a driver");
+        let options = RunOptions::default();
+        let execution = execute_with("wdl", &mut driver, &mut Exits(code), &options);
+        assert_eq!(execution.error.is_none(), accepted, "{code}");
+    }
+}

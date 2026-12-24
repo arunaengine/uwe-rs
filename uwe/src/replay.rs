@@ -8,7 +8,7 @@ use std::path::Path;
 use content_store::Store;
 use run_database::{Database, Log, RunStart, TaskDetail};
 use task_model::Digest;
-use workflow_graph::{Driver, DriverError, Engine, Language, Outcome, Task, Writable};
+use workflow_graph::{Driver, DriverError, Engine, Language, Outcome, Task, TaskId, Writable};
 
 use super::duration;
 use crate::arguments::Arguments;
@@ -341,13 +341,22 @@ struct Replay {
     outcome: Option<Outcome>,
 }
 
+impl Replay {
+    /// Whether the task ended with 0 or a code that its workflow accepts.
+    fn accepted(&self) -> bool {
+        (self.task.iter().zip(&self.outcome)).any(|(task, outcome)| {
+            outcome.exit_code == 0 || task.success_codes.contains(&outcome.exit_code)
+        })
+    }
+}
+
 impl Driver for Replay {
     fn language(&self) -> Language {
         self.language
     }
 
     fn start(&mut self) -> Result<Vec<Task>, DriverError> {
-        Ok(self.task.take().into_iter().collect())
+        Ok(self.task.iter().cloned().collect())
     }
 
     fn complete(&mut self, outcome: Outcome) -> Result<Vec<Task>, DriverError> {
@@ -355,9 +364,13 @@ impl Driver for Replay {
         Ok(Vec::new())
     }
 
+    fn take_acceptance(&mut self, _task: TaskId, _attempt: u32) -> bool {
+        self.accepted()
+    }
+
     fn finish(&mut self) -> Result<(), DriverError> {
         match &self.outcome {
-            Some(outcome) if outcome.exit_code != 0 => Err(DriverError::new(format!(
+            Some(outcome) if !self.accepted() => Err(DriverError::new(format!(
                 "the replayed task failed with exit code {}",
                 outcome.exit_code
             ))),
@@ -369,7 +382,31 @@ impl Driver for Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workflow_graph::{Input, TaskId};
+    use workflow_graph::Input;
+
+    #[test]
+    fn accepts_success_codes() {
+        for (exit_code, accepted) in [(0, true), (1, true), (2, false)] {
+            let mut driver = Replay {
+                language: Language::Cwl,
+                task: Some(Task {
+                    success_codes: [1].into(),
+                    ..Task::default()
+                }),
+                outcome: None,
+            };
+            driver.start().unwrap();
+            let outcome = Outcome {
+                exit_code,
+                ..Outcome::default()
+            };
+            driver.complete(outcome).unwrap();
+            // The record of the run shows the task as a success only with this.
+            let taken = driver.take_acceptance(TaskId(0), 1);
+            assert_eq!(taken, accepted, "exit {exit_code}");
+            assert_eq!(driver.finish().is_ok(), accepted, "exit {exit_code}");
+        }
+    }
 
     #[test]
     fn displays_deferred_logs() {

@@ -203,6 +203,8 @@ pub(crate) struct Passed {
 #[derive(Clone, Debug)]
 pub struct Prepared {
     pub request: TaskRequest,
+    /// The memory that the task asks for, where its placement may have less.
+    pub(crate) asked_memory: Option<u64>,
     /// One per input of the specification, in its order.
     pub(crate) sources: Vec<Source>,
     /// The step of the task, which names its tool together with its image.
@@ -575,11 +577,16 @@ impl<B: Backend> Runner<B> {
             .await?;
         drop(admission);
         let name = format!("{}-{task}-{}", self.run, request.attempt);
+        let mut placement = request.placement.clone();
+        // A kill under less memory would look like a tool that gives other bytes.
+        if earlier.is_some() {
+            placement.memory_bytes = prepared.asked_memory;
+        }
         let job = Job {
             name: &name,
             spec: &request.spec,
             staging: &staging,
-            placement: &request.placement,
+            placement: &placement,
         };
         let begun = Instant::now();
         let stop = cancel.child_token();
@@ -592,7 +599,8 @@ impl<B: Backend> Runner<B> {
                 false => self.backend.run(job, &stop).await,
             }
         });
-        let finished = self.work(_turn.as_ref(), cancel, &stop, work).await?;
+        let mut finished = self.work(_turn.as_ref(), cancel, &stop, work).await?;
+        finished.restore_code(&request.spec.success_codes);
         let milliseconds = begun.elapsed().as_millis() as u64;
         let digests = self.settings.digests.as_ref();
         let stored = self

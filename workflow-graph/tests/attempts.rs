@@ -96,11 +96,12 @@ fn planning_receives_cancellation() {
 }
 
 /// Sleeps as long as each task says, in milliseconds by its id, and fails the attempts it is
-/// told to: with the machine, or with an exit code.
+/// told to: with the machine, with too little memory, or with an exit code.
 #[derive(Default)]
 struct Sleeper {
     sleep: HashMap<u64, u64>,
     machine_failures: HashMap<(u64, u32), ()>,
+    memory_failures: HashMap<(u64, u32), ()>,
     exit_codes: HashMap<(u64, u32), i32>,
     /// Whether an attempt saw the run stop.
     cancelled: Arc<Mutex<Vec<TaskId>>>,
@@ -112,6 +113,7 @@ impl Executor for Sleeper {
         let key = (id.0, attempt.number);
         let sleep = Duration::from_millis(self.sleep.get(&id.0).copied().unwrap_or(0));
         let machine = self.machine_failures.contains_key(&key);
+        let memory = self.memory_failures.contains_key(&key);
         let exit_code = self.exit_codes.get(&key).copied().unwrap_or(0);
         let cancelled = self.cancelled.clone();
         Running::new(async move {
@@ -128,11 +130,18 @@ impl Executor for Sleeper {
                     message: "the container engine went away".into(),
                 });
             }
-            Ok(Outcome {
+            let outcome = Outcome {
                 id,
                 exit_code,
                 ..Outcome::default()
-            })
+            };
+            if memory {
+                return Err(ExecuteError::Memory {
+                    task: attempt.task.name.clone(),
+                    outcome: Box::new(outcome),
+                });
+            }
+            Ok(outcome)
         })
     }
 }
@@ -239,6 +248,38 @@ fn retries_machine_failures() {
         matches!(execution.error, Some(ExecuteError::Machine { .. })),
         "{:?}",
         execution.error
+    );
+}
+
+#[test]
+fn memory_keeps_retries() {
+    // Task 1 then loses its machine and task 2 fails itself, with one retry for each.
+    let mut driver = Tasks {
+        first: vec![task(1, &[]), task(2, &[])],
+        retries: 1,
+        ..Tasks::default()
+    };
+    let mut executor = Sleeper {
+        machine_failures: HashMap::from([((1, 2), ())]),
+        memory_failures: HashMap::from([((1, 1), ()), ((2, 1), ())]),
+        exit_codes: HashMap::from([((1, 1), 137), ((2, 1), 137), ((2, 2), 3)]),
+        ..Sleeper::default()
+    };
+    let mut retries = Retries::default();
+    let execution = Engine::new(&mut executor)
+        .observer(&mut retries)
+        .retries(1)
+        .retry_delay(Duration::ZERO)
+        .run("memory", &mut driver);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let of = |id| retries.0.iter().filter(move |ended| ended.0 == TaskId(id));
+    let again = |id| of(id).map(|ended| (ended.1, ended.2)).collect::<Vec<_>>();
+    assert_eq!(again(1), [(1, true), (2, true), (3, false)]);
+    assert_eq!(again(2), [(1, true), (2, false), (3, false)]);
+    driver.heard.sort();
+    assert_eq!(
+        driver.heard,
+        [(TaskId(1), 2, 0), (TaskId(2), 1, 3), (TaskId(2), 2, 0)]
     );
 }
 

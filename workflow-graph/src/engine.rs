@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -35,6 +35,10 @@ pub enum ExecuteError {
     /// The engine runs the task again, a few times.
     #[error("task {task}: {message}")]
     Machine { task: String, message: String },
+    /// The task ran out of memory with less than it asks for, as earlier runs used less. The
+    /// engine runs it once more with what it asks for, and counts that as no retry.
+    #[error("task {task}: it ran out of the memory that earlier runs used")]
+    Memory { task: String, outcome: Box<Outcome> },
     /// The run was stopped, like with Ctrl-C.
     #[error("the run was stopped")]
     Cancelled,
@@ -56,9 +60,12 @@ impl ExecuteError {
         }
     }
 
-    /// Whether the machine failed rather than the task, so that another attempt may work.
+    /// Whether the machine or its memory limit failed the task, so that another attempt may work.
     pub fn retryable(&self) -> bool {
-        matches!(self, ExecuteError::Machine { .. })
+        matches!(
+            self,
+            ExecuteError::Machine { .. } | ExecuteError::Memory { .. }
+        )
     }
 }
 
@@ -115,6 +122,8 @@ pub struct Engine<'a> {
     no_cache_steps: Vec<String>,
     /// The number of attempts of each task so far.
     attempts: HashMap<TaskId, u32>,
+    /// The tasks with an attempt that ended with [`ExecuteError::Memory`].
+    starved: HashSet<TaskId>,
     task_cancel: HashMap<TaskId, CancellationToken>,
 }
 
@@ -131,6 +140,7 @@ impl<'a> Engine<'a> {
             retry_delay: Duration::from_secs(1),
             no_cache_steps: Vec::new(),
             attempts: HashMap::new(),
+            starved: HashSet::new(),
             task_cancel: HashMap::new(),
         }
     }
@@ -221,6 +231,11 @@ impl<'a> Engine<'a> {
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.event(event);
         }
+    }
+
+    /// The number of an attempt as retries count it, without the one that got too little memory.
+    fn counted(&self, task: TaskId, attempt: u32) -> u32 {
+        attempt - u32::from(self.starved.contains(&task))
     }
 
     fn check_cancel(&self) -> Result<(), ExecuteError> {
@@ -368,7 +383,11 @@ impl<'a> Engine<'a> {
                 }
                 Err(error) => {
                     let outcome = failed(&task, &error, attempt, started, time);
-                    let retried = !draining && error.retryable() && attempt <= self.retries;
+                    let starved = matches!(error, ExecuteError::Memory { .. })
+                        && self.starved.insert(task.id);
+                    let counted = self.counted(task.id, attempt);
+                    let retried =
+                        !draining && (starved || error.retryable() && counted <= self.retries);
                     recorder.finished(&outcome);
                     self.report(Event::Finished {
                         outcome: &outcome,
@@ -401,8 +420,10 @@ impl<'a> Engine<'a> {
             let id = outcome.id;
             // A daemon runs on after its outcome, until the driver or the end of the run stops it.
             let daemon = outcome.address.is_some();
+            let counted = self.counted(id, attempt);
+            outcome.attempt = counted;
             let next = driver.complete(outcome);
-            let accepted = driver.take_acceptance(id, attempt);
+            let accepted = driver.take_acceptance(id, counted);
             recorder.validated(id, accepted);
             self.report(Event::Validated {
                 task: id,
@@ -511,7 +532,7 @@ impl<'a> Engine<'a> {
         let cached = (ended.as_ref())
             .is_some_and(|ended| matches!(&ended.result, Ok(outcome) if outcome.cached));
         if !cancelled && !cached {
-            driver.started(task.id, number);
+            driver.started(task.id, self.counted(task.id, number));
         }
         if let Some(ended) = ended {
             pending.end(ended.id, ended.attempt, ended.result);
@@ -572,6 +593,13 @@ fn failed(
     started: SystemTime,
     ended: SystemTime,
 ) -> Outcome {
+    if let ExecuteError::Memory { outcome, .. } = error {
+        return Outcome {
+            started: outcome.started.or(Some(started)),
+            ended: outcome.ended.or(Some(ended)),
+            ..Outcome::clone(outcome)
+        };
+    }
     Outcome {
         id: task.id,
         attempt,

@@ -13,8 +13,8 @@ pub enum Event<'a> {
     Requested { task: &'a Task, edges: &'a [Edge] },
     /// An attempt of a task starts. Attempts count from 1.
     Started { task: TaskId, attempt: u32 },
-    /// An attempt ended. When `retried` is set, the machine failed and the engine runs the
-    /// task again; the driver does not hear of this attempt.
+    /// An attempt ended. When `retried` is set, the machine failed or the task got too little
+    /// memory, and the engine runs it again; the driver does not hear of this attempt.
     Finished {
         outcome: &'a Outcome,
         attempt: u32,

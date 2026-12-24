@@ -2483,3 +2483,171 @@ async fn front_eviction_waits() {
         b"keep remotely".as_slice()
     );
 }
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Ends each task that gets less than 1 GiB with `exit_code`, and says how many of its
+/// processes the kernel killed for lack of memory, where that is known.
+struct Scarce {
+    fake: Fake,
+    exit_code: i32,
+    oom_kills: Option<u64>,
+    given: std::sync::Arc<Mutex<Vec<Option<u64>>>>,
+}
+
+impl Backend for Scarce {
+    async fn pin(&self, image: &str) -> Result<Option<String>, ExecutorError> {
+        self.fake.pin(image).await
+    }
+
+    async fn run(
+        &self,
+        job: Job<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Finished, ExecutorError> {
+        let memory = job.placement.memory_bytes;
+        self.given.lock().unwrap().push(memory);
+        let mut finished = self.fake.run(job, cancel).await?;
+        if memory.is_some_and(|memory| memory < GIB) {
+            finished.exit_code = Some(self.exit_code);
+            finished.usage = Some(executor::Usage {
+                memory_peak: memory,
+                oom_kills: self.oom_kills,
+                ..Default::default()
+            });
+        }
+        Ok(finished)
+    }
+}
+
+/// Asks for one task and notes the attempts and exit codes that it hears.
+struct Single {
+    task: Option<Task>,
+    heard: Vec<(u32, i32)>,
+}
+
+impl workflow_graph::Driver for Single {
+    fn language(&self) -> workflow_graph::Language {
+        workflow_graph::Language::Nextflow
+    }
+
+    fn start(&mut self) -> Result<Vec<Task>, workflow_graph::DriverError> {
+        Ok(self.task.take().into_iter().collect())
+    }
+
+    fn complete(
+        &mut self,
+        outcome: workflow_graph::Outcome,
+    ) -> Result<Vec<Task>, workflow_graph::DriverError> {
+        self.heard.push((outcome.attempt, outcome.exit_code));
+        Ok(Vec::new())
+    }
+
+    fn finish(&mut self) -> Result<(), workflow_graph::DriverError> {
+        Ok(())
+    }
+}
+
+/// Notes the attempts that ended: the exit code, the peak of memory, the files, and whether
+/// the engine runs the task again.
+#[derive(Default)]
+struct Attempts(Vec<(i32, Option<u64>, usize, bool)>);
+
+impl workflow_graph::Observer for Attempts {
+    fn event(&mut self, event: workflow_graph::Event<'_>) {
+        if let workflow_graph::Event::Finished {
+            outcome, retried, ..
+        } = event
+        {
+            let peak = outcome.usage.and_then(|usage| usage.memory_peak);
+            let files = outcome.files.len();
+            self.0.push((outcome.exit_code, peak, files, retried));
+        }
+    }
+}
+
+/// Runs a task that asks for `asked` and whose step used 10 MiB before, without retries. Gives
+/// the memory of its attempts, what its driver heard, and how the attempts ended.
+fn run_scarce(
+    asked: u64,
+    exit_code: i32,
+    oom_kills: Option<u64>,
+) -> (Vec<Option<u64>>, Vec<(u32, i32)>, Attempts) {
+    let root = tempfile::tempdir().expect("a folder");
+    let given = std::sync::Arc::<Mutex<Vec<Option<u64>>>>::default();
+    let scarce = Scarce {
+        fake: Fake {
+            scratch: root.path().join("scratch"),
+            runs: Mutex::default(),
+            staged: Mutex::default(),
+            policies: Mutex::default(),
+            exit_code: 0,
+            delay: std::time::Duration::ZERO,
+            varies: false,
+            daemon: Default::default(),
+        },
+        exit_code,
+        oom_kills,
+        given: given.clone(),
+    };
+    let store = Store::local(&root.path().join("store")).expect("a store");
+    let settings = Settings {
+        downloads: root.path().join("downloads"),
+        import_inputs: false,
+        storage: storage::Storage::default(),
+        digests: None,
+    };
+    let runner = Runner::new(store, scarce, "run1", settings);
+    let mut executor = task_runner::RunnerExecutor::new(runner, None);
+    let used = task_model::Measured {
+        memory_peak: Some(10 << 20),
+        milliseconds: 1000,
+        ..Default::default()
+    };
+    executor.measured = std::sync::Arc::new([("P".to_owned(), vec![used])].into());
+    let mut task = task(root.path(), "a");
+    task.resources.memory_bytes = Some(asked);
+    let mut driver = Single {
+        task: Some(task),
+        heard: Vec::new(),
+    };
+    let mut attempts = Attempts::default();
+    let execution = workflow_graph::Engine::new(&mut executor)
+        .retries(0)
+        .retry_delay(std::time::Duration::ZERO)
+        .observer(&mut attempts)
+        .run("scarce", &mut driver);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let given = given.lock().unwrap().clone();
+    (given, driver.heard, attempts)
+}
+
+#[test]
+fn memory_kills_rerun() {
+    let least = Some(task_model::LEAST_MEMORY);
+    // The kernel counted a kill, whatever the task made of it, or nobody counted.
+    for (exit_code, oom_kills) in [(137, Some(1)), (1, Some(2)), (0, Some(1)), (137, None)] {
+        let (given, heard, attempts) = run_scarce(4 * GIB, exit_code, oom_kills);
+        let case = format!("exit code {exit_code}, kills {oom_kills:?}");
+        assert_eq!(given, [least, Some(4 * GIB)], "{case}");
+        assert_eq!(heard, [(1, 0)], "{case}");
+        assert_eq!(
+            attempts.0,
+            [(exit_code, least, 0, true), (0, None, 1, false)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn other_failures_stay() {
+    let least = Some(task_model::LEAST_MEMORY);
+    // The kernel counted no kill, so something else sent SIGKILL.
+    for (exit_code, oom_kills) in [(137, Some(0)), (1, None), (1, Some(0))] {
+        let (given, heard, _) = run_scarce(4 * GIB, exit_code, oom_kills);
+        assert_eq!((given, heard), (vec![least], vec![(1, exit_code)]));
+    }
+    // The task asks for as little as it gets, so uwe lowered nothing.
+    let (given, heard, _) = run_scarce(task_model::LEAST_MEMORY, 137, Some(1));
+    assert_eq!((given, heard), (vec![least], vec![(1, 137)]));
+}

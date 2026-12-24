@@ -4,6 +4,7 @@
 
 use crate::exception::Exception;
 use crate::number::Number;
+use crate::value::{Key, Value};
 
 /// Memory units in order; a unit is worth `1024^index` bytes.
 const MEMORY_UNITS: [&str; 8] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB"];
@@ -64,6 +65,36 @@ pub fn parse_memory(text: &str) -> Result<i64, Exception> {
             Ok(java_round(value * 1024f64.powi(index as i32)))
         }
     }
+}
+
+/// The value of a task setting in its unit, like a memory unit for the text `4 GB`.
+pub fn resource(name: &str, value: &Value) -> Value {
+    match (name, value) {
+        ("cpus", Value::String(text)) => {
+            (text.trim().parse()).map_or_else(|_| value.clone(), Value::integer)
+        }
+        ("memory" | "disk", Value::String(text)) => {
+            parse_memory(text).map_or(Value::Null, Value::MemoryUnit)
+        }
+        ("time", Value::String(text)) => parse_duration(text).map_or(Value::Null, Value::Duration),
+        _ => value.clone(),
+    }
+}
+
+/// The entry of the `resourceLimits` that a task setting is larger than.
+pub fn resource_limit(name: &str, value: &Value, limits: &Value) -> Option<Value> {
+    let Value::Map(limits) = limits else {
+        return None;
+    };
+    let key = Key(Value::string(name));
+    let limit = resource(name, limits.borrow().entries.get(&key)?);
+    let larger = match (&resource(name, value), &limit) {
+        (Value::Number(value), Value::Number(limit)) => value.to_f64() > limit.to_f64(),
+        (Value::MemoryUnit(value), Value::MemoryUnit(limit))
+        | (Value::Duration(value), Value::Duration(limit)) => value > limit,
+        _ => false,
+    };
+    (larger && matches!(name, "cpus" | "memory" | "time")).then_some(limit)
 }
 
 /// `MemoryUnit.toString()`: the largest unit that keeps the value at least 1, with at most one

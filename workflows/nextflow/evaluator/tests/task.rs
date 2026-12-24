@@ -56,9 +56,14 @@ fn render(stub: bool) -> (Vec<TaskDirective>, RenderedTask) {
         (Value::string("attempt"), Value::integer(1)),
         (Value::string("ext"), Value::map([])),
     ]);
-    let directives = interpreter
+    let mut directives = interpreter
         .directives(&mut task, &process, &task_object)
         .expect("evaluates");
+    for argument in directives.iter_mut().flat_map(|d| &mut d.arguments) {
+        *argument = interpreter
+            .resolve_setting(&task, argument, &task_object)
+            .expect("resolves");
+    }
     let rendered = interpreter
         .render(&mut task, &process, &task_object, stub)
         .expect("renders");

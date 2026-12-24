@@ -220,6 +220,9 @@ pub enum MapKind {
     /// `nextflow.processor.LazyMap`, the `task.ext` map: reading a closure value calls it
     /// with the task's variables in scope.
     Lazy,
+    /// `nextflow.processor.TaskConfig`, `task` while the settings of a task are computed:
+    /// reading a setting computes it then.
+    Task,
     /// `nextflow.config.ConfigMap`, a `LinkedHashMap` of the config, like a map in params.
     Config,
 }
@@ -331,6 +334,7 @@ impl Value {
                 MapKind::Record => "RecordMap",
                 MapKind::TreeMap => "TreeMap",
                 MapKind::Lazy => "LazyMap",
+                MapKind::Task => "TaskConfig",
                 MapKind::Config => "ConfigMap",
             },
             Value::Set(set) => match set.borrow().kind {
@@ -389,6 +393,7 @@ impl Value {
                 MapKind::Record => "nextflow.util.RecordMap",
                 MapKind::TreeMap => "java.util.TreeMap",
                 MapKind::Lazy => "nextflow.processor.LazyMap",
+                MapKind::Task => "nextflow.processor.TaskConfig",
                 MapKind::Config => "nextflow.config.ConfigMap",
             },
             Value::Set(set) => match set.borrow().kind {

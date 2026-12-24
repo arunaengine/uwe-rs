@@ -228,6 +228,8 @@ pub enum Kind {
     Split {
         splitter: Splitter,
         elem: Option<usize>,
+        /// The paired FASTQ files to split in step, as the `pair` of a wir split.
+        pair: Option<Json>,
         each: Option<Callback>,
         decompress: bool,
         count: bool,

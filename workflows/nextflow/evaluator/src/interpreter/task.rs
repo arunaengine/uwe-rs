@@ -13,7 +13,8 @@ use nextflow_parser::ast::BodyKind;
 use super::{Error, Frame, Interpreter, thrown, unsupported};
 use crate::exception::Exception;
 use crate::lowered::{Expression, ExpressionKind, Input, Module, OutputPart, Place, Process};
-use crate::value::{List, ListKind, PathValue, Value};
+use crate::units::{resource, resource_limit};
+use crate::value::{Key, List, ListKind, MapCell, PathValue, Value};
 
 /// The frame of one task, with the files its inputs stage.
 pub struct TaskFrame {
@@ -325,7 +326,8 @@ impl Interpreter<'_> {
         })
     }
 
-    /// The directives of the process in source order, with their evaluated arguments.
+    /// The directives of the process in source order, with their evaluated arguments; a closure,
+    /// like `tag { x }`, waits for [`Interpreter::resolve_setting`].
     pub fn directives(
         &mut self,
         task: &mut TaskFrame,
@@ -342,22 +344,7 @@ impl Interpreter<'_> {
                 {
                     continue;
                 }
-                // A closure, like `tag { x }`, gives its value, as Nextflow's `TaskConfig`
-                // calls it for the task.
-                let resolved = this
-                    .arguments(&mut task.frame, &directive.arguments)
-                    .and_then(|arguments| {
-                        arguments
-                            .into_iter()
-                            .map(|argument| match argument {
-                                Value::Closure(closure) => {
-                                    this.call_closure_value(&closure, Vec::new(), directive.span)
-                                }
-                                other => Ok(other),
-                            })
-                            .collect::<Result<Vec<Value>, Error>>()
-                    });
-                let arguments = match resolved {
+                let arguments = match this.arguments(&mut task.frame, &directive.arguments) {
                     Ok(arguments) => arguments,
                     // Nextflow reads the tag only to name the task, and ignores its errors.
                     Err(error) if &*directive.name == "tag" && error.exception().is_some() => {
@@ -376,7 +363,28 @@ impl Interpreter<'_> {
         self.in_script(&task.frame, result)
     }
 
-    /// The value of a config setting for a task: a closure is called with the task's
+    /// The setting `task.name` that another setting reads, computed now, in its unit and within
+    /// the `resourceLimits`. One that needs itself overflows the stack, as in Nextflow.
+    pub(super) fn task_setting(
+        &mut self,
+        task: &Rc<MapCell>,
+        name: &str,
+        span: Span,
+    ) -> Result<Value, Error> {
+        let key = Key(Value::string(name));
+        let value = task.borrow().entries.get(&key).cloned();
+        let value = match value {
+            Some(Value::Closure(closure)) => self.call_closure_value(&closure, Vec::new(), span)?,
+            value => value.unwrap_or(Value::Null),
+        };
+        let limits = match name {
+            "cpus" | "memory" | "time" => self.task_setting(task, "resourceLimits", span)?,
+            _ => Value::Null,
+        };
+        Ok(resource_limit(name, &value, &limits).unwrap_or_else(|| resource(name, &value)))
+    }
+
+    /// The value of a setting for a task: a closure is called with the task's
     /// variables in scope, any other value stays as it is.
     pub fn resolve_setting(
         &mut self,

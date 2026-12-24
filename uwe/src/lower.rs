@@ -174,9 +174,8 @@ pub fn document(
     if compiled.path != path {
         return Ok(compiled);
     }
-    std::fs::create_dir_all(&folder)
-        .and_then(|()| std::fs::write(&path, text))
-        .map_err(|error| failure(format!("uwe: cannot write {}: {error}", path.display())))?;
+    // Another run of the same workflow may read the document now.
+    crate::tools::write_files(&[(path, text)]).map_err(|error| failure(format!("uwe: {error}")))?;
     Ok(compiled)
 }
 
@@ -224,8 +223,8 @@ fn reprinted(earlier: &Path, compiled: &wir::Document, start: &str) -> Result<Pa
     }
     let digest = task_model::Digest::sha256(text.as_bytes());
     let path = PathBuf::from(format!("{start}{}.wir.json", digest.hex()));
-    std::fs::write(&path, text)
-        .map_err(|error| failure(format!("uwe: cannot write {}: {error}", path.display())))?;
+    crate::tools::write_files(&[(path.clone(), text)])
+        .map_err(|error| failure(format!("uwe: {error}")))?;
     Ok(path)
 }
 

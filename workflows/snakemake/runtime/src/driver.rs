@@ -673,10 +673,9 @@ impl Session {
                 {
                     continue;
                 }
-                if !outputs
-                    .iter()
-                    .any(|output| crate::metadata::signature_path(&self.workdir, output).exists())
-                {
+                let recorded =
+                    |output: &&str| crate::metadata::signature_path(&self.workdir, output).exists();
+                if !planner.runs(entry.rule) || !outputs.iter().any(recorded) {
                     continue;
                 }
                 let state = self.state.borrow();

@@ -419,7 +419,7 @@ impl Planner {
         self.allows(rule, false)
     }
 
-    fn runs(&self, rule: usize) -> bool {
+    pub(crate) fn runs(&self, rule: usize) -> bool {
         self.allows(rule, true)
     }
 

@@ -633,3 +633,49 @@ fn rebuilds_changed_tasks() {
         assert!(!path("x.bam").exists());
     }
 }
+
+/// The first tasks of a run of `snakefile` in a folder with files of the given ages in hours.
+fn first_steps(snakefile: &str, files: &[(&str, u64)]) -> Vec<String> {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    for (name, hours) in files {
+        std::fs::write(folder.path().join(name), name).unwrap();
+        age(&folder.path().join(name), *hours);
+    }
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    tasks.into_iter().map(|task| task.step).collect()
+}
+
+/// Newer raw data counts through files that are gone, like temporary ones: Snakemake 9.27
+/// gives a job without outputs the time of the jobs that read them (`update_output_mintime`).
+#[test]
+fn notices_newer_sources() {
+    let snakefile = "rule all:\n    input: 'c.txt'\nrule one:\n    input: 'raw.txt'\n    output: temp('a.txt')\n    shell: 'unused'\nrule two:\n    input: 'a.txt'\n    output: 'b.txt'\n    shell: 'unused'\nrule three:\n    input: 'b.txt'\n    output: 'c.txt'\n    shell: 'unused'\n";
+    let newer = [("raw.txt", 1), ("c.txt", 2)];
+    assert_eq!(first_steps(snakefile, &newer), ["one"]);
+    let older = [("raw.txt", 3), ("c.txt", 2)];
+    assert!(first_steps(snakefile, &older).is_empty(), "nothing changed");
+    let ancient = snakefile.replace("'raw.txt'", "ancient('raw.txt')");
+    assert!(first_steps(&ancient, &newer).is_empty(), "ancient input");
+}
+
+/// Of several readers of a missing file, Snakemake 9.27 takes the time of the first one in
+/// its plan; its dry runs of this workflow do the same in both orders.
+#[test]
+fn follows_first_reader() {
+    for (targets, expected) in [
+        ("'new.txt', 'old.txt'", &[][..]),
+        ("'old.txt', 'new.txt'", &["map"]),
+    ] {
+        let snakefile = format!(
+            "rule all:\n    input: {targets}\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\nrule call:\n    input: 'x.bam'\n    output: '{{name}}.txt'\n    wildcard_constraints: name='old|new'\n    shell: 'unused'\n"
+        );
+        let files = [("raw.txt", 2), ("new.txt", 1), ("old.txt", 3)];
+        assert_eq!(first_steps(&snakefile, &files), expected, "{targets}");
+    }
+}

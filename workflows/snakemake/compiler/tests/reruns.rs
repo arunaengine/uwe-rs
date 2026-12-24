@@ -165,3 +165,18 @@ fn remakes_temporary_inputs() {
         assert!(!work.join("x.bam").exists());
     }
 }
+
+/// New raw data makes a result again also when the temporary file between them is gone.
+#[test]
+fn follows_new_sources() {
+    let (folder, work) = working();
+    aged(&work, "x.vcf", "old", 3);
+    let mut driver = driver(folder.path(), &work, TEMPORARY);
+    let mut tasks = driver.start().unwrap();
+    for step in ["map", "call", "all"] {
+        assert_eq!(steps(&tasks), [step]);
+        end(driver.as_mut(), &mut tasks, step, "made");
+    }
+    driver.finish().unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("x.vcf")).unwrap(), "made");
+}

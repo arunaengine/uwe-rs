@@ -874,8 +874,13 @@ impl Planner {
     /// for a checkpoint, or a job it depends on must run.
     pub fn needrun(&self, interpreter: &Interpreter, roots: &[usize]) -> HashMap<usize, bool> {
         let mut result: HashMap<usize, bool> = HashMap::new();
+        let times = match self.mtime {
+            true => self.output_times(interpreter, roots),
+            false => HashMap::new(),
+        };
+        let given = (roots, &times);
         for root in roots {
-            self.visit_needrun(interpreter, *root, roots, &mut result, &mut HashSet::new());
+            self.visit_needrun(interpreter, *root, given, &mut result, &mut HashSet::new());
         }
         self.spread_needrun(interpreter, roots, &mut result);
         result
@@ -921,11 +926,31 @@ impl Planner {
         }
     }
 
+    /// The time of the oldest output of each job, and for a job without any the time of the
+    /// first job that reads its files, as Snakemake's `update_output_mintime`.
+    fn output_times(&self, interpreter: &Interpreter, roots: &[usize]) -> HashMap<usize, f64> {
+        let mut times: HashMap<usize, f64> = HashMap::new();
+        // Readers come before the jobs they read from, and the first of them last.
+        for job in self.ordered_jobs(roots).into_iter().rev() {
+            let own = (self.jobs[job].output.values.iter())
+                .filter_map(Value::as_str)
+                .filter_map(|file| modified(interpreter, file, false))
+                .reduce(f64::min);
+            if let Some(time) = own.or(times.get(&job).copied()) {
+                times.insert(job, time);
+                for (_, producer) in &self.jobs[job].dependencies {
+                    times.insert(*producer, time);
+                }
+            }
+        }
+        times
+    }
+
     fn visit_needrun(
         &self,
         interpreter: &Interpreter,
         job: usize,
-        roots: &[usize],
+        (roots, times): (&[usize], &HashMap<usize, f64>),
         result: &mut HashMap<usize, bool>,
         visiting: &mut HashSet<usize>,
     ) -> bool {
@@ -939,7 +964,8 @@ impl Planner {
             || self.running.contains(&job)
             || self.matches_targets(job, &self.forcerun);
         for (file, dependency) in &self.jobs[job].dependencies {
-            let upstream = self.visit_needrun(interpreter, *dependency, roots, result, visiting);
+            let given = (roots, times);
+            let upstream = self.visit_needrun(interpreter, *dependency, given, result, visiting);
             let ancient = self.jobs[job]
                 .input
                 .values
@@ -973,7 +999,9 @@ impl Planner {
                     .iter()
                     .filter(|file| own_outputs.contains(file))
                     .any(|file| !self.exists(interpreter, file));
-        needed = needed || (self.mtime && self.has_newer_inputs(interpreter, job, &own_outputs));
+        needed = needed
+            || (times.get(&job))
+                .is_some_and(|time| self.has_newer_inputs(interpreter, job, &own_outputs, *time));
         needed = needed || (self.code && self.has_newer_code(interpreter, job, &own_outputs));
         needed &= self.runs(self.jobs[job].rule);
         result.insert(job, needed);
@@ -1008,37 +1036,38 @@ impl Planner {
     }
 
     /// Snakemake's `mtime` trigger: a job reruns when a local input that is not `ancient` is
-    /// newer than its oldest output and its checksum is not recorded. A linked output counts
-    /// by the time of the link, a linked input by the later of that and its target's time.
-    fn has_newer_inputs(&self, interpreter: &Interpreter, job: usize, outputs: &[String]) -> bool {
-        let modified = |file: &str, input: bool| {
-            let path = interpreter.host.resolve(file);
-            let followed = interpreter.host.stat(&path).map(|stat| stat.modified);
-            let link = (interpreter.host.is_symlink(&path))
-                .then(|| std::fs::symlink_metadata(&path).ok()?.modified().ok())
-                .flatten()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|time| time.as_secs_f64());
-            let time = match (link, followed) {
-                (Some(link), Some(followed)) if input => Some(link.max(followed)),
-                (Some(link), _) => Some(link),
-                (None, followed) => followed,
-            };
-            time.filter(|modified| *modified > 0.0)
-        };
-        let Some(oldest) = outputs
-            .iter()
-            .filter_map(|file| modified(file, false))
-            .reduce(f64::min)
-        else {
-            return false;
-        };
+    /// newer than its `oldest` output and its checksum is not recorded.
+    fn has_newer_inputs(
+        &self,
+        interpreter: &Interpreter,
+        job: usize,
+        outputs: &[String],
+        oldest: f64,
+    ) -> bool {
         (self.jobs[job].input.values.iter())
             .filter(|value| value.tag("ancient").is_none())
             .filter_map(|value| value.as_str())
-            .filter(|file| modified(file, true).is_some_and(|time| time > oldest))
+            .filter(|file| modified(interpreter, file, true).is_some_and(|time| time > oldest))
             .any(|file| !crate::metadata::same_checksum(interpreter, outputs, file))
     }
+}
+
+/// When a file last changed. A linked output counts by the time of the link, a linked input
+/// by the later of that and its target's time.
+fn modified(interpreter: &Interpreter, file: &str, input: bool) -> Option<f64> {
+    let path = interpreter.host.resolve(file);
+    let followed = interpreter.host.stat(&path).map(|stat| stat.modified);
+    let link = (interpreter.host.is_symlink(&path))
+        .then(|| std::fs::symlink_metadata(&path).ok()?.modified().ok())
+        .flatten()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| time.as_secs_f64());
+    let time = match (link, followed) {
+        (Some(link), Some(followed)) if input => Some(link.max(followed)),
+        (Some(link), _) => Some(link),
+        (None, followed) => followed,
+    };
+    time.filter(|modified| *modified > 0.0)
 }
 
 /// The group id that input functions with a `groupid` parameter get. Snakemake gives every

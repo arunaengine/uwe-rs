@@ -333,17 +333,17 @@ fn keeps_file_modes() {
     let host = tempfile::tempdir().unwrap();
     shell(
         host.path(),
-        "for mode in 600 640 755 444; do echo a > $mode; chmod $mode $mode; done",
+        "for mode in 600 640 755 744 444; do echo a > $mode; chmod $mode $mode; done",
     );
     run_steps(
         host.path(),
         DATA,
         &[
-            "for mode in 600 640 755 444; do echo b > new; chmod --reference=$mode new; mv -f new $mode; done",
+            "for mode in 600 640 755 744 444; do echo b > new; chmod --reference=$mode new; mv -f new $mode; done",
         ],
         ":",
     );
-    for mode in ["600", "640", "755", "444"] {
+    for mode in ["600", "640", "755", "744", "444"] {
         let file = host.path().join(mode);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "b\n", "{mode}");
         let found = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;

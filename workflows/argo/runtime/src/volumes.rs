@@ -767,7 +767,7 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
         .ok()
         .filter(|known| known.is_file());
     let mode = match old.map(|known| known.permissions().mode()) {
-        Some(mode) if made & 0o100 != 0 => mode | (mode & 0o444) >> 2,
+        Some(mode) if made & 0o100 != 0 && mode & 0o111 == 0 => mode | (mode & 0o444) >> 2,
         Some(mode) => mode,
         None => made | 0o200,
     };

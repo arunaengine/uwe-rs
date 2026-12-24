@@ -502,7 +502,7 @@ fn recorded(arguments: &Arguments, folder: &Path) -> Result<Option<Vec<String>>,
         let line = format!("{}\n", own.display());
         let added = std::fs::create_dir_all(folder).and_then(|()| {
             let options = std::fs::File::options()
-                .write(true)
+                .append(true)
                 .create_new(true)
                 .open(&list);
             let (mut file, added) = match options {

@@ -1045,11 +1045,10 @@ impl Run {
         true
     }
 
-    /// A new empty folder that lasts as long as the run, in one that nobody else can enter.
+    /// A new empty folder that lasts as long as the run.
     pub(crate) fn private_folder(&mut self) -> std::io::Result<PathBuf> {
         if self.folders.is_none() {
-            let closed = std::fs::Permissions::from_mode(0o700);
-            self.folders = Some(tempfile::Builder::new().permissions(closed).tempdir()?);
+            self.folders = Some(closed_folder()?);
         }
         let root = self
             .folders
@@ -1393,6 +1392,12 @@ impl Run {
             }
         }
     }
+}
+
+/// A temporary folder that nobody else can enter.
+pub(crate) fn closed_folder() -> std::io::Result<tempfile::TempDir> {
+    let closed = std::fs::Permissions::from_mode(0o700);
+    tempfile::Builder::new().permissions(closed).tempdir()
 }
 
 impl Drop for Run {

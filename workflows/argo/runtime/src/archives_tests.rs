@@ -92,6 +92,11 @@ fn exports_archive_bytes() {
         );
         assert!(driver.finish().is_ok());
         let temporary = run_folder(&driver);
+        let mode = temporary.as_ref().map(|folder| {
+            let known = std::fs::metadata(folder).unwrap();
+            std::os::unix::fs::PermissionsExt::mode(&known.permissions()) & 0o777
+        });
+        assert!(mode.is_none_or(|mode| mode == 0o700), "{mode:?}");
         drop(driver);
         if let Some(temporary) = temporary {
             assert!(!temporary.exists());

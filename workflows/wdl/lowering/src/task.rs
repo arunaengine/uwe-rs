@@ -57,8 +57,11 @@ printf '%s\n' "$2" | while IFS="$tab" read -r name path; do
   fi
   place "$name" "$line" "$path" || exit 1
 done || fail "$3"
-exit $status
 "#;
+
+fn runner() -> String {
+    [RUNNER, wdl_runtime::task::ENDING].concat()
+}
 
 /// The input of the task op with the command, and the one with the output paths.
 const COMMAND: &str = "command";
@@ -362,7 +365,7 @@ fn runtime(definition: &TaskDefinition, image: &str) -> Result<Built, String> {
         .collect::<Result<_, _>>()?;
     let task = wir::Task {
         image: Some(image),
-        command: vec!["bash".into(), "-c".into(), RUNNER.into(), "wdl".into()]
+        command: vec!["bash".into(), "-c".into(), runner(), "wdl".into()]
             .into_iter()
             .map(Argument::Text)
             .collect(),
@@ -380,7 +383,7 @@ fn runtime(definition: &TaskDefinition, image: &str) -> Result<Built, String> {
 mod tests {
     use std::process::Command;
 
-    use super::RUNNER;
+    use super::runner;
 
     #[test]
     fn runner_places_outputs() {
@@ -390,7 +393,7 @@ mod tests {
             "mkdir -p d && echo x > d/a.txt && echo y > 'b c.txt' && echo shown && exit 3";
         let paths = "first\td/a.txt\nlist\tb c.txt\n?list\tmissing.txt\nlist\td/\n";
         let status = Command::new("bash")
-            .args(["-c", RUNNER, "wdl", command, paths, "1 0", ""])
+            .args(["-c", &runner(), "wdl", command, paths, "1 0", ""])
             .current_dir(work)
             .status()
             .expect("bash runs");
@@ -423,7 +426,7 @@ mod tests {
         let run = |command: &str| {
             let paths = "files\ta.txt\nfiles\tb.txt\n";
             let status = Command::new("bash")
-                .args(["-c", RUNNER, "wdl", command, paths, "7 0 3", ""])
+                .args(["-c", &runner(), "wdl", command, paths, "7 0 3", ""])
                 .current_dir(folder.path())
                 .status()
                 .expect("bash runs");
@@ -449,7 +452,7 @@ mod tests {
         let status = Command::new("bash")
             .args([
                 "-c",
-                RUNNER,
+                &runner(),
                 "wdl",
                 command,
                 "copy\tout/a.txt\n",

@@ -16,6 +16,8 @@ use wdl_runtime::expression::{self, Environment};
 use wdl_runtime::places::Places;
 use wir::{Document, KeyType, Op, Type, TypeDef, resolve};
 
+use crate::task::WORKDIR;
+
 /// The WDL version that code is parsed as when its op names no WDL source.
 const VERSION: &str = "1.2";
 
@@ -36,6 +38,9 @@ pub fn evaluate(
         ..Scope::default()
     };
     let mut places = super::source(document, op).map(|_| Places::default());
+    if places.is_some() {
+        scope.root = format!("{WORKDIR}/");
+    }
     for port in &op.inputs {
         let json = bound.get(&port.name).unwrap_or(&Json::Null);
         // A command runs in a task op, which stages the files of input `p` below `inputs/p`,
@@ -54,7 +59,7 @@ pub fn evaluate(
                     (scope.files.get(path.as_str())).filter(|_| path.starts_with(folder.as_str()));
                 if let Some(place) = file.and_then(|file| super::folder(places, file)) {
                     let name = path.rsplit('/').next().unwrap_or_default();
-                    *path = format!("{place}/{name}");
+                    *path = format!("{}{place}/{name}", scope.root);
                 }
             });
         }
@@ -116,6 +121,9 @@ struct Scope {
     files: HashMap<String, Json>,
     /// In a command section, the files that the write functions gave, by path.
     written: Option<Vec<(String, String)>>,
+    /// What starts the paths of files in a command section from a WDL source: its working
+    /// folder, so that the command finds them in any folder.
+    root: String,
 }
 
 /// The lines that make the written files of a command before it runs, at the paths where
@@ -139,7 +147,7 @@ impl Environment for Scope {
             let message = "the write functions are only available in a command";
             return Err(expression::Error::failed(message));
         };
-        let path = format!(".wdl/written/{}", written.len());
+        let path = format!("{}.wdl/written/{}", self.root, written.len());
         written.push((path.clone(), content));
         Ok(Value::File(path))
     }

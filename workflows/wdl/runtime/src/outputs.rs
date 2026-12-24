@@ -12,7 +12,7 @@ use wdl_ast::AstToken;
 use wdl_ast::v1::BoundDecl;
 use workflow_graph::{Outcome, OutputFile};
 
-use super::{Frame, STDERR, STDOUT, Settings, State, read_location, size_location};
+use super::{Frame, STDERR, STDOUT, Settings, State, inner, read_location, size_location};
 use crate::document::declared;
 use crate::expression::{self, Environment, Error, Stream};
 use crate::value::Value;
@@ -48,10 +48,11 @@ pub(super) fn plan_output(
                 .map_err(|error| Error::failed(format!("output `{name}`: {error}")))?;
             value.visit_paths(&mut |path, directory| {
                 if !planning.frame.staged.contains_key(path.as_str()) {
+                    let path = inner(path);
                     found.insert(if directory {
                         format!("{path}/")
                     } else {
-                        path.clone()
+                        path.to_owned()
                     });
                 }
             });
@@ -121,7 +122,7 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
     let mut outputs = Value::Object(outputs);
     // Outputs that refer to other outputs read them at the paths the task sees.
     outputs.visit_paths(&mut |path, _| {
-        if let Some(file) = made.get(path.as_str()) {
+        if let Some(file) = made.get(inner(path)) {
             *path = file.location.clone();
         } else if let Some(source) = state.staged.get(path.as_str()) {
             *path = source.clone();
@@ -177,13 +178,13 @@ impl Environment for Planning<'_> {
         {
             return self.frame.read(file);
         }
-        self.found.insert(file.to_owned());
+        self.found.insert(inner(file).to_owned());
         self.guessed.set(true);
         Ok(String::new())
     }
 
     fn glob(&mut self, pattern: &str) -> Result<Vec<String>, Error> {
-        self.found.insert(pattern.to_owned());
+        self.found.insert(inner(pattern).to_owned());
         self.guessed.set(true);
         Ok(Vec::new())
     }
@@ -202,7 +203,7 @@ impl Environment for Planning<'_> {
         if self.frame.source(file).is_some() {
             return self.frame.size(file);
         }
-        self.found.insert(file.to_owned());
+        self.found.insert(inner(file).to_owned());
         self.guessed.set(true);
         Ok(0)
     }
@@ -219,7 +220,7 @@ struct Results<'a> {
 impl Results<'_> {
     fn location(&self, file: &str) -> Option<String> {
         let file = file.trim_end_matches('/');
-        (self.made.get(file).map(|made| made.location.clone())).or_else(|| {
+        (self.made.get(inner(file)).map(|made| made.location.clone())).or_else(|| {
             self.staged
                 .get(file)
                 .or_else(|| self.staged.get(&format!("{file}/")))
@@ -283,7 +284,7 @@ impl Environment for Results<'_> {
     fn glob(&mut self, pattern: &str) -> Result<Vec<String>, Error> {
         Ok((self.made.iter())
             .filter(|(path, file)| {
-                !file.directory && workflow_graph::simulator::glob_matches(pattern, path)
+                !file.directory && workflow_graph::simulator::glob_matches(inner(pattern), path)
             })
             .map(|(path, _)| path.clone())
             .collect())
@@ -302,7 +303,7 @@ impl Environment for Results<'_> {
     fn size(&mut self, file: &str) -> Result<u64, Error> {
         if let Some(size) = self
             .made
-            .get(file.trim_end_matches('/'))
+            .get(inner(file.trim_end_matches('/')))
             .and_then(|made| made.size)
         {
             return Ok(size);

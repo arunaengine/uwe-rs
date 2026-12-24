@@ -27,13 +27,29 @@ use outputs::plan_output;
 /// The default image of a task without a container, as for CWL tools.
 pub const DEFAULT_IMAGE: &str = "debian:stable-slim";
 
+/// The work folder of a task in its container, like that of the tasks of wir documents, so
+/// that commands find their files by absolute paths in any folder.
+const WORK: &str = "/work";
+
 /// Where a task keeps its script and the streams of its command, apart from its outputs.
 const SCRIPT: &str = ".wdl/command.sh";
 const STDOUT: &str = ".wdl/stdout";
 const STDERR: &str = ".wdl/stderr";
 
 /// Runs the script with its streams in files for `stdout()` and `stderr()`, and shows them.
-const RUNNER: &str = "mkdir -p .wdl\nbash .wdl/command.sh > .wdl/stdout 2> .wdl/stderr\nstatus=$?\ncat .wdl/stdout\ncat .wdl/stderr >&2\nexit $status\n";
+const RUNNER: &str = "mkdir -p .wdl\nbash .wdl/command.sh > .wdl/stdout 2> .wdl/stderr\nstatus=$?\ncat .wdl/stdout\ncat .wdl/stderr >&2\n";
+
+/// Ends a task with the `status` of its command. Links to files of the work folder become
+/// relative before, as its path is only known in the container.
+pub const ENDING: &str = r#"shopt -s globstar dotglob nullglob
+for link in **; do
+  [ -L "$link" ] || continue
+  target=$(readlink "$link")
+  up=${link//[^\/]/}
+  case $target in "$PWD"/*) ln -sfn "${up//\//../}${target#"$PWD"/}" "$link";; esac
+done
+exit $status
+"#;
 
 /// What a run gives every task.
 #[derive(Clone)]
@@ -105,7 +121,7 @@ pub fn plan(
         }
         match (given.get(&name), decl) {
             (Some(value), _) => {
-                let value = frame.localize(value.clone().coerce(&ty).map_err(Error::Failed)?);
+                let value = frame.localize(value.clone().coerce(&ty).map_err(Error::Failed)?, true);
                 frame.names.insert(name, value);
             }
             (None, Decl::Bound(bound)) => pending.push((name, ty, bound.expr())),
@@ -208,15 +224,16 @@ pub fn plan(
         });
     }
     for input in &mut inputs {
-        input.path = input.path.trim_end_matches('/').to_owned();
+        input.path = inner(input.path.trim_end_matches('/')).to_owned();
     }
     let task = Task {
         id,
         name,
         step,
         image: Some(image),
-        command: vec!["bash".into(), "-c".into(), RUNNER.into()],
+        command: vec!["bash".into(), "-c".into(), [RUNNER, ENDING].concat()],
         script: Some(script),
+        workdir: Some(WORK.into()),
         environment,
         inputs,
         outputs: patterns.into_iter().collect(),
@@ -284,6 +301,12 @@ fn task_object(
     Value::Object(fields)
 }
 
+/// A path relative to the work folder of the task, when it lies there.
+fn inner(path: &str) -> &str {
+    let rest = path.strip_prefix(WORK);
+    rest.and_then(|rest| rest.strip_prefix('/')).unwrap_or(path)
+}
+
 /// The names of a task while it is planned, and the files it stages and writes.
 struct Frame {
     names: BTreeMap<String, Value>,
@@ -314,17 +337,18 @@ impl Frame {
             let value = value
                 .coerce(&ty)
                 .map_err(|error| Error::failed(format!("`{name}`: {error}")))?;
-            let value = self.localize(value);
+            let value = self.localize(value, false);
             self.names.insert(name, value);
         }
         Ok(())
     }
 
-    /// The value with each file and directory at the path where the task sees it.
-    fn localize(&mut self, mut value: Value) -> Value {
+    /// The value with each file and directory at the path where the task sees it. A `given`
+    /// value comes from outside the task, so none of its paths is one that the task sees.
+    fn localize(&mut self, mut value: Value, given: bool) -> Value {
         value.visit_paths(&mut |path, directory| {
             let outside = path.starts_with('/') || path.contains("://");
-            if !outside || self.staged.contains_key(path.as_str()) {
+            if !outside || (!given && self.sees(path)) {
                 return;
             }
             let name = path
@@ -332,7 +356,7 @@ impl Frame {
                 .rsplit('/')
                 .next()
                 .unwrap_or("input");
-            let inside = format!("{}/{name}", self.places.folder(path, name));
+            let inside = format!("{WORK}/{}/{name}", self.places.folder(path, name));
             let key = if directory {
                 format!("{inside}/")
             } else {
@@ -342,6 +366,15 @@ impl Frame {
             *path = inside;
         });
         value
+    }
+
+    /// Whether a path is in a folder of the inputs of the task, or a file that it writes.
+    fn sees(&self, path: &str) -> bool {
+        let beside = |known: &String| {
+            let folder = known.trim_end_matches('/').rsplit_once('/');
+            folder.is_some_and(|(folder, _)| path.starts_with(&format!("{folder}/")))
+        };
+        self.staged.keys().any(beside) || self.written.iter().any(|(known, _)| known == path)
     }
 
     fn source(&self, file: &str) -> Option<&String> {
@@ -368,7 +401,7 @@ impl Environment for Frame {
     }
 
     fn write(&mut self, content: String) -> Result<Value, Error> {
-        let path = format!(".wdl/written/{}", self.written.len());
+        let path = format!("{WORK}/.wdl/written/{}", self.written.len());
         self.written.push((path.clone(), content));
         Ok(Value::File(path))
     }

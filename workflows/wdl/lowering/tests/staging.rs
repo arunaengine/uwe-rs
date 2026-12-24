@@ -16,8 +16,9 @@ use workflow_graph::{
     Attempt, Driver, Executor, Files, Launch, Outcome, OutputFile, Running, execute,
 };
 
-/// Runs each task in a folder of its own, which stands for the work folder that it names,
-/// and keeps what the commands wrote to standard error.
+/// Runs each task in a folder of its own, which stands for the work folder that it names, and
+/// keeps what the commands wrote to standard error. As the work folder of a container, the
+/// folder has another path once the command ended.
 struct Shell {
     root: PathBuf,
     errors: String,
@@ -26,7 +27,7 @@ struct Shell {
 impl Executor for Shell {
     fn run(&mut self, attempt: Attempt) -> Running {
         let task = &attempt.task;
-        let work = self.root.join(task.id.to_string());
+        let work = self.root.join(format!("{}-inside", task.id));
         let here = |text: &str| match &task.workdir {
             Some(place) => text.replace(&format!("{place}/"), &format!("{}/", work.display())),
             None => text.to_owned(),
@@ -48,6 +49,9 @@ impl Executor for Shell {
             .expect("runs the command");
         self.errors
             .push_str(&String::from_utf8_lossy(&output.stderr));
+        let inside = work;
+        let work = self.root.join(task.id.to_string());
+        std::fs::rename(inside, &work).expect("moves the work folder");
         let mut made = Vec::new();
         walk(&work, &work, &mut made);
         made.retain(|file| (task.outputs.iter()).any(|rule| glob_matches(rule, &file.path)));
@@ -235,13 +239,15 @@ task view {
     Map[String, File] more
     Pair[File, Directory] pair
   }
+  File inner = "~{pair.right}/inner.txt"
   command <<<
     set -e
     cat ~{reads.bam}.bai ~{more["fasta"]}.fai
-    cat "$(dirname ~{pair.left})/folder/inner.txt" ~{pair.right}/inner.txt
+    cat "$(dirname ~{pair.left})/folder/inner.txt" ~{inner}
   >>>
   output {
     File text = stdout()
+    File kept = inner
   }
 }
 "#;
@@ -258,9 +264,56 @@ task view {
         "pair": {"left": "d/x.bam", "right": "d/folder"},
     });
     let shown = "d/x.bam.bai\nd/r.fa.fai\nd/folder/inner.txt\nd/folder/inner.txt\n";
-    let expected = Ok(json!({"text": shown}));
+    let expected = Ok(json!({"text": shown, "kept": "d/folder/inner.txt\n"}));
     assert_eq!(
         outputs(text, false, &files, inputs),
         [expected.clone(), expected]
     );
+}
+
+/// A command that changes its folder, links an input into another one and makes a file beside
+/// an input, which outputs name by the path of the input.
+const MOVED: &str = r#"version 1.1
+task moved {
+  input {
+    File text
+    Array[String] words
+  }
+  String index = sub(text, "\\.txt$", ".idx")
+  command <<<
+    set -e
+    mkdir out
+    cd out
+    cat ~{text} ~{write_lines(words)} > copy.txt
+    ln -s ~{text} linked.txt
+    echo index > ~{index}
+  >>>
+  output {
+    File copy = "out/copy.txt"
+    File linked = "out/linked.txt"
+    File named = "out/~{"linked"}.txt"
+    File same = text
+    File made = index
+    File beside = sub(text, "\\.txt$", ".idx")
+    Array[File] found = glob("out/*.txt")
+    String name = basename(text)
+  }
+}
+"#;
+
+#[test]
+fn commands_change_folders() {
+    let expected = Ok(json!({
+        "copy": "d/a.txt\none\ntwo\n",
+        "linked": "d/a.txt\n",
+        "named": "d/a.txt\n",
+        "same": "d/a.txt\n",
+        "made": "index\n",
+        "beside": "index\n",
+        "found": ["d/a.txt\none\ntwo\n", "d/a.txt\n"],
+        "name": "a.txt",
+    }));
+    let inputs = json!({"text": "d/a.txt", "words": ["one", "two"]});
+    let found = outputs(MOVED, true, &["d/a.txt"], inputs);
+    assert_eq!(found, [expected.clone(), expected]);
 }

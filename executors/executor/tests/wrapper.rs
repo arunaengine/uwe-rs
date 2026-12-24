@@ -439,7 +439,8 @@ fn merges_folder_outputs() {
     let mut spec = spec(&[&file, &data, "made/result.txt", "made"]);
     let script = "for folder in \"$0\" made; do\n    mkdir -p \"$folder/deep\"\n    \
                   echo result > \"$folder/result.txt\"\n    echo keep > \"$folder/deep/.keep\"\n    \
-                  ln -s gone \"$folder/nowhere\"\ndone\n";
+                  ln -s gone \"$folder/nowhere\"\n    ln -s . \"$folder/self\"\n    \
+                  ln -s ../deep \"$folder/deep/around\"\ndone\n";
     spec.arguments = ["bash", "-ec", script, &data].map(str::to_owned).to_vec();
     let (exit, manifest) = collected(root.path(), &spec);
     assert_eq!(exit, "0\n");
@@ -474,6 +475,12 @@ fn fails_lost_outputs() {
     let said = read(&root.path().join("attempt/control/stderr"));
     let expected = format!("cannot copy the output {}", data.display());
     assert!(said.contains(&expected), "{said}");
+    // A link to a file that is there counts like the file.
+    std::os::unix::fs::symlink("keep.txt", data.join("link.txt")).expect("links");
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let copy = format!("attempt/control/root{}/link.txt", data.display());
+    std::fs::create_dir_all(folder.path().join(copy)).expect("makes a folder");
+    assert_ne!(collected(folder.path(), &spec).0, "0\n", "the lost link");
     // Neither can a folder that holds the folder of the attempt.
     spec.outputs[0].pattern = root.path().to_string_lossy().into_owned();
     assert_ne!(collected(root.path(), &spec).0, "0\n");

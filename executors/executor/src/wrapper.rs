@@ -329,22 +329,24 @@ memory_watch() {
 pub(crate) const COLLECT: &str = r#"if [ -n "${BASH_VERSION:-}" ]; then
     shopt -s globstar nullglob dotglob
 fi
-# Copies the folder $1 into $2. A link to nothing fails `cp`, so then each entry goes alone, and
-# only what is no link has to arrive.
+# Copies the folder $1 into $2. A link to nothing, or to a folder on the way that $3 lists, fails
+# `cp`, so then each entry goes alone, and everything else has to arrive.
 merge() {
-    local entry
+    local entry real
     # A folder that holds its own copy has no end.
     case $2 in "$1"/*) return 1 ;; esac
+    real=$(CDPATH= cd "$1" 2> /dev/null && pwd -P) || return 1
+    case ${3:-} in *"|$real|"*) return 0 ;; esac
     mkdir -p "$2" && cp -RLf $keep "$1/." "$2" 2> /dev/null && return
-    [ -r "$1" ] && [ -x "$1" ] || return 1
+    [ -r "$1" ] || return 1
     for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-        if [ -L "$entry" ] || { [ ! -f "$entry" ] && [ ! -d "$entry" ]; }; then
-            cp -RLf $keep "$entry" "$2/" 2> /dev/null
-        elif [ -d "$entry" ]; then
-            merge "$entry" "$2/${entry##*/}" || return 1
-        else
+        if [ -d "$entry" ]; then
+            merge "$entry" "$2/${entry##*/}" "${3:-}|$real|" || return 1
+        elif [ -f "$entry" ]; then
             cp -f $keep "$entry" "$2/" 2> /dev/null || cp -f "$entry" "$2/" ||
                 cmp -s "$entry" "$2/${entry##*/}" || return 1
+        else
+            cp -RLf $keep "$entry" "$2/" 2> /dev/null
         fi
     done
     return 0

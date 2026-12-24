@@ -1473,16 +1473,21 @@ fn taken_files<'a>(
 
 /// Whether an output pattern matches a file. As in Nextflow, a glob matches hidden names only
 /// when it names their dot itself, not with a wildcard, or has the option `hidden`.
-fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
+pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
     let rooted = format!("/{name}");
     let hidden = option(options, "hidden").is_some_and(|value| value.truth());
     if hidden || !rooted.contains("/.") {
         return glob_matches(pattern, name);
     }
     alternatives(pattern).iter().any(|pattern| {
-        // A wildcard that matched the dot also matches another character in or before its place.
-        let wild = |dot: &str| glob_matches(pattern, &rooted.replace("/.", dot)[1..]);
-        glob_matches(pattern, name) && (!is_glob(pattern) || !(wild("/\u{1}") || wild("/\u{1}.")))
+        // A wildcard that matched a dot also matches another character in or before its place.
+        let wild = |at: usize, dot: &str| {
+            let (before, after) = (&rooted[1..=at], &rooted[at + 2..]);
+            glob_matches(pattern, &format!("{before}{dot}{after}"))
+        };
+        let mut dots = rooted.match_indices("/.").map(|(at, _)| at);
+        glob_matches(pattern, name)
+            && (!is_glob(pattern) || dots.all(|at| !wild(at, "\u{1}") && !wild(at, "\u{1}.")))
     })
 }
 

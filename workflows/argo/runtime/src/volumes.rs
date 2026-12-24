@@ -595,6 +595,18 @@ impl Run {
             for link in folders.extract_if(.., |link| !free(&link.to_string_lossy())) {
                 notes.insert(note(&link.to_string_lossy()));
             }
+            for (relative, file) in &files {
+                let other = known.get(&format!("{}{relative}", mount.sub_path));
+                let start = mount.start.as_ref().map(|start| start.join(relative));
+                let both = |(other, start): (&PathBuf, PathBuf)| {
+                    !same(other, &start) && !same(other, file)
+                };
+                if other.zip(start).is_some_and(both) {
+                    notes.insert(format!(
+                        "another task changed {relative} too; only the last change stays"
+                    ));
+                }
+            }
             let places = (files.iter().map(|(relative, _)| Path::new(relative)))
                 .chain(folders.iter().map(PathBuf::as_path));
             for place in places.filter(|place| !location.join(place).is_symlink()) {

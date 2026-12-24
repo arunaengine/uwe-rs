@@ -172,13 +172,18 @@ const DATA: &str = "{name: data, mountPath: /data}";
 
 /// Runs a step for each script, one after the other, with the `mounts` of `host` as `data` and
 /// of a ConfigMap as `map`, and gives the warnings. `during` runs in `host` before the first one
-/// ends. As in a real run, a link comes as a file and goes back as what it leads to.
+/// ends; a script after `&` runs beside the one before. As in a real run, a link comes as a file.
 fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<String> {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let (mut steps, mut templates) = (String::new(), String::new());
     for index in 0..scripts.len() {
-        steps.push_str(&format!("    - - {{name: s{index}, template: t{index}}}\n"));
+        let group = if scripts[index].starts_with('&') {
+            "      -"
+        } else {
+            "    - -"
+        };
+        steps.push_str(&format!("{group} {{name: s{index}, template: t{index}}}\n"));
         templates.push_str(&format!("  - name: t{index}\n    container: {{image: alpine, command: [run], volumeMounts: [{mounts}]}}\n"));
     }
     let target = root.join("workflow.yaml");
@@ -212,7 +217,7 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, input.content.as_ref().unwrap()).unwrap();
         }
-        shell(&got, script);
+        shell(&got, script.trim_start_matches('&'));
         if index == 0 {
             shell(host, during);
         }
@@ -230,13 +235,15 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
             directory: true,
             ..OutputFile::default()
         };
-        tasks = driver
-            .complete(Outcome {
-                id: task.id,
-                files: vec![file],
-                ..Outcome::default()
-            })
-            .unwrap();
+        tasks.extend(
+            driver
+                .complete(Outcome {
+                    id: task.id,
+                    files: vec![file],
+                    ..Outcome::default()
+                })
+                .unwrap(),
+        );
     }
     driver
         .finish()
@@ -465,4 +472,27 @@ fn keeps_renamed_private() {
         let found = std::fs::metadata(host.path().join(name)).unwrap();
         assert_eq!(found.permissions().mode() & 0o777, mode, "{name}");
     }
+}
+
+/// Of two tasks that change one file at the same time the last one wins, and uwe says so.
+#[test]
+fn names_lost_changes() {
+    let host = tempfile::tempdir().unwrap();
+    shell(host.path(), "echo old > log; echo old > calm");
+    let scripts = [
+        "echo a >> log; echo a > new; echo same > calm",
+        "&echo b >> log; echo b > new; echo same > calm",
+        "echo c >> log",
+    ];
+    let warnings = run_steps(host.path(), DATA, &scripts, ":");
+    assert_eq!(
+        listed(host.path()),
+        ["calm = same", "log = old\nb\nc", "new = b"]
+    );
+    let mut named: Vec<&str> = (warnings.iter())
+        .filter_map(|warning| warning.split("another task changed ").nth(1))
+        .filter_map(|rest| rest.split(' ').next())
+        .collect();
+    named.sort();
+    assert_eq!(named, ["log", "new"], "{warnings:?}");
 }

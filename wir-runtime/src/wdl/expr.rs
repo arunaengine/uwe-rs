@@ -16,6 +16,8 @@ use wdl_runtime::expression::{self, Environment};
 use wdl_runtime::places::{Places, WORK};
 use wir::{Document, KeyType, Op, Type, TypeDef, resolve};
 
+use crate::task::basename;
+
 /// The WDL version that code is parsed as when its op names no WDL source.
 const VERSION: &str = "1.2";
 
@@ -247,7 +249,10 @@ fn to_wdl(
         (_, Json::Object(object)) if entry(object).is_some() => {
             let (class, location) = entry(object).unwrap_or_default();
             let path = match folder {
-                Some(folder) => format!("{folder}/{}", basename(object, location)),
+                Some(folder) => {
+                    let name = basename(json).unwrap_or_else(|| "input".into());
+                    format!("{folder}/{name}")
+                }
                 None => cwl_parser::iri::file_path(location).map_or(location.to_owned(), |path| {
                     path.to_string_lossy().into_owned()
                 }),
@@ -317,15 +322,6 @@ fn entry(object: &Map<String, Json>) -> Option<(&str, &str)> {
         .and_then(Json::as_str)
         .unwrap_or_default();
     matches!(class, "File" | "Directory").then_some((class, location))
-}
-
-/// The name of a staged file, as a task op picks it: its basename, else the end of its
-/// location.
-fn basename<'a>(object: &'a Map<String, Json>, location: &'a str) -> &'a str {
-    (object.get("basename").and_then(Json::as_str))
-        .or_else(|| location.trim_end_matches('/').rsplit('/').next())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("input")
 }
 
 fn map_key(text: &str, key: KeyType) -> Value {
@@ -529,6 +525,21 @@ mod tests {
         let text = run(code, &[], inputs, json!("string"));
         let staged = "cat inputs/reads/a.txt inputs/more/0/b.txt inputs/more/1/c.txt none";
         assert_eq!(text, Ok(json!(staged)));
+    }
+
+    #[test]
+    fn names_are_decoded() {
+        let value = json!({"class": "File", "location": "file:///data/a%20b.txt"});
+        let staged = crate::task::basename(&value);
+        let inputs = json!({"text": {"type": {"file": {}}, "value": value}});
+        let text = run(
+            "command <<<\n  cat '~{text}'\n>>>",
+            &[],
+            inputs,
+            json!("string"),
+        );
+        assert_eq!(text, Ok(json!("cat 'inputs/text/a b.txt'")));
+        assert_eq!(staged.as_deref(), Some("a b.txt"), "as a task op stages it");
     }
 
     #[test]

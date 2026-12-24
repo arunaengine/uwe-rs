@@ -45,8 +45,11 @@ pub(crate) fn folder(places: &mut Places, value: &Json) -> Option<String> {
     }
     let name = crate::task::basename(value).unwrap_or_else(|| "input".into());
     Some(match value.get("location").and_then(Json::as_str) {
-        Some(location) => places.folder(location, &name),
-        None => places.folder(&value.to_string(), &name),
+        Some(location) => match cwl_parser::iri::file_path(location) {
+            Some(path) => places.folder(&path.to_string_lossy(), &name),
+            None => places.folder(location, &name),
+        },
+        None => places.folder(&format!("literal://{value}"), &name),
     })
 }
 

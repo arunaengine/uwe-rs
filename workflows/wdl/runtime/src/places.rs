@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 /// Stands for the work folder in the paths that a task sees, as each executor picks its own.
 /// The task puts the real path in its place as it starts, so its cache key stays the same.
@@ -24,19 +25,35 @@ impl Places {
     /// The folder, like `inputs/0`, of the file or directory `name` that comes from `source`:
     /// the one of the files beside it, unless another file has its name there.
     pub fn folder(&mut self, source: &str, name: &str) -> String {
-        let source = source.trim_end_matches('/');
-        let parent = parent(source);
+        let source = plain(source);
+        let parent = parent(&source);
         let found = self.folders.iter().position(|(from, files)| {
-            *from == parent && files.get(name).is_none_or(|known| known == source)
+            *from == parent && files.get(name).is_none_or(|known| *known == source)
         });
         let index = found.unwrap_or_else(|| {
             self.folders.push((parent, HashMap::new()));
             self.folders.len() - 1
         });
         let files = &mut self.folders[index].1;
-        files.insert(name.to_owned(), source.to_owned());
+        files.insert(name.to_owned(), source);
         format!("inputs/{index}")
     }
+}
+
+/// A local path without `.` and `..` parts, so that one folder has one name; an address as it
+/// is.
+fn plain(source: &str) -> String {
+    if source.contains("://") {
+        return source.trim_end_matches('/').to_owned();
+    }
+    let mut path = PathBuf::new();
+    for part in Path::new(source).components() {
+        match part {
+            Component::ParentDir => drop(path.pop()),
+            part => path.push(part),
+        }
+    }
+    path.to_string_lossy().into_owned()
 }
 
 /// The folder that a file comes from. The runner of a lowered task copies outputs to
@@ -74,6 +91,13 @@ mod tests {
             local,
             ["inputs/0", "inputs/1", "inputs/1", "inputs/0", "inputs/0"]
         );
+        let spelled = folders(&[
+            "/a/x.bam",
+            "/a/./x.bai",
+            "/a//b/../x.csi",
+            "/a/b/../../x.fa",
+        ]);
+        assert_eq!(spelled, ["inputs/0", "inputs/0", "inputs/0", "inputs/1"]);
         let remote = folders(&["s3://b/a/x.bam", "s3://b/x.bam", "s3://b/a/x.bai"]);
         assert_eq!(remote, ["inputs/0", "inputs/1", "inputs/0"]);
     }

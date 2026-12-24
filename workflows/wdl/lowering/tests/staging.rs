@@ -214,8 +214,8 @@ fn indexes_lie_beside() {
     let files = ["a/x.bam", "a/x.bam.bai", "b/x.bam", "b/x.bam.bai"];
     let inputs = json!({
         "bams": ["a/x.bam", "b/x.bam"],
-        "first": "b/x.bam.bai",
-        "second": "a/x.bam.bai",
+        "first": "./b/x.bam.bai",
+        "second": "b/../a/x.bam.bai",
     });
     let text = "a/x.bam\na/x.bam.bai\nb/x.bam\nb/x.bam.bai\na/x.bam.bai\n";
     let expected = Ok(json!({"sent_text": text, "made_text": text}));

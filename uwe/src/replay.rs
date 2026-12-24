@@ -347,7 +347,7 @@ impl Driver for Replay {
     }
 
     fn start(&mut self) -> Result<Vec<Task>, DriverError> {
-        Ok(self.task.take().into_iter().collect())
+        Ok(self.task.iter().cloned().collect())
     }
 
     fn complete(&mut self, outcome: Outcome) -> Result<Vec<Task>, DriverError> {
@@ -356,11 +356,14 @@ impl Driver for Replay {
     }
 
     fn finish(&mut self) -> Result<(), DriverError> {
+        let accepts = |code| (self.task.iter()).any(|task| task.success_codes.contains(&code));
         match &self.outcome {
-            Some(outcome) if outcome.exit_code != 0 => Err(DriverError::new(format!(
-                "the replayed task failed with exit code {}",
-                outcome.exit_code
-            ))),
+            Some(outcome) if outcome.exit_code != 0 && !accepts(outcome.exit_code) => {
+                Err(DriverError::new(format!(
+                    "the replayed task failed with exit code {}",
+                    outcome.exit_code
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -370,6 +373,27 @@ impl Driver for Replay {
 mod tests {
     use super::*;
     use workflow_graph::{Input, TaskId};
+
+    #[test]
+    fn accepts_success_codes() {
+        for (exit_code, accepted) in [(0, true), (1, true), (2, false)] {
+            let mut driver = Replay {
+                language: Language::Cwl,
+                task: Some(Task {
+                    success_codes: [1].into(),
+                    ..Task::default()
+                }),
+                outcome: None,
+            };
+            driver.start().unwrap();
+            let outcome = Outcome {
+                exit_code,
+                ..Outcome::default()
+            };
+            driver.complete(outcome).unwrap();
+            assert_eq!(driver.finish().is_ok(), accepted, "exit {exit_code}");
+        }
+    }
 
     #[test]
     fn displays_deferred_logs() {

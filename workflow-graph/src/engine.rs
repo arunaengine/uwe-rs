@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -122,8 +122,8 @@ pub struct Engine<'a> {
     no_cache_steps: Vec<String>,
     /// The number of attempts of each task so far.
     attempts: HashMap<TaskId, u32>,
-    /// The tasks with an attempt that ended with [`ExecuteError::Memory`].
-    starved: HashSet<TaskId>,
+    /// The attempt of a task that ended with [`ExecuteError::Memory`].
+    starved: HashMap<TaskId, u32>,
     task_cancel: HashMap<TaskId, CancellationToken>,
 }
 
@@ -140,7 +140,7 @@ impl<'a> Engine<'a> {
             retry_delay: Duration::from_secs(1),
             no_cache_steps: Vec::new(),
             attempts: HashMap::new(),
-            starved: HashSet::new(),
+            starved: HashMap::new(),
             task_cancel: HashMap::new(),
         }
     }
@@ -235,7 +235,7 @@ impl<'a> Engine<'a> {
 
     /// The number of an attempt as retries count it, without the one that got too little memory.
     fn counted(&self, task: TaskId, attempt: u32) -> u32 {
-        attempt - u32::from(self.starved.contains(&task))
+        attempt - u32::from(self.starved.contains_key(&task))
     }
 
     fn check_cancel(&self) -> Result<(), ExecuteError> {
@@ -384,7 +384,7 @@ impl<'a> Engine<'a> {
                 Err(error) => {
                     let outcome = failed(&task, &error, attempt, started, time);
                     let starved = matches!(error, ExecuteError::Memory { .. })
-                        && self.starved.insert(task.id);
+                        && self.starved.insert(task.id, attempt).is_none();
                     let counted = self.counted(task.id, attempt);
                     let retried =
                         !draining && (starved || error.retryable() && counted <= self.retries);
@@ -531,7 +531,9 @@ impl<'a> Engine<'a> {
         // On resume the executor answers from the cache at once, and the task does not start.
         let cached = (ended.as_ref())
             .is_some_and(|ended| matches!(&ended.result, Ok(outcome) if outcome.cached));
-        if !cancelled && !cached {
+        // The driver heard of the start that this attempt repeats.
+        let repeated = self.starved.get(&task.id) == Some(&(number - 1));
+        if !cancelled && !cached && !repeated {
             driver.started(task.id, self.counted(task.id, number));
         }
         if let Some(ended) = ended {
@@ -595,6 +597,11 @@ fn failed(
 ) -> Outcome {
     if let ExecuteError::Memory { outcome, .. } = error {
         return Outcome {
+            // The tool may have ended well without a part of its work, which is no success.
+            exit_code: match outcome.exit_code {
+                0 => 137,
+                code => code,
+            },
             started: outcome.started.or(Some(started)),
             ended: outcome.ended.or(Some(ended)),
             ..Outcome::clone(outcome)

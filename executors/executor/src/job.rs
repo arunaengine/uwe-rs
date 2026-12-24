@@ -179,9 +179,15 @@ impl Finished {
         if self.exit_code == Some(0)
             && let Some(discovery) = crate::manifest::Discovery::of(spec, staging)
         {
-            discovery
-                .collect_staged(&self.root, &mut self.files, staging)
-                .map_err(ExecutorError::Unsupported)?;
+            let collected = discovery.collect_staged(&self.root, &mut self.files, staging);
+            let kills = self.usage.and_then(|usage| usage.oom_kills);
+            // The manifest may be cut short by a kill for lack of memory, which failed the task.
+            if collected.is_err() && kills.is_some_and(|kills| kills > 0) {
+                self.exit_code = Some(137);
+                self.files.clear();
+                return Ok(());
+            }
+            collected.map_err(ExecutorError::Unsupported)?;
         }
         Ok(())
     }
@@ -376,6 +382,52 @@ mod usage_tests {
         std::fs::write(control.join(EXIT), "1\n").expect("writes");
         let failed = read(root.path()).expect("a result");
         assert!(failed.receipts.is_empty());
+    }
+
+    /// A kill can cut the output manifest short; the task then failed for lack of memory, and is
+    /// not one that the executor does not support.
+    #[test]
+    fn kills_cut_manifests() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        for folder in [CONTROL, WORK] {
+            std::fs::create_dir_all(root.path().join(folder)).expect("makes the folder");
+        }
+        std::fs::write(root.path().join(WORK).join("out.json"), "{\"a\": ").expect("writes");
+        let spec = TaskSpec {
+            format: task_model::FORMAT,
+            image: None,
+            arguments: Vec::new(),
+            workdir: None,
+            environment: Default::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            stdin: None,
+            output_manifest: Some("out.json".into()),
+            containers: Vec::new(),
+            namespace: String::new(),
+            replaces_entrypoint: false,
+            run_as: None,
+        };
+        let collect = |oom_kills| {
+            let mut finished = Finished {
+                address: None,
+                exit_code: Some(0),
+                files: Vec::new(),
+                root: root.path().to_owned(),
+                usage: Some(Usage {
+                    oom_kills,
+                    ..Usage::default()
+                }),
+                receipts: Vec::new(),
+            };
+            let collected = finished.collect_outputs(&spec, &Staging::default());
+            collected.map(|()| finished.exit_code)
+        };
+        assert_eq!(collect(Some(1)).expect("a failed task"), Some(137));
+        for kills in [Some(0), None] {
+            let error = collect(kills).expect_err("a bad manifest").to_string();
+            assert!(error.contains("invalid output JSON manifest"), "{error}");
+        }
     }
 
     #[test]

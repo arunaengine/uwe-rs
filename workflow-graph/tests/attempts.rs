@@ -18,6 +18,7 @@ struct Tasks {
     first: Vec<Task>,
     retries: u32,
     heard: Vec<(TaskId, u32, i32)>,
+    started: Vec<(TaskId, u32)>,
     cancel_on_finish: Option<CancellationToken>,
     retry_success: Option<TaskId>,
 }
@@ -40,6 +41,10 @@ impl Driver for Tasks {
             return Ok(vec![task(outcome.id.0, &[])]);
         }
         Ok(Vec::new())
+    }
+
+    fn started(&mut self, task: TaskId, attempt: u32) {
+        self.started.push((task, attempt));
     }
 
     fn finish(&mut self) -> Result<(), DriverError> {
@@ -281,6 +286,68 @@ fn memory_keeps_retries() {
         driver.heard,
         [(TaskId(1), 2, 0), (TaskId(2), 1, 3), (TaskId(2), 2, 0)]
     );
+    // It hears once of each start that it counts, so an observer notes no task twice.
+    driver.started.sort();
+    assert_eq!(
+        driver.started,
+        [
+            (TaskId(1), 1),
+            (TaskId(1), 2),
+            (TaskId(2), 1),
+            (TaskId(2), 2)
+        ]
+    );
+}
+
+/// A task that lost a process to its memory limit but ended with exit code 0 gave no result,
+/// so it must not count as a success when the run drains or stops before it runs again.
+#[test]
+fn starved_attempts_fail() {
+    struct Starved(CancellationToken);
+    impl Executor for Starved {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let id = attempt.task.id;
+            if id == TaskId(1) {
+                return Running::ended(Ok(Outcome {
+                    id,
+                    exit_code: 1,
+                    ..Outcome::default()
+                }));
+            }
+            self.0.cancel();
+            Running::ended(Err(ExecuteError::Memory {
+                task: attempt.task.name.clone(),
+                outcome: Box::new(Outcome {
+                    id,
+                    ..Outcome::default()
+                }),
+            }))
+        }
+    }
+    for stops in [false, true] {
+        let mut driver = Draining {
+            first: vec![task(1, &[]), task(2, &[])],
+            ..Draining::default()
+        };
+        let token = CancellationToken::new();
+        let mut executor = Starved(match stops {
+            true => token.clone(),
+            false => CancellationToken::new(),
+        });
+        let mut finished = Retries::default();
+        let execution = Engine::new(&mut executor)
+            .options(options(2, Order::AsAsked))
+            .cancel(token)
+            .observer(&mut finished)
+            .run("starved", &mut driver);
+        assert!(execution.error.is_some(), "stops {stops}");
+        assert!(finished.0.contains(&(TaskId(2), 1, false)), "stops {stops}");
+        assert_eq!(
+            execution.graph.nodes[1].exit_code,
+            Some(137),
+            "stops {stops}"
+        );
+    }
 }
 
 #[test]

@@ -288,6 +288,11 @@ fn wdl_imports(setup: &Setup) -> wdl_runtime::document::Imports {
     })
 }
 
+/// Whether all tasks of a run run on this machine, and none at a site of the config file.
+pub(crate) fn on_machine(arguments: &Arguments, setup: &Setup) -> bool {
+    arguments.executor.as_deref().unwrap_or("local") == "local" && setup.sites.is_empty()
+}
+
 /// The options of CWL runs, and of the CWL blocks of wir runs.
 fn cwl_options(
     arguments: &Arguments,
@@ -309,6 +314,7 @@ fn cwl_options(
         },
         local_engine: (arguments.executor.as_deref().unwrap_or("local") == "local")
             .then(|| setup.engine()),
+        on_machine: on_machine(arguments, setup),
         registry: setup.cwl_registry.clone(),
         software: setup.conda.is_some(),
         shm: match arguments.executor.as_deref().unwrap_or("local") {
@@ -505,6 +511,65 @@ mod tests {
                     );
                 });
             });
+        }
+    }
+
+    /// A tool on this machine may use its `ramMax`, and all memory when it states none; what a
+    /// scheduler reserves stays `ramMin`. Expressions see the same `runtime` everywhere.
+    #[test]
+    fn limits_cwl_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let cancel = workflow_graph::CancellationToken::new();
+        let cases = [
+            ("", None, ["256", "1"]),
+            ("coresMin: 2", None, ["256", "2"]),
+            ("ramMin: 512, ramMax: 4096", Some(4096), ["512", "1"]),
+            ("ramMax: 4096", Some(4096), ["4096", "1"]),
+            ("ramMin: 512", Some(512), ["512", "1"]),
+        ];
+        for (number, (fields, most, seen)) in cases.into_iter().enumerate() {
+            let target = root.path().join(format!("{number}.cwl"));
+            let tool = format!(
+                "cwlVersion: v1.2\nclass: CommandLineTool\nrequirements:\n  ResourceRequirement: \
+                 {{{fields}}}\nbaseCommand: echo\narguments: [$(runtime.ram), $(runtime.cores)]\n\
+                 inputs: []\noutputs: []\n"
+            );
+            std::fs::write(&target, tool).unwrap();
+            let reserved = seen[0].parse().ok();
+            for (executor, limit) in [("local", most), ("slurm", reserved)] {
+                let _scope = crate::run::support::CacheScope::new(false);
+                let mut settings = crate::run::Settings::new(target.clone());
+                settings.config_file = Some(config.clone());
+                settings.cache_folder = Some(root.path().join("cache"));
+                settings.executor = Some(executor.to_owned());
+                let (arguments, _, _inputs) = settings.prepare().unwrap();
+                let mut setup = crate::setup::Setup::default();
+                setup.use_folders(&arguments);
+                let cwl = workflow_graph::Language::Cwl;
+                let compiled = crate::lower::document(&target, cwl, &arguments, &setup, "run");
+                let launch = |target| workflow_graph::Launch {
+                    target,
+                    scratch: root.path().join("scratch"),
+                    ..Default::default()
+                };
+                let compiled = launch(compiled.unwrap_or_else(|_| panic!("compiles")).path);
+                let options = super::cwl_options(&arguments, &setup, &cancel);
+                let downloads = root.path().join("downloads");
+                let native = launch(target.clone());
+                let drivers = [
+                    wir_runtime::driver(&compiled, Default::default()),
+                    cwl_runtime::driver_with_options(&native, &setup.storage, downloads, options),
+                ];
+                for (driver, way) in drivers.into_iter().zip(["compiled", "native"]) {
+                    let task = driver.unwrap().start().unwrap().remove(0);
+                    let case = format!("{{{fields}}} on {executor}, {way}");
+                    assert_eq!(task.command[1..], seen, "{case}");
+                    let limit = limit.map(|limit: u64| limit << 20);
+                    assert_eq!(task.resources.memory_bytes, limit, "{case}");
+                }
+            }
         }
     }
 

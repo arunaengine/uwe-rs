@@ -325,6 +325,44 @@ fn times_with_cores() {
     );
 }
 
+/// Expressions that set the memory give the task on this machine what it may use at most, and
+/// `runtime.ram` what is reserved.
+#[test]
+fn computes_machine_memory() {
+    let folder = tempfile::tempdir().expect("folder");
+    let path = folder.path().join("most.cwl");
+    std::fs::write(
+        &path,
+        "cwlVersion: v1.2\nclass: CommandLineTool\nrequirements:\n  ResourceRequirement:\n    \
+         ramMin: 512\n    ramMax: $(inputs.most)\nbaseCommand: [echo]\ninputs:\n  most: int?\n\
+         outputs: []\n",
+    )
+    .expect("writes cwl");
+    let doc = cwl_parser::load_file(&path, Default::default()).expect("loads");
+    let least = "ram = pick(512, (inputs.most), 256)";
+    for (on_machine, most) in [
+        (false, "var most = ram;"),
+        (
+            true,
+            "var most = pick((inputs.most), null, pick(512, null, null));",
+        ),
+    ] {
+        let lowering =
+            cwl_lowering::lower_with(&doc, folder.path(), "debian", on_machine).expect("lowers");
+        let ops = &lowering.document.graphs[0].ops;
+        let code = |name: &str| {
+            let found = ops.iter().find(|op| op.path.ends_with(name));
+            let wir::Kind::Expr(expr) = &found.expect("an op").kind else {
+                panic!("an expr: {name}");
+            };
+            expr.code.clone()
+        };
+        assert!(code("runtime.values").contains(least));
+        let limits = code("runtime.limits");
+        assert!(limits.contains(least) && limits.contains(most), "{limits}");
+    }
+}
+
 #[test]
 fn reruns_without_reuse() {
     let lowering = lowered("rerun.cwl");

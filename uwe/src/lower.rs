@@ -37,7 +37,7 @@ pub fn command(arguments: &Arguments) -> Result<(), Failure> {
             let document = crate::tools::document(&target, &base, &generated);
             document.map_err(|error| failure(format!("uwe: {error}")))?
         }
-        _ => lowered(&target, language, (arguments, &setup), &base)?.document,
+        _ => lowered(&target, language, (arguments, &setup), &base, false)?.document,
     };
     let text = serde_json::to_string_pretty(&document)
         .map_err(|error| failure(format!("uwe: {error}")))?;
@@ -135,7 +135,14 @@ pub fn document(
         }
         Language::Argo => (argo(target, arguments, &folder)?.document, None),
         _ => (
-            lowered(target, language, (arguments, setup), &folder)?.document,
+            lowered(
+                target,
+                language,
+                (arguments, setup),
+                &folder,
+                crate::run::driver::on_machine(arguments, setup),
+            )?
+            .document,
             None,
         ),
     };
@@ -632,7 +639,7 @@ pub(crate) fn compiled(
             (document, kept)
         }
         _ => {
-            let lowering = lowered(target, language, (arguments, setup), base)?;
+            let lowering = lowered(target, language, (arguments, setup), base, false)?;
             let kept = lowering
                 .kept
                 .into_iter()
@@ -661,6 +668,7 @@ fn lowered(
     language: Language,
     (arguments, setup): (&Arguments, &Setup),
     base: &Path,
+    on_machine: bool,
 ) -> Result<cwl_lowering::Lowering, Failure> {
     if language != Language::Cwl {
         return Err(Failure::usage(
@@ -675,7 +683,7 @@ fn lowered(
     let document = cwl_parser::load_file(target, remote)
         .map_err(|error| failure(format!("uwe: {shown}: {error}")))?;
     let image = (arguments.default_image.as_deref()).unwrap_or(cwl_lowering::DEFAULT_IMAGE);
-    let lowering = cwl_lowering::lower_with(&document, base, image)
+    let lowering = cwl_lowering::lower_with(&document, base, image, on_machine)
         .map_err(|error| failure(format!("uwe: {shown}: {error}")))?;
     for kept in &lowering.kept {
         eprintln!(

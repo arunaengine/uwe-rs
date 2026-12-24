@@ -50,18 +50,22 @@ impl Lowering {
 /// document is meant for, when they lie below it. It fails only when not even a native op can
 /// hold the document, such as for an `Any` input of the whole document.
 pub fn lower(document: &cwl_parser::Document, base: &Path) -> Result<Lowering, String> {
-    lower_with(document, base, DEFAULT_IMAGE)
+    lower_with(document, base, DEFAULT_IMAGE, false)
 }
 
 /// [`lower`], with `image` for the tools without a `DockerRequirement`, like `-default-image`.
+/// With `on_machine`, for a run on this machine, tools get the memory that they may use at most
+/// instead of what a scheduler reserves for them.
 pub fn lower_with(
     document: &cwl_parser::Document,
     base: &Path,
     image: &str,
+    on_machine: bool,
 ) -> Result<Lowering, String> {
     let mut lowerer = Lowerer {
         base: base.to_owned(),
         image: image.to_owned(),
+        on_machine,
         formats: formats(document, base),
         sources: Vec::new(),
         kept: Vec::new(),
@@ -207,6 +211,7 @@ struct Lowerer {
     base: PathBuf,
     /// The image of tools without a container.
     image: String,
+    on_machine: bool,
     /// The prefixes and ontologies of the formats of the document.
     formats: wir::Formats,
     sources: Vec<Source>,
@@ -231,7 +236,8 @@ impl Lowerer {
         });
         let lowered = match &process.class {
             Class::CommandLineTool(tool) => {
-                tool::lower(process, tool, &scope, (&self.base, &self.image)).map(|lowered| {
+                let given = (self.base.as_path(), self.image.as_str(), self.on_machine);
+                tool::lower(process, tool, &scope, given).map(|lowered| {
                     let mut op = blank(path, Kind::Task(lowered.task), origin.clone());
                     (op.inputs, op.outputs) = (lowered.inputs, lowered.outputs);
                     op.attributes = lowered.attributes;

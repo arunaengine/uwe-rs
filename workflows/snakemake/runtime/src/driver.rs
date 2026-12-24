@@ -1114,7 +1114,10 @@ impl Session {
             simulated: self.launch.simulated,
             ..Launch::default()
         };
-        let mut options = cwl_runtime::Options::default();
+        let mut options = cwl_runtime::Options {
+            on_machine: self.embedded.local,
+            ..Default::default()
+        };
         if let Some(image) = self.state.borrow().default_image.clone() {
             options.image = image;
         }

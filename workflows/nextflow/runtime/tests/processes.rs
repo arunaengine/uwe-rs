@@ -493,6 +493,16 @@ fn resolves_dependent_settings() {
             "process { resourceLimits = [cpus: 4, memory: 6.GB]\n queue = { \"q${task.memory.toGiga()}\" } }",
             "cpus 4, memory 6 GB, queue q6",
         ),
+        (
+            "cpus '8'\n memory { 2.GB * task.cpus }",
+            "process { resourceLimits = [cpus: 4] }",
+            "cpus 4, memory 8 GB",
+        ),
+        (
+            "resourceLimits cpus: 2\n resourceLimits cpus: 8\n cpus 16\n memory { 1.GB * task.cpus }",
+            "",
+            "cpus 8, memory 8 GB",
+        ),
     ] {
         let asked = asked(directives, text);
         assert_eq!(asked.as_deref(), Ok(expected), "{directives} {text}");
@@ -502,6 +512,14 @@ fn resolves_dependent_settings() {
         "process { cpus = { task.memory ? 2 : 1 }\n memory = { 2.GB * task.cpus } }",
     );
     assert!(cycle.unwrap_err().contains("StackOverflowError"));
+}
+
+#[test]
+fn settings_read_inputs() {
+    let source =
+        "process P {\ntag \"task $it\"\ninput:\nval it\nscript:\n'true'\n}\nworkflow { P('a') }";
+    let (tasks, _) = run(source, &Options::default()).expect("runs");
+    assert_eq!(tasks[0].directives[0].arguments[0].to_string(), "task a");
 }
 
 /// A tag of the config that fails names the task by its index, as Nextflow's

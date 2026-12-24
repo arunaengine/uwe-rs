@@ -70,6 +70,9 @@ pub fn parse_memory(text: &str) -> Result<i64, Exception> {
 /// The value of a task setting in its unit, like a memory unit for the text `4 GB`.
 pub fn resource(name: &str, value: &Value) -> Value {
     match (name, value) {
+        ("cpus", Value::String(text)) => {
+            (text.trim().parse()).map_or_else(|_| value.clone(), Value::integer)
+        }
         ("memory" | "disk", Value::String(text)) => {
             parse_memory(text).map_or(Value::Null, Value::MemoryUnit)
         }

@@ -1384,7 +1384,7 @@ fn task_object(
 fn limit_resources(directives: &mut [TaskDirective]) {
     let limits = directives
         .iter()
-        .find(|directive| &*directive.name == "resourceLimits")
+        .rfind(|directive| &*directive.name == "resourceLimits")
         .and_then(|directive| directive.arguments.first().cloned());
     let Some(limits) = limits else {
         return;

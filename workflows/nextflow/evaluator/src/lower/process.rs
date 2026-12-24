@@ -191,7 +191,19 @@ impl Lowering<'_> {
                 let kind = StatementKind::Expression(ast::Expression { kind, span });
                 let statements = vec![ast::Statement { kind, span }];
                 let body = ast::Block { statements, span };
-                let parameters = None;
+                // A parameter that no text can name, as `it` would hide an input of that name.
+                let parameter = ast::Parameter {
+                    name: ast::Name {
+                        text: "<none>".into(),
+                        span,
+                    },
+                    annotation: None,
+                    default: Some(ast::Expression {
+                        kind: Syntax::Literal(ast::Literal::Null),
+                        span,
+                    }),
+                };
+                let parameters = Some(vec![parameter]);
                 value.kind = Syntax::Closure(Box::new(ast::Closure { parameters, body }));
             }
         }

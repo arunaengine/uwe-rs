@@ -170,10 +170,9 @@ fn listed(folder: &Path) -> Vec<String> {
 
 const DATA: &str = "{name: data, mountPath: /data}";
 
-/// Runs a step for each script, one after the other, with the `mounts` of `host` as `data` and
-/// of a ConfigMap as `map`, and gives the warnings. `during` runs in `host` before the first one
-/// ends; a script after `&` runs beside the one before. As in a real run, a link comes as a file.
-/// The volume `out` is the folder `out` beside `host`, and `work` holds the relative outputs.
+/// Runs a step for each script, after `&` beside the one before, with the `mounts` of `host` as
+/// `data`, of `out` beside it and of a ConfigMap as `map`, and gives the warnings. `during` runs
+/// in `host` before the first step ends. As in a real run, a link comes as a file.
 fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<String> {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();

@@ -544,7 +544,7 @@ impl Run {
             let ways = (file.ancestors()).take(Path::new(&inside).components().count().max(1));
             let open = (ways.filter_map(|way| way.metadata().ok())).fold(0o777, |open, found| {
                 let bits = found.mode() >> if found.is_dir() { 0 } else { 2 };
-                open & (0o700 | 7 * (bits & 0o011))
+                open & (0o700 | (7 * (bits & 0o011)))
             });
             let Ok(found) = file.metadata() else { continue };
             if open != 0o777 && found.is_file() && found.len() > 0 {

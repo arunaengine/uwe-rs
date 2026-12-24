@@ -38,6 +38,7 @@ fn spec(image: Option<&str>, outputs: &[&str]) -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     }
 }
 

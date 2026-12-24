@@ -595,6 +595,10 @@ pub fn task(
             true => Reuse::Allowed,
             false => Reuse::Denied,
         },
+        success_codes: (tool.iter())
+            .flat_map(|tool| &tool.success_codes)
+            .filter_map(|code| i32::try_from(*code).ok().filter(|code| *code != 0))
+            .collect(),
     };
     // Outputs at the path of an input file get its location back, as with cwltool's path
     // mapper, which holds the files of the input object but not literals or writable copies.

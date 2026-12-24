@@ -219,6 +219,12 @@ pub fn plan(
         inputs,
         outputs: patterns.into_iter().collect(),
         resources,
+        success_codes: match &codes {
+            Some(codes) => (codes.iter())
+                .filter_map(|code| i32::try_from(*code).ok().filter(|code| *code != 0))
+                .collect(),
+            None => (1..=255).collect(),
+        },
         ..Task::default()
     };
     let state = State {

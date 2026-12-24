@@ -344,6 +344,9 @@ pub fn build(
             false => Network::Denied,
         },
         replaces_entrypoint: spec.replaces_entrypoint,
+        success_codes: (spec.success_codes.iter().copied())
+            .filter(|code| *code != 0)
+            .collect(),
         ..Task::default()
     })
 }

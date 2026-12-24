@@ -599,7 +599,8 @@ impl<B: Backend> Runner<B> {
                 false => self.backend.run(job, &stop).await,
             }
         });
-        let finished = self.work(_turn.as_ref(), cancel, &stop, work).await?;
+        let mut finished = self.work(_turn.as_ref(), cancel, &stop, work).await?;
+        finished.restore_code(&request.spec.success_codes);
         let milliseconds = begun.elapsed().as_millis() as u64;
         let digests = self.settings.digests.as_ref();
         let stored = self

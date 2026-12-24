@@ -409,6 +409,7 @@ mod tests {
                 .collect(),
             replaces_entrypoint: false,
             run_as: None,
+            success_codes: Default::default(),
         }
     }
 

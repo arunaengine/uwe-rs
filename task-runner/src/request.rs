@@ -163,6 +163,7 @@ pub fn request(
             user: run_as.user,
             group: run_as.group,
         }),
+        success_codes: task.success_codes.clone(),
     };
     let scope = if task.reuse == Reuse::Disabled {
         ReuseScope::None

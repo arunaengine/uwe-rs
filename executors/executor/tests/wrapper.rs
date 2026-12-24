@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+use executor::Finished;
 use executor::manifest::{Collected, parse};
 use executor::wrapper::{ENDED, Folders, wrapper};
 use task_model::{Digest, EnvironmentValue, FORMAT, OutputRule, TaskSpec};
@@ -36,6 +37,7 @@ fn spec(outputs: &[&str]) -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     }
 }
 
@@ -211,6 +213,39 @@ fn retains_failure_logs() {
 }
 
 #[test]
+fn keeps_accepted_outputs() {
+    let mut spec = spec(&["out.txt"]);
+    spec.success_codes = [1].into();
+    for (code, recorded, manifest) in [
+        (0, "0\n", "file out.txt\n"),
+        (1, "0\n", "file out.txt\n"),
+        (3, "3\n", ""),
+    ] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let script = format!("echo hi > out.txt\nexit {code}\n");
+        assert_eq!(run(root.path(), &spec, &script), 0);
+        let control = root.path().join("control");
+        assert_eq!(read(&control.join("exit")), recorded);
+        assert_eq!(read(&control.join("manifest")), manifest);
+        let mut finished = Finished::from_control(root.path().to_owned()).expect("a result");
+        finished.restore_code(&spec.success_codes);
+        assert_eq!(finished.exit_code, Some(code));
+    }
+}
+
+#[test]
+fn missing_program_fails() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut spec = spec(&["*.sh"]);
+    spec.arguments = vec!["uwe-missing-program".into()];
+    spec.success_codes = [127].into();
+    assert_eq!(run(root.path(), &spec, ""), 0);
+    let control = root.path().join("control");
+    assert_eq!(read(&control.join("exit")), "127\n");
+    assert_eq!(read(&control.join("manifest")), "");
+}
+
+#[test]
 fn reads_standard_input() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let mut spec = spec(&["got.txt"]);
@@ -290,7 +325,10 @@ fn stops_tool_promptly() {
         home: &home.to_string_lossy(),
         outbox: "",
     };
-    let text = wrapper(&spec(&["in.txt"]), &folders);
+    // Also a task that accepts the code of a stop did not end by itself.
+    let mut spec = spec(&["in.txt"]);
+    spec.success_codes = [143].into();
+    let text = wrapper(&spec, &folders);
     let started = std::time::Instant::now();
     let mut child = Command::new("bash")
         .arg("-c")

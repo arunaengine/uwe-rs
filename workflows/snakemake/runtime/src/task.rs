@@ -949,6 +949,7 @@ pub fn build(
             output_manifest: None,
             run_as: None,
             site: None,
+            success_codes: Default::default(),
             id,
             name: label,
             step: rule.name.clone(),

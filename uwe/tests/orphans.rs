@@ -362,6 +362,7 @@ fn spec(image: &str) -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: true,
+        success_codes: Default::default(),
     }
 }
 

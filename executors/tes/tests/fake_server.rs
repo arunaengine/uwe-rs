@@ -114,6 +114,7 @@ fn simple_spec() -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: true,
+        success_codes: Default::default(),
     }
 }
 
@@ -163,6 +164,7 @@ fn returns_server_outputs() {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     };
     let staging = Staging {
         inputs: vec![Staged {
@@ -345,6 +347,7 @@ fn refuses_multiple_executors() {
             container("prepare", "alpine:latest", &[]),
         ],
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     };
     let job = Job {
         name: "run-S-1-1",
@@ -438,6 +441,7 @@ fn bounds_accepted_tasks() {
             output_manifest: None,
             stdin: None,
             containers: Vec::new(),
+            success_codes: Default::default(),
         };
         let placement = Placement {
             time_seconds: timed_out.then_some(0),

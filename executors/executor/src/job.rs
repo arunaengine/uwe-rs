@@ -3,13 +3,14 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use task_model::{Digest, Placement, TaskSpec};
 
 use crate::manifest::{Collected, ManifestError, parse};
-use crate::wrapper::{END, EXIT, MANIFEST, ROOT, START, STDERR, STDOUT, USAGE};
+use crate::wrapper::{ACCEPTED, END, EXIT, MANIFEST, ROOT, START, STDERR, STDOUT, USAGE};
 
 /// The folders of a task's scratch directory: the work directory, the control files of the
 /// wrapper, the home folder of the task, and copies of inputs at absolute paths, which are
@@ -167,6 +168,15 @@ impl Usage {
         }
         (usage != Usage::default()).then_some(usage)
     }
+
+    /// The same, with a kill for lack of memory that the backend itself saw.
+    pub fn with_kill(root: &std::path::Path, killed: bool) -> Option<Usage> {
+        let mut usage = Usage::of(root)?;
+        if killed {
+            usage.oom_kills = usage.oom_kills.max(Some(1));
+        }
+        Some(usage)
+    }
 }
 
 impl Finished {
@@ -190,6 +200,31 @@ impl Finished {
             collected.map_err(ExecutorError::Unsupported)?;
         }
         Ok(())
+    }
+
+    /// Puts back the code of a tool that ended with one of the `accepted` codes, for which the
+    /// wrapper recorded 0. Another end with such a code, like one that the backend reports or one
+    /// after a kill for lack of memory, is no success, so it leaves no code or 137.
+    pub fn restore_code(&mut self, accepted: &BTreeSet<i32>) {
+        if accepted.is_empty() {
+            return;
+        }
+        if self.exit_code == Some(0) {
+            let text = std::fs::read_to_string(self.root.join(CONTROL).join(USAGE));
+            let Some(code) = (text.unwrap_or_default().lines())
+                .find_map(|line| line.strip_prefix(ACCEPTED)?.trim().parse().ok())
+            else {
+                return;
+            };
+            let kills = self.usage.and_then(|usage| usage.oom_kills);
+            if kills.unwrap_or(0) == 0 {
+                self.exit_code = Some(code);
+                return;
+            }
+            self.exit_code = Some(137);
+            self.files.clear();
+        }
+        self.exit_code = self.exit_code.filter(|code| !accepted.contains(code));
     }
 
     /// When the tool of the task started and ended, as the wrapper wrote it in the control
@@ -407,6 +442,7 @@ mod usage_tests {
             namespace: String::new(),
             replaces_entrypoint: false,
             run_as: None,
+            success_codes: Default::default(),
         };
         let collect = |oom_kills| {
             let mut finished = Finished {

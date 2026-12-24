@@ -583,6 +583,7 @@ esac
             stdin: None,
             containers: Vec::new(),
             replaces_entrypoint: false,
+            success_codes: Default::default(),
         }
     }
 

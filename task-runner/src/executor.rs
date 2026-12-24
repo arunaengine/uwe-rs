@@ -401,8 +401,9 @@ async fn outcome<B: Backend>(
     let lowered = !result.reused && prepared.request.placement.memory_bytes < prepared.asked_memory;
     let killed = match result.usage.and_then(|usage| usage.oom_kills) {
         Some(kills) => kills > 0,
-        // Nobody counted, as when the wrapper was killed too; then SIGKILL is the only sign.
-        None => result.exit_code == Some(137),
+        // Nobody counted, as when the wrapper was killed too; then SIGKILL is the only sign, and
+        // a task that accepts 137 has no code after such a kill.
+        None => matches!(result.exit_code, None | Some(137)),
     };
     let mut outcome = outcome_of(&runner.store, task, attempt, result, image)
         .await

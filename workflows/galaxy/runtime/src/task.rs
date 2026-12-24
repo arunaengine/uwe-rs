@@ -158,6 +158,7 @@ pub(crate) fn build(
         workdir: Some(WORKDIR.to_owned()),
         inputs,
         outputs: made.iter().map(|output| output.path.clone()).collect(),
+        success_codes: (1..=255).filter(|code| !fatal(tool, *code)).collect(),
         ..Task::default()
     };
     Ok(Planned { task, made })
@@ -186,29 +187,38 @@ fn suffixed<'a>(
         .map(|(_, files)| files)
 }
 
-/// Why an attempt failed, by the `<stdio>` exit code rules of the tool: without rules, any
-/// exit code but 0 fails, as Galaxy's `detect_errors="exit_code"` does. Then by its regex rules.
+/// Why an attempt failed, by the exit code rules of the tool, then by its regex rules.
 pub(crate) fn refused(tool: &Tool, outcome: &Outcome) -> Option<String> {
-    if outcome.error.is_some() {
+    if outcome.error.is_some() || outcome.exit_code < 0 {
         return Some(format!("tool {}: the task could not run", tool.id));
     }
     let code = outcome.exit_code;
+    match fatal(tool, code) {
+        true => Some(format!("tool {} failed with exit code {code}", tool.id)),
+        false => matched(tool, outcome),
+    }
+}
+
+/// Whether an exit code fails the tool, by its `<stdio>` rules, where Galaxy takes an unknown
+/// level as fatal. Without rules, or with `detect_errors`, any code but 0 fails.
+fn fatal(tool: &Tool, code: i32) -> bool {
     let rules = &tool.stdio.exit_codes;
-    let fatal = match rules.is_empty() {
-        true => code != 0,
+    let detects = !matches!(tool.detect_errors.as_deref(), None | Some("" | "default"));
+    match code != 0 && (rules.is_empty() || detects) {
+        true => true,
         false => rules.iter().any(|rule| {
             let value = |key: &str| {
                 (rule.iter())
                     .find(|(name, _)| name == key)
                     .map(|(_, value)| value.as_str())
             };
-            let level = value("level").unwrap_or("fatal");
-            level.starts_with("fatal") && value("range").is_some_and(|range| within(range, code))
+            let level = value("level").unwrap_or("fatal").to_ascii_lowercase();
+            let mild = ["log", "qc", "warning"]
+                .iter()
+                .any(|mild| level.contains(mild));
+            let range = value("range").or_else(|| value("value"));
+            !mild && range.is_some_and(|range| within(range, code))
         }),
-    };
-    match fatal {
-        true => Some(format!("tool {} failed with exit code {code}", tool.id)),
-        false => matched(tool, outcome),
     }
 }
 
@@ -350,6 +360,40 @@ mod tests {
         assert!(refused(&unknown, &outcome).is_some_and(|why| why.contains("not supported")));
         let lookahead = tool(r#"<regex match="(?=memory)"/>"#);
         assert!(refused(&lookahead, &outcome).is_some_and(|why| why.contains("not supported")));
+    }
+
+    #[test]
+    fn fatal_codes_fail() {
+        let rule = r#"range="2:" level="fatal""#;
+        // The rule of the tool, its `detect_errors`, and whether the codes 1 and 2 fail.
+        for (rule, detects, failed) in [
+            (rule, "exit_code", [true, true]),
+            (rule, "aggressive", [true, true]),
+            (rule, "default", [false, true]),
+            (r#"range="1:" level="warning""#, "default", [false, false]),
+            (r#"value="1" level="Fatal""#, "default", [true, false]),
+        ] {
+            let xml = format!(
+                "<tool id=\"t\"><stdio><exit_code {rule}/></stdio>\
+                 <command detect_errors=\"{detects}\">x</command></tool>"
+            );
+            let tool =
+                galaxy_parser::tool::parse(&xml, "t.xml", &mut |_| unreachable!()).expect("a tool");
+            let found = [1, 2].map(|exit_code| {
+                let outcome = Outcome {
+                    exit_code,
+                    ..Outcome::default()
+                };
+                refused(&tool, &outcome).is_some()
+            });
+            assert_eq!(found, failed, "{xml}");
+            // The code of a task that did not end by itself.
+            let unknown = Outcome {
+                exit_code: -1,
+                ..Outcome::default()
+            };
+            assert!(refused(&tool, &unknown).is_some(), "{xml}");
+        }
     }
 
     #[test]

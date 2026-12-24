@@ -475,6 +475,40 @@ fn keeps_block_files() {
     );
 }
 
+/// The scratch and output folders of a run may lie behind a link, like a linked home folder.
+#[test]
+fn delivers_behind_links() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir(folder.path().join("real")).unwrap();
+    let root = folder.path().join("home");
+    std::os::unix::fs::symlink("real", &root).unwrap();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(root.join("data/a.txt"), "one\n").unwrap();
+    let job = json!({"folder": {"class": "Directory", "location": "data"}});
+    std::fs::write(root.join("job.json"), job.to_string()).unwrap();
+    let inputs = json!([{"name": "folder", "type": "directory"}]);
+    let outputs = json!([{"name": "copies", "type": {"array": {"items": {"file": {}}}}}]);
+    let target = document(&root, &demos().join("directory-copy.cwl"), inputs, outputs);
+    let settings = Settings {
+        cwl: cwl_runtime::Options {
+            simulated: false,
+            print: false,
+            ..cwl_runtime::Options::default()
+        },
+        ..settings()
+    };
+    let launch = launch(&root, target, root.join("job.json"), false);
+    let mut driver = WirDriver::new(&launch, settings).unwrap();
+    let mut runner = Runner {
+        root: root.join("work"),
+    };
+    execute("copy", &mut driver, &mut runner)
+        .into_result()
+        .unwrap();
+    let delivered = std::fs::read_to_string(root.join("out/a.txt")).unwrap();
+    assert_eq!(delivered, "one\n");
+}
+
 /// Ends each task like a run of it: copies the files of its folder inputs and writes the files
 /// that it names.
 struct Runner {

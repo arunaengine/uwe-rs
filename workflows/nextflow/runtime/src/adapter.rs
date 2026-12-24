@@ -269,12 +269,8 @@ impl Adapter {
         else {
             return Ok(Prepared::Skipped);
         };
-        if let Some(files) = stored {
-            let outcome = TaskOutcome {
-                id,
-                files,
-                ..TaskOutcome::default()
-            };
+        if let Some(stored) = stored {
+            let outcome = TaskOutcome { id, ..stored };
             return self.finish(binding, flight, outcome).map(Prepared::Done);
         }
         let task = self.driver.tasks(vec![request])?.pop();

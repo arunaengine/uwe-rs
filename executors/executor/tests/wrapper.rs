@@ -160,6 +160,15 @@ fn expands_output_patterns() {
 }
 
 #[test]
+fn lists_double_stars() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let script = "mkdir -p a/b && touch a/b/c.fq\n";
+    assert_eq!(run(root.path(), &spec(&["a/**"]), script), 0);
+    let files = parse(&read(&root.path().join("control/manifest"))).expect("parses");
+    assert_eq!(paths(&files), ["a", "a/b", "a/b/c.fq"]);
+}
+
+#[test]
 fn exports_symlink_content() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("target");

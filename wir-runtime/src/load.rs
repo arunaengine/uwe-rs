@@ -78,7 +78,7 @@ fn contents(value: &mut Value, access: &Access) -> Result<(), String> {
 }
 
 /// The value with each `location` changed by `change`.
-fn located(value: Json, change: &dyn Fn(&str) -> Option<String>) -> Json {
+pub(crate) fn located(value: Json, change: &dyn Fn(&str) -> Option<String>) -> Json {
     match value {
         Json::Array(items) => Json::Array(
             items

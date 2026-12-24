@@ -9,6 +9,11 @@ use nextflow_evaluator::interpreter::{
 };
 use nextflow_evaluator::value::{PathValue, Value};
 
+use crate::process::{TaskOutcome, names_hidden, output_matches, output_type};
+
+/// The start of the name of a folder that holds a copy into the store until it is complete.
+const STORING: &str = ".storing-";
+
 pub(crate) fn directory(directives: &[TaskDirective], host: &mut dyn Host) -> Option<PathValue> {
     let value = directives
         .iter()
@@ -26,7 +31,7 @@ pub(crate) fn files(
     outputs: &[RenderedOutput],
     directory: &PathValue,
     host: &mut dyn Host,
-) -> Result<Option<Vec<(String, PathValue)>>, Error> {
+) -> Result<Option<TaskOutcome>, Error> {
     if outputs
         .iter()
         .flat_map(|output| &output.parts)
@@ -42,25 +47,38 @@ pub(crate) fn files(
     {
         return Ok(None);
     }
-    let mut files = Vec::new();
+    let mut stored = TaskOutcome::default();
     for part in outputs.iter().flat_map(|output| &output.parts) {
         match part {
             RenderedPart::Value(_) => {}
-            RenderedPart::Path { patterns, .. } => {
+            RenderedPart::Path { patterns, options } => {
                 for pattern in patterns {
-                    let options = GlobOptions {
-                        file_type: FileType::Any,
-                        ..GlobOptions::default()
+                    let mut listed = |file_type| {
+                        let options = GlobOptions {
+                            file_type,
+                            hidden: Some(names_hidden(pattern, options)),
+                            ..GlobOptions::default()
+                        };
+                        glob::glob(host, &directory.resolve(pattern).uri(), &options)
                     };
-                    for path in glob::glob(host, &directory.resolve(pattern).uri(), &options)? {
-                        let name = path
-                            .path
+                    let named = |path: &PathValue| {
+                        path.path
                             .strip_prefix(&format!("{}/", directory.path.trim_end_matches('/')))
                             .unwrap_or(&path.path)
-                            .to_owned();
-                        if !files.iter().any(|(known, _)| known == &name) {
-                            files.push((name, path));
+                            .to_owned()
+                    };
+                    let kind = output_type(pattern, options);
+                    for path in listed(kind)? {
+                        let name = named(&path);
+                        let known = stored.files.iter().any(|(known, _)| known == &name);
+                        let ready = !name.split('/').any(|part| part.starts_with(STORING));
+                        if !known && ready && output_matches(pattern, options, &name) {
+                            stored.files.push((name, path));
                         }
+                    }
+                    if kind != FileType::File {
+                        let folders = listed(FileType::Directory)?;
+                        stored.folders.extend(folders.iter().map(named));
                     }
                 }
             }
@@ -72,7 +90,7 @@ pub(crate) fn files(
             }
         }
     }
-    Ok(Some(files))
+    Ok(Some(stored))
 }
 
 pub(crate) fn save(
@@ -112,7 +130,7 @@ fn copy(source: &PathValue, target: &PathValue, host: &mut dyn Host) -> Result<(
     let parent = path.parent().unwrap_or(std::path::Path::new("/"));
     std::fs::create_dir_all(parent).map_err(failed)?;
     let ready = tempfile::Builder::new()
-        .prefix(".storing-")
+        .prefix(STORING)
         .tempdir_in(parent)
         .map_err(failed)?;
     let staged = ready.path().join("content");
@@ -267,7 +285,10 @@ mod tests {
             hidden: false,
         }];
         assert_eq!(
-            files(&outputs, &directory, &mut host).unwrap().unwrap()[0]
+            files(&outputs, &directory, &mut host)
+                .unwrap()
+                .unwrap()
+                .files[0]
                 .1
                 .uri(),
             "s3://bucket/stored/result.txt"

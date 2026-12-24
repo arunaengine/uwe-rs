@@ -94,10 +94,18 @@ impl Executor for Writer {
                 let location = self
                     .folder
                     .join(format!("{}-{}-{name}", task.id, attempt.number));
-                std::fs::write(&location, task.command.join(" ")).unwrap();
+                let directory = output.ends_with("tree");
+                match directory {
+                    true => {
+                        std::fs::create_dir_all(&location).unwrap();
+                        std::fs::write(location.join("made.txt"), "new").unwrap();
+                    }
+                    false => std::fs::write(&location, task.command.join(" ")).unwrap(),
+                }
                 OutputFile {
                     path: output.trim_start_matches('/').to_owned(),
                     location: location.to_string_lossy().into_owned(),
+                    directory,
                     ..OutputFile::default()
                 }
             })
@@ -484,4 +492,42 @@ fn targets_inherit_recoveries() {
     one.0.as_ref().unwrap();
     assert_eq!(one.1, ["runs.b", "runs.bad"]);
     assert_eq!(other, one);
+}
+
+/// Artifacts that go to folders which exist: a folder merges, and a file replaces no folder.
+#[test]
+fn keeps_existing_files() {
+    let mut problems = Vec::new();
+    for (path, merges) in [("/tmp/tree", true), ("/tmp/note", false)] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let file = root.join("workflow.yaml");
+        let text = format!(
+            "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: one}}\nspec:\n  \
+             entrypoint: make\n  templates:\n  - name: make\n    \
+             container: {{image: alpine:3.20, command: [make]}}\n    \
+             outputs: {{artifacts: [{{name: out, path: {path}, archive: {{none: {{}}}}}}]}}\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        let places = ["native", "wir"].map(|way| root.join(way).join("one/out"));
+        for place in &places {
+            std::fs::create_dir_all(place).unwrap();
+            std::fs::write(place.join("notes.txt"), "mine").unwrap();
+        }
+        let (native, compiled) = both(root, &file, &[], Writer::new);
+        let wanted: &[&str] = match merges {
+            true => &["made.txt", "notes.txt"],
+            false => &["notes.txt"],
+        };
+        for (place, (ended, _)) in places.iter().zip([native, compiled]) {
+            let found = files(place);
+            if found != wanted || ended.is_ok() != merges {
+                problems.push(format!(
+                    "{path} at {}: {found:?}, {ended:?}",
+                    place.display()
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }

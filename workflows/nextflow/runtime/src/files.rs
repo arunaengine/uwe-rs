@@ -30,7 +30,7 @@ pub(crate) struct CollectFile {
     /// The initial content of every file.
     pub seed: Option<String>,
     /// The entries of each file, by file name in first-seen order.
-    pub files: IndexMap<String, Vec<(Value, String)>>,
+    pub files: IndexMap<String, Vec<(Value, Vec<u8>)>>,
 }
 
 impl Behaviour for CollectFile {
@@ -67,11 +67,8 @@ impl Behaviour for CollectFile {
             };
             for item in items {
                 let text = match &item {
-                    Value::Path(path) => {
-                        let bytes = context.interpreter.host().read(path)?;
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    }
-                    Value::String(text) | Value::GString(text) => text.to_string(),
+                    Value::Path(path) => context.interpreter.host().read(path)?,
+                    Value::String(text) | Value::GString(text) => text.as_bytes().to_vec(),
                     other => {
                         let message = format!(
                             "Not a valid file collector argument [{}]: {other}",
@@ -99,7 +96,7 @@ impl CollectFile {
         let mut files: Vec<_> = std::mem::take(&mut self.files).into_iter().collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, entries) in files {
-            let mut texts: IndexMap<Key, VecDeque<String>> = IndexMap::new();
+            let mut texts: IndexMap<Key, VecDeque<Vec<u8>>> = IndexMap::new();
             let values = entries
                 .into_iter()
                 .map(|(value, text)| {
@@ -115,9 +112,9 @@ impl CollectFile {
                 .collect();
             // Like Nextflow, `newLine` ends the seed and every entry with a new line, even
             // when they end with one already.
-            let mut content = self.seed.clone().unwrap_or_default();
+            let mut content = self.seed.clone().unwrap_or_default().into_bytes();
             if self.new_line && !content.is_empty() {
-                content.push('\n');
+                content.push(b'\n');
             }
             for (index, entry) in entries.iter().enumerate() {
                 let skip = if self.keep_header && index == 0 {
@@ -125,17 +122,15 @@ impl CollectFile {
                 } else {
                     self.skip
                 };
-                let mut lines = entry.split_inclusive('\n').skip(skip).collect::<String>();
-                if self.new_line {
-                    lines.push('\n');
+                for line in entry.split_inclusive(|byte| *byte == b'\n').skip(skip) {
+                    content.extend_from_slice(line);
                 }
-                content.push_str(&lines);
+                if self.new_line {
+                    content.push(b'\n');
+                }
             }
             let path = self.directory.resolve(&name);
-            context
-                .interpreter
-                .host()
-                .write(&path, content.as_bytes())?;
+            context.interpreter.host().write(&path, &content)?;
             context.emit(self.output, Value::Path(Rc::new(path)));
         }
         context.close(self.output);

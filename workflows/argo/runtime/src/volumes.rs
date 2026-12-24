@@ -2,12 +2,15 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::cell::{LazyCell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use argo_parser::model::Template;
 use argo_parser::{Node, Value as Yaml};
+use workflow_graph::simulator::digest;
 use workflow_graph::{Input, OutputFile, Task};
 
 use crate::archives::resolved;
@@ -354,6 +357,9 @@ impl Run {
                             ..Default::default()
                         });
                     }
+                    if let Some(host) = host_folder.filter(|_| !self.options.assume_inputs) {
+                        self.note_private(&host, start.as_deref());
+                    }
                     for (relative, location) in files.into_iter().filter(|_| !whole) {
                         if file && relative == sub_path {
                             task.inputs.push(Input {
@@ -527,6 +533,31 @@ impl Run {
         Ok(folder)
     }
 
+    /// Notes which files of a host path not everybody may read, with the folders above them in
+    /// the path counted in. A task got them as they are in `start`, or as they are there.
+    fn note_private(&mut self, host: &Path, start: Option<&Path>) {
+        let mut files = Vec::new();
+        if walk(host, host, &mut files).is_err() {
+            files.push((String::new(), host.to_owned()));
+        }
+        for (inside, file) in files {
+            let ways = (file.ancestors()).take(Path::new(&inside).components().count().max(1));
+            let open = (ways.filter_map(|way| way.metadata().ok())).fold(0o777, |open, found| {
+                let bits = found.mode() >> if found.is_dir() { 0 } else { 2 };
+                open & (0o700 | 7 * (bits & 0o011))
+            });
+            let Ok(found) = file.metadata() else { continue };
+            if open != 0o777 && found.is_file() && found.len() > 0 {
+                let content = start.map_or(file.clone(), |start| start.join(&inside));
+                let key = (found.len(), file, found.modified().ok());
+                // A copy that a task got stays as it is; the file on the host may change.
+                if start.is_some() || !self.private.contains_key(&key) {
+                    (self.private).insert(key, (content, OnceCell::new(), open));
+                }
+            }
+        }
+    }
+
     /// Takes the files that the tasks of a node wrote into their volumes. In a real run, the
     /// files written into a host path go back to that path on this machine; a simulated run never
     /// writes there.
@@ -639,15 +670,7 @@ impl Run {
                     })
                     .chain((folders.iter()).map(|link| (location.join(link), selected.join(link))))
                     .collect();
-                // A new file with the content of a private one, like a renamed one, is private too.
-                let mut private: Vec<(u32, PathBuf)> = (mount.given.iter())
-                    .map(|relative| host.join(relative))
-                    .filter_map(|known| Some((known.symlink_metadata().ok()?, known)))
-                    .filter(|(found, _)| found.len() > 0 && found.mode() & 0o044 != 0o044)
-                    .map(|(found, known)| (found.mode() & 0o077, known))
-                    .collect();
-                private.sort();
-                write_back(&changed, selected, &private)?;
+                write_back(&changed, selected, &self.private)?;
             }
             if !self.options.assume_inputs {
                 for relative in &mount.given {
@@ -730,7 +753,7 @@ impl Run {
 fn write_back(
     files: &[(PathBuf, PathBuf)],
     root: &Path,
-    private: &[(u32, PathBuf)],
+    private: &Privates,
 ) -> std::result::Result<(), String> {
     let failed = |target: &Path, error: std::io::Error| {
         format!(
@@ -743,11 +766,9 @@ fn write_back(
     for (index, (file, target)) in files.iter().enumerate() {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let copy = target.with_file_name(format!(".{name}.uwe-{}-{index}", std::process::id()));
-        let model = (private.iter().map(|(_, known)| known))
-            .find(|known| !target.exists() && same(file, known))
-            .unwrap_or(target);
-        result = confined(root, target.parent().unwrap_or(root))
-            .and_then(|()| stage_copy(file, &copy, model).map_err(|error| failed(target, error)));
+        result = confined(root, target.parent().unwrap_or(root)).and_then(|()| {
+            stage_copy(file, &copy, target, private).map_err(|error| failed(target, error))
+        });
         if result.is_err() {
             discard(&copy);
             break;
@@ -778,8 +799,9 @@ fn discard(path: &Path) {
 }
 
 /// Copies a file, a folder or a link to `copy`. The file keeps the mode of the one at `target`,
-/// also as a program when the task made it one; a new file stays writable.
-fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
+/// also as a program when the task made it one; a new file stays writable. What a private file
+/// holds stays private.
+fn stage_copy(file: &Path, copy: &Path, target: &Path, private: &Privates) -> std::io::Result<()> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -791,7 +813,12 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
         std::fs::create_dir(copy)?;
         for entry in std::fs::read_dir(file)? {
             let name = entry?.file_name();
-            stage_copy(&file.join(&name), &copy.join(&name), &target.join(&name))?;
+            stage_copy(
+                &file.join(&name),
+                &copy.join(&name),
+                &target.join(&name),
+                private,
+            )?;
         }
         return Ok(());
     }
@@ -808,6 +835,11 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
         Some(mode) => mode,
         None => made | 0o200,
     };
+    let own = LazyCell::new(|| digest(file).ok());
+    let mode = (private.iter())
+        .filter(|((size, ..), _)| *size == metadata.len())
+        .filter(|(_, (start, known, _))| *known.get_or_init(|| digest(start).ok()) == *own)
+        .fold(mode, |mode, (_, (.., open))| mode & open);
     std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode))
 }
 
@@ -924,6 +956,11 @@ fn walk(root: &Path, directory: &Path, files: &mut Vec<(String, PathBuf)>) -> st
     }
     Ok(())
 }
+
+/// Private files by size, path and last change: where their content is, its digest once one was
+/// needed, and the rights that it may have under another name.
+pub(crate) type Privates =
+    BTreeMap<(u64, PathBuf, Option<SystemTime>), (PathBuf, OnceCell<Option<String>>, u32)>;
 
 /// A map from the key of a volume to its files, by path in the volume.
 pub(crate) type Volumes = BTreeMap<String, BTreeMap<String, PathBuf>>;

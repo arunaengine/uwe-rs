@@ -24,7 +24,7 @@ use crate::start::{Given, Joined, joined_spec, workflow_name, workflow_parameter
 use crate::tags::Variables;
 use crate::validate::{Base, Check, Supplied};
 use crate::value::Value;
-use crate::volumes::Volumes;
+use crate::volumes::{Privates, Volumes};
 
 /// Templates may call templates this many levels deep; deeper recursion is taken as endless.
 pub(crate) const MAX_DEPTH: usize = 100;
@@ -187,6 +187,8 @@ pub(crate) struct Run {
     pub store: HashMap<String, PathBuf>,
     /// The files of the volumes that tasks mount, by volume.
     pub volumes: Volumes,
+    /// The files of host paths that tasks got and that not everybody may read.
+    pub private: Privates,
     /// The claims that the run made, from `volumeClaimTemplates` or resource templates.
     pub claims: BTreeSet<String>,
     pub first_failure: Option<String>,
@@ -390,6 +392,7 @@ impl Run {
             deliveries: Vec::new(),
             store: HashMap::new(),
             volumes: Volumes::new(),
+            private: Privates::new(),
             claims: BTreeSet::new(),
             first_failure: None,
             root: None,

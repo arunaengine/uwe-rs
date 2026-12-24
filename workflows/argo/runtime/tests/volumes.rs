@@ -537,6 +537,61 @@ fn keeps_renamed_private() {
     }
 }
 
+/// The content of a private file stays private on every way to another name.
+#[test]
+fn keeps_content_private() {
+    let both = format!("{DATA}, {{name: out, mountPath: /out}}");
+    let through = format!("{both}, {{name: claim, mountPath: /claim}}");
+    let reading = both.replace("/data", "/data, readOnly: true");
+    let below = both.replace("/data", "/data, subPath: closed");
+    let twice = format!("{DATA}, {{name: data, mountPath: /second, readOnly: true}}");
+    let cases: &[(&str, &[&str], &str, u32)] = &[
+        (DATA, &["mv -f secret public"], "in/public", 0o600),
+        (DATA, &["ln -sfn hold current"], "in/current/key", 0o600),
+        (DATA, &["mv closed open"], "in/open/deep/a", 0o600),
+        (DATA, &["cp shared copy"], "in/copy", 0o640),
+        (DATA, &["ln -s secret alias"], "in/alias", 0o600),
+        (
+            DATA,
+            &["echo more >> secret", "&mv secret moved"],
+            "in/moved",
+            0o600,
+        ),
+        (&both, &["cp secret ../out/s"], "out/s", 0o600),
+        (&reading, &["cp -r closed ../out/c"], "out/c/deep/a", 0o600),
+        (&below, &["cp deep/a ../out/a"], "out/a", 0o644),
+        (
+            &through,
+            &["mv secret ../claim/s", "cp ../claim/s ../out/s"],
+            "out/s",
+            0o600,
+        ),
+        (&both, &["cp public ../out/p"], "out/p", 0o644),
+        (
+            &twice,
+            &["echo more >> secret", "&mv secret moved"],
+            "in/moved",
+            0o600,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (mounts, scripts, file, mode) in cases {
+        let folder = tempfile::tempdir().unwrap();
+        let host = folder.path().join("in");
+        shell(
+            folder.path(),
+            "mkdir -p out in/hold in/closed/deep in/v2; cd in; ln -s v2 current; echo s > secret; echo k > hold/key; echo c > closed/deep/a; echo g > shared; echo p > public; chmod 600 secret hold/key; chmod 640 shared; chmod 700 closed",
+        );
+        run_steps(&host, mounts, scripts, ":");
+        let found = std::fs::metadata(folder.path().join(file)).unwrap();
+        let found = found.permissions().mode() & 0o777;
+        if found != *mode {
+            wrong.push(format!("{scripts:?}: {found:o} instead of {mode:o}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Of two tasks that change one file at the same time the last one wins, and uwe says so.
 #[test]
 fn names_lost_changes() {

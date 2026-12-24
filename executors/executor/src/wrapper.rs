@@ -306,25 +306,53 @@ memory_watch() {
 "#;
 
 /// Adds each file and directory that a pattern matches to the manifest, as `file <path>` or
-/// `directory <path>`, without a process per file.
+/// `directory <path>`, without a process per file. A task whose output cannot be copied fails
+/// with 74, `EX_IOERR`, as what is missing in the copy would count as removed by the task.
 pub(crate) const COLLECT: &str = r#"if [ -n "${BASH_VERSION:-}" ]; then
     shopt -s globstar nullglob dotglob
 fi
+# Copies the folder $1 into $2. A link to nothing fails `cp`, so then each entry goes alone, and
+# only what is no link has to arrive.
+merge() {
+    local entry
+    # A folder that holds its own copy has no end.
+    case $2 in "$1"/*) return 1 ;; esac
+    mkdir -p "$2" && cp -RLf $keep "$1/." "$2" 2> /dev/null && return
+    [ -r "$1" ] && [ -x "$1" ] || return 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if [ -L "$entry" ] || { [ ! -f "$entry" ] && [ ! -d "$entry" ]; }; then
+            cp -RLf $keep "$entry" "$2/" 2> /dev/null
+        elif [ -d "$entry" ]; then
+            merge "$entry" "$2/${entry##*/}" || return 1
+        else
+            cp -f $keep "$entry" "$2/" 2> /dev/null || cp -f "$entry" "$2/" ||
+                cmp -s "$entry" "$2/${entry##*/}" || return 1
+        fi
+    done
+    return 0
+}
 collect() {
     local IFS='
-' match
+' match place keep
     for match in $1; do
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
         match=${match%/}
         case $match in
-            /*) [ -e "$control/root$match" ] || {
-                    mkdir -p "$control/root${match%/*}" && cp -RLp "$match" "$control/root$match"
-                } ;;
-            *) [ -z "$outbox" ] || [ -e "$outbox/$match" ] || {
-                    mkdir -p "$outbox/$(dirname "$match")" && cp -RL "$match" "$outbox/$match"
-                } ;;
+            /*) place=$control/root$match keep=-p ;;
+            *) place=${outbox:+$outbox/$match} keep= ;;
         esac
+        if [ -z "$place" ] || { [ ! -d "$match" ] && [ -e "$place" ]; }; then
+            :
+        elif [ -d "$match" ]; then
+            merge "$match" "$place"
+        else
+            mkdir -p "${place%/*}" && cp -RL $keep "$match" "$place" || [ ! -f "$match" ]
+        fi || {
+            echo "uwe: cannot copy the output $match" >> "$control/stderr"
+            status=74
+            echo "$status" > "$control/exit"
+        }
         if [ -d "$match" ]; then
             printf 'directory %s\n' "$match" >> "$control/manifest"
         elif [ -f "$match" ]; then

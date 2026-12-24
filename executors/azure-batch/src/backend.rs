@@ -226,7 +226,7 @@ impl AzureBackend {
         let discovery = executor::helper::Discovery::of(spec, job.staging);
         let extra = [("control/wrapper.sh", script)];
         let planned = (self.stage)
-            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery)
+            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery, true)
             .await?;
         *staged = Some((planned.prefix.clone(), planned.plan.clone()));
         let mut downloads = vec![Download {

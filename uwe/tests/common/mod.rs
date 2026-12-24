@@ -113,6 +113,49 @@ pub fn without_display(output: &str) -> String {
     kept.iter().map(|line| format!("{line}\n")).collect()
 }
 
+/// A wir document whose task shows a note and the File `text` from the work folder that it
+/// names, `place` below `folder`, as compiled CWL tools name theirs.
+pub fn named_folder(folder: &std::path::Path) -> String {
+    let folder = folder.display();
+    let digest = "0123456789abcdef".repeat(4);
+    format!(
+        r#"wir_version: "0.1"
+sources: []
+entry: main
+graphs:
+  - name: main
+    inputs: [{{name: text, type: {{file: {{}}}}}}]
+    outputs: [{{name: shown, type: {{file: {{}}}}}}]
+    ops:
+      - path: show
+        kind:
+          task:
+            image: ubuntu@sha256:{digest}
+            network: true
+            workdir: {folder}/place
+            files: [{{path: note.txt, value: "noted\n"}}]
+            command: [cat, note.txt, {{input: text}}]
+            captures: [{{output: shown, from: stdout}}]
+        inputs: [{{name: text, type: {{file: {{}}}}}}]
+        outputs: [{{name: shown, type: {{file: {{}}}}}}]
+    edges:
+      - {{from: {{port: text}}, to: {{op: show, port: text}}}}
+      - {{from: {{op: show, port: shown}}, to: {{port: shown}}}}
+"#
+    )
+}
+
+/// The text of the output file `name` that a run printed among its outputs.
+pub fn printed_file(output: &str, name: &str) -> String {
+    let printed = (output.split_once("{\n"))
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map(|(outputs, _)| format!("{{{outputs}}}"))
+        .unwrap_or_else(|| panic!("printed outputs: {output}"));
+    let outputs: serde_json::Value = serde_json::from_str(&printed).expect("JSON");
+    let place = outputs[name]["location"].as_str().expect("a file");
+    std::fs::read_to_string(place).expect("reads an output")
+}
+
 /// The workflow of a compiled document as one native op that runs it with the driver of its
 /// language, the native baseline of a compiled run. The entry graph keeps its ports.
 pub fn native_document(

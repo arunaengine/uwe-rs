@@ -50,6 +50,10 @@ pub struct Plan {
     /// than the helper.
     #[serde(default)]
     pub open: bool,
+    /// The work folder of a task that names one, for a helper in the container of the task,
+    /// where nothing is mounted: what goes to `work/` goes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<Discovery>,
     /// The multipart uploads for output files above `threshold`, one for each such file.
@@ -148,11 +152,11 @@ pub fn stage_in(folder: &Path, plan: &Plan) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let client = client(Some(IDLE))?;
     for directory in &plan.directories {
-        let path = inside(folder, directory)?;
+        let path = placed(folder, plan, directory)?;
         make_folders(folder, &path, plan.open)?;
     }
     for input in &plan.inputs {
-        let path = inside(folder, &input.path)?;
+        let path = placed(folder, plan, &input.path)?;
         make_folders(folder, path.parent().expect("a parent"), plan.open)?;
         retried(|| download(&client, input, &path, plan.open))
             .map_err(|error| format!("cannot download {}: {error}", input.path))?;
@@ -462,14 +466,26 @@ fn inside(folder: &Path, relative: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Where stage-in puts `relative`: in `folder`, or in the work folder that the task names.
+fn placed(folder: &Path, plan: &Plan, relative: &str) -> Result<PathBuf, String> {
+    let path = inside(folder, relative)?;
+    Ok(
+        match (&plan.work, path.strip_prefix(folder.join(crate::WORK))) {
+            (Some(work), Ok(rest)) => Path::new(work).join(rest),
+            _ => path,
+        },
+    )
+}
+
 /// Makes the folders from `folder` down to `path`, refusing links and files on the way.
+/// Outside `folder` are the places of the container, where links of its image count.
 fn make_folders(folder: &Path, path: &Path, open: bool) -> Result<(), String> {
+    let Ok(inner) = path.strip_prefix(folder) else {
+        return std::fs::create_dir_all(path)
+            .map_err(|error| format!("cannot make {} in the container: {error}", path.display()));
+    };
     let mut current = folder.to_owned();
-    for part in path
-        .strip_prefix(folder)
-        .expect("a path in the folder")
-        .components()
-    {
+    for part in inner.components() {
         current.push(part);
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() => {}

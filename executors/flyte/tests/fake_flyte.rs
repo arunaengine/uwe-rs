@@ -146,7 +146,8 @@ async fn runs_flyte_tasks() {
         }],
         ..Staging::default()
     };
-    let upper = spec("tr a-z A-Z < in.txt > out.txt");
+    let mut upper = spec("tr a-z A-Z < in.txt > out.txt");
+    upper.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let finished = run(&backend, "run-UPPER-1-1", &upper, &staging)
         .await
         .expect("the run ends");

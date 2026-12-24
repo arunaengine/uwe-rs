@@ -182,3 +182,50 @@ fn stages_wdl_inputs() {
     assert_eq!(read("linked"), "hello\n");
     assert_eq!(outputs["shown"], "hello\ntwo");
 }
+
+/// A CWL tool that names its output folder, takes a note there and names its output in JSON.
+const NAMED: &str = r#"cwlVersion: v1.2
+class: CommandLineTool
+requirements:
+  DockerRequirement:
+    dockerPull: ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    dockerOutputDirectory: FOLDER/place
+  NetworkAccess: {networkAccess: true}
+  InitialWorkDirRequirement:
+    listing: [{entryname: note.txt, entry: noted}]
+baseCommand: [sh, -c]
+arguments:
+  - |
+    cat note.txt > made.txt
+    echo '{"shown": {"class": "File", "path": "made.txt"}}' > cwl.output.json
+inputs: []
+outputs: {shown: File}
+"#;
+
+/// A task that names its work folder finds its inputs there, and its outputs come back.
+#[test]
+fn stages_named_folders() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let root = folder.path();
+    let fake = FakeBatch::start(&root.join("fake"));
+    std::fs::write(root.join("input.txt"), "hello\n").expect("writes the input");
+    std::fs::write(root.join("a.wir.yaml"), common::named_folder(root)).expect("writes wir");
+    let options = [
+        "-executor",
+        "aws-batch",
+        "a.wir.yaml",
+        "--text",
+        "input.txt",
+    ];
+    let (code, output) = launch(root, &fake, &options);
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(common::printed_file(&output, "shown"), "noted\nhello\n");
+    std::fs::remove_dir_all(root.join("place")).expect("a new container");
+    let tool = NAMED.replace("FOLDER", &root.to_string_lossy());
+    std::fs::write(root.join("a.cwl"), tool).expect("writes the tool");
+    let options = ["-executor", "aws-batch", "-output-dir", "out", "a.cwl"];
+    let (code, output) = launch(root, &fake, &options);
+    assert_eq!(code, 0, "{output}");
+    let made = std::fs::read_to_string(root.join("out/made.txt"));
+    assert_eq!(made.expect("the output"), "noted");
+}

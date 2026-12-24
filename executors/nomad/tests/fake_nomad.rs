@@ -304,7 +304,8 @@ async fn runs_staged_jobs() {
         }],
         ..Staging::default()
     };
-    let spec = spec("tr a-z A-Z < in.txt > out.txt");
+    let mut spec = spec("tr a-z A-Z < in.txt > out.txt");
+    spec.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let finished = run(
         &backend,
         "run-UPPER-1-1",

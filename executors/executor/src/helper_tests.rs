@@ -57,6 +57,39 @@ fn places_checked_inputs() {
     assert_eq!(metadata.permissions().mode() & 0o777, 0o666);
 }
 
+/// In the container of a task that names its work folder, the inputs go there, also through a
+/// link of the image, and the wrapper stays in the folder of the attempt.
+#[test]
+fn fills_named_folder() {
+    let store = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    std::fs::create_dir(image.path().join("run")).unwrap();
+    std::os::unix::fs::symlink("run", image.path().join("link")).unwrap();
+    let work = image.path().join("link/task");
+    let plan = Plan {
+        inputs: vec![
+            input(store.path(), "work/inputs/in.txt", b"input", false),
+            input(store.path(), "control/wrapper.sh", b"wrapper", false),
+        ],
+        directories: vec!["work".into(), "work/empty".into()],
+        work: Some(work.to_string_lossy().into_owned()),
+        ..Plan::default()
+    };
+    stage_in(folder.path(), &plan).unwrap();
+    let placed = std::fs::read(image.path().join("run/task/inputs/in.txt"));
+    assert_eq!(placed.unwrap(), b"input");
+    assert!(work.join("empty").is_dir());
+    assert!(folder.path().join("control/wrapper.sh").is_file());
+    assert!(!folder.path().join("work").exists());
+    let blocked = Plan {
+        work: Some("/dev/null/task".into()),
+        ..plan
+    };
+    let error = stage_in(folder.path(), &blocked).unwrap_err();
+    assert!(error.contains("cannot make /dev/null/task"), "{error}");
+}
+
 #[test]
 fn refuses_unsafe_inputs() {
     let store = tempfile::tempdir().unwrap();

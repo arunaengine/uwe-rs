@@ -209,7 +209,7 @@ impl GoogleBackend {
         let discovery = executor::helper::Discovery::of(spec, job.staging);
         let extra = [("control/wrapper.sh", script)];
         let planned = (self.stage)
-            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery)
+            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery, true)
             .await?;
         *staged = Some((planned.prefix.clone(), planned.plan.clone()));
         // A downloaded helper lies next to the folder of the attempt, which both runnables see.

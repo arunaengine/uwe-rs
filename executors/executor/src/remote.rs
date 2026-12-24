@@ -90,11 +90,13 @@ impl RemoteStage {
             records,
             open,
             Discovery::of(job.spec, job.staging),
+            false,
         )
         .await
     }
 
-    /// Keeps discovery metadata independent of reference inputs omitted from the upload.
+    /// Keeps discovery metadata independent of reference inputs omitted from the upload. A
+    /// helper `within` the container of the task uses the work folder that the task names.
     #[expect(
         clippy::too_many_arguments,
         reason = "Discovery retains original input aliases when the upload job omits references."
@@ -107,13 +109,19 @@ impl RemoteStage {
         files: &[(&str, &Path)],
         records: &[&str],
         open: bool,
-        discovery: Option<Discovery>,
+        mut discovery: Option<Discovery>,
+        within: bool,
     ) -> Result<Planned, ExecutorError> {
         let prefix = crate::capture::attempt_prefix(job)?;
         let layout = self.upload(job, root, extra, files).await?;
+        let work = job.spec.workdir.clone().filter(|_| within);
+        if let Some(discovery) = &mut discovery {
+            discovery.work = work.clone();
+        }
         let mut plan = Plan {
             directories: layout.directories,
             open,
+            work,
             discovery,
             ..Plan::default()
         };

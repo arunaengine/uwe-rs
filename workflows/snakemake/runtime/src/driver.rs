@@ -1769,11 +1769,18 @@ impl Session {
     }
 
     /// Whether a job updates a file in the shared directory that another job still has to
-    /// read as it was before, which Snakemake runs first (`handle_update_flags`).
+    /// read as it was before, which Snakemake runs first (`handle_update_flags`), or would
+    /// remove a file that a running job reads, when a checkpoint made it run again.
     fn updates_read(&self, job: usize) -> bool {
         let Some(planner) = self.planner.as_ref().filter(|_| self.shared) else {
             return false;
         };
+        let running = |reader: &usize| {
+            (self.tasks.get(reader)).is_some_and(|task| self.placed.contains_key(task))
+        };
+        if (self.dependents.get(&job)).is_some_and(|readers| readers.iter().any(running)) {
+            return true;
+        }
         let updated: Vec<&str> = (planner.jobs[job].output.values.iter())
             .filter(|value| value.tag("update").is_some())
             .filter_map(Value::as_str)

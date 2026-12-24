@@ -1478,3 +1478,35 @@ rule two:
     end(driver.as_mut(), &mut tasks, "two", "two");
     assert!(!work.join("x.bam").exists(), "no job reads it anymore");
 }
+
+/// A checkpoint asks for a removed second output of an up to date job while another job reads
+/// the first one: the job runs again only after its reader, since it removes its outputs.
+#[test]
+fn spares_running_readers() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "read.txt", "agg.txt"
+rule make:
+    input: "raw.txt"
+    output: "data.txt", temp("side.txt")
+    shell: "unused"
+rule read:
+    input: "data.txt"
+    output: "read.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    let folder = folder();
+    let work = folder.path().join("work");
+    aged(&work, "raw.txt", "raw", 2);
+    aged(&work, "data.txt", "data", 1);
+    let mut driver = shared_driver(folder.path(), &snakefile);
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(steps(&tasks), ["pick", "read"]);
+    end(driver.as_mut(), &mut tasks, "pick", "side.txt");
+    assert_eq!(steps(&tasks), ["read"]);
+    assert!(work.join("data.txt").exists(), "a running job reads it");
+    end(driver.as_mut(), &mut tasks, "read", "read");
+    assert_eq!(steps(&tasks), ["make"]);
+}

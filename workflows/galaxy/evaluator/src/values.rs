@@ -184,6 +184,13 @@ fn leaf(
         ParamKind::Data | ParamKind::Collection => {
             let several = param.multiple || param.kind == ParamKind::Collection;
             let files = job.datasets.get(path);
+            if let Some(files) = files.filter(|files| !several && files.len() > 1) {
+                return Err(Error::Input(format!(
+                    "the input {path} takes one file but gets {}; running a tool once for each \
+                     file of a collection is not supported yet",
+                    files.len()
+                )));
+            }
             let one = |file: Option<&DataFile>| {
                 Value::native(Dataset {
                     file: file.cloned(),

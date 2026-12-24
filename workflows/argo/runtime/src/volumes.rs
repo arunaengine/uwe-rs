@@ -638,7 +638,7 @@ fn write_back(files: &[(PathBuf, PathBuf)], root: &Path) -> std::result::Result<
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let copy = target.with_file_name(format!(".{name}.uwe-{}-{index}", std::process::id()));
         result = confined(root, target.parent().unwrap_or(root))
-            .and_then(|()| stage_copy(file, &copy).map_err(|error| failed(target, error)));
+            .and_then(|()| stage_copy(file, &copy, target).map_err(|error| failed(target, error)));
         if result.is_err() {
             discard(&copy);
             break;
@@ -668,8 +668,9 @@ fn discard(path: &Path) {
     let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir_all(path));
 }
 
-/// Copies a file, a folder or a link to `copy`; a copied file stays writable for the next write back.
-fn stage_copy(file: &Path, copy: &Path) -> std::io::Result<()> {
+/// Copies a file, a folder or a link to `copy`. The file keeps the mode of the one at `target`,
+/// also as a program when the task made it one; a new file stays writable.
+fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -681,7 +682,15 @@ fn stage_copy(file: &Path, copy: &Path) -> std::io::Result<()> {
         return crate::archives::copy_tree(file, copy);
     }
     std::fs::copy(file, copy)?;
-    let mode = metadata.permissions().mode() | 0o200;
+    let made = metadata.permissions().mode();
+    let old = std::fs::symlink_metadata(target)
+        .ok()
+        .filter(|known| known.is_file());
+    let mode = match old.map(|known| known.permissions().mode()) {
+        Some(mode) if made & 0o100 != 0 => mode | (mode & 0o444) >> 2,
+        Some(mode) => mode,
+        None => made | 0o200,
+    };
     std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode))
 }
 

@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
 
 use argo_runtime::library::{Library, load_file};
@@ -308,4 +309,26 @@ fn moves_folder_links() {
     assert!(!host.path().join("v2/new").exists(), "{found:?}");
     let said = |text: &str| warnings.iter().any(|warning| warning.contains(text));
     assert!(said("current") && said("nowhere"), "{warnings:?}");
+}
+
+/// A changed file keeps the mode that the user gave it.
+#[test]
+fn keeps_file_modes() {
+    let host = tempfile::tempdir().unwrap();
+    shell(
+        host.path(),
+        "for mode in 600 640 755 444; do echo a > $mode; chmod $mode $mode; done",
+    );
+    run_steps(
+        host.path(),
+        "",
+        &["for mode in 600 640 755 444; do echo b > new; mv -f new $mode; done"],
+        ":",
+    );
+    for mode in ["600", "640", "755", "444"] {
+        let file = host.path().join(mode);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "b\n", "{mode}");
+        let found = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(format!("{found:o}"), mode);
+    }
 }

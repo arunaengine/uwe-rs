@@ -2184,6 +2184,23 @@ fn deliver(
                     object.insert("location".into(), Json::String(target));
                 }
                 moved = Some((local, place));
+            } else if class == Some("Directory")
+                && let Some(mut listing) = object.remove("listing")
+            {
+                // A folder without a location is made of what it lists.
+                let name = object.get("basename").and_then(Json::as_str);
+                let name = name.unwrap_or("output");
+                let folder = workflow_graph::files::place(root, &[name])
+                    .map_err(|error| format!("the output folder {name:?}: {error}"))?;
+                if folder.is_symlink() {
+                    let folder = folder.display();
+                    return Err(format!("the output folder {folder} is a symbolic link"));
+                }
+                deliver(&mut listing, &folder, deliveries, places)?;
+                let location = Json::String(folder.to_string_lossy().into_owned());
+                object.insert("location".into(), location);
+                object.insert("listing".into(), listing);
+                return Ok(());
             }
             for (key, item) in object.iter_mut() {
                 match &moved {
@@ -2267,6 +2284,25 @@ mod tests {
         assert_eq!(listing[0]["location"], "/out/d/b.txt");
         assert_eq!(listing[1]["location"], "/out/d/sub");
         assert_eq!(listing[1]["listing"][0]["location"], "/out/d/sub/c.txt");
+    }
+
+    #[test]
+    fn delivers_literal_folders() {
+        let root = tempfile::tempdir().expect("a folder");
+        let file = |path: &str| serde_json::json!({"class": "File", "location": path});
+        let folder = |name: &str, listing: Json| serde_json::json!({"class": "Directory", "basename": name, "listing": listing});
+        let inner = folder("sub", Json::Array(vec![file("/store/c.txt")]));
+        let mut value = folder("d", Json::Array(vec![file("/store/b.txt"), inner]));
+        let (mut deliveries, mut places) = (Vec::new(), BTreeMap::new());
+        deliver(&mut value, root.path(), &mut deliveries, &mut places).expect("delivers");
+        let targets: Vec<&str> = deliveries.iter().map(|item| item.target.as_str()).collect();
+        let place = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        assert_eq!(targets, [place("d/b.txt"), place("d/sub/c.txt")]);
+        assert_eq!(value["location"], place("d"));
+        let away = tempfile::tempdir().expect("a folder");
+        std::os::unix::fs::symlink(away.path(), root.path().join("d")).expect("links");
+        let mut value = folder("d", Json::Array(vec![file("/store/b.txt")]));
+        deliver(&mut value, root.path(), &mut deliveries, &mut places).expect_err("a link");
     }
 
     #[test]

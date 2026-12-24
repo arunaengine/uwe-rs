@@ -573,6 +573,39 @@ mod tests {
         }
     }
 
+    /// A Snakemake rule without a statement on memory gets none here, compiled or not, and the
+    /// default of Snakemake on a scheduler.
+    #[test]
+    fn limits_snakemake_memory() {
+        use workflow_graph::Language::{Snakemake, Wir};
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let target = root.path().join("Snakefile");
+        std::fs::write(&target, "rule a:\n    output: 'a'\n    shell: 'touch a'\n").unwrap();
+        let cancel = workflow_graph::CancellationToken::new();
+        for (executor, memory) in [("local", None), ("slurm", Some(954 << 20))] {
+            let _scope = crate::run::support::CacheScope::new(false);
+            let mut settings = crate::run::Settings::new(target.clone());
+            settings.config_file = Some(config.clone());
+            settings.cache_folder = Some(root.path().join("cache"));
+            settings.executor = Some(executor.to_owned());
+            let (arguments, _, _inputs) = settings.prepare().unwrap();
+            let mut setup = crate::setup::Setup::default();
+            setup.use_folders(&arguments);
+            let compiled = crate::lower::document(&target, Snakemake, &arguments, &setup, "run");
+            let compiled = compiled.unwrap_or_else(|_| panic!("compiles")).path;
+            for (language, target) in [(Wir, compiled), (Snakemake, target.clone())] {
+                let launch = super::launch(&arguments, &setup, target);
+                let driver =
+                    super::driver(language, &launch, "run", true, &arguments, &setup, &cancel);
+                let task = driver.unwrap().start().unwrap().remove(0);
+                let case = format!("{executor}, {language:?}");
+                assert_eq!(task.resources.memory_bytes, memory, "{case}");
+            }
+        }
+    }
+
     /// Two runs of one thread with other cache folders keep their own folders and downloads.
     #[test]
     fn separates_run_folders() {

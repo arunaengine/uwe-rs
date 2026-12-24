@@ -57,6 +57,41 @@ impl Executor for Made {
     }
 }
 
+/// The jobs of a service or a pipe share one container, so the memory that one job states must
+/// not limit the other, which a local run leaves without a limit.
+#[test]
+fn frees_local_groups() {
+    let resources = "    resources: mem_mb=200\n";
+    for (kind, local, stated, memory) in [
+        ("service", true, "", None),
+        ("pipe", true, "", None),
+        ("service", true, resources, Some((191 + 287) << 20)),
+        ("pipe", true, resources, Some((191 + 287) << 20)),
+        ("service", false, "", Some((954 + 287) << 20)),
+    ] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let snakefile = format!(
+            "rule all:\n    input: 'first'\nrule server:\n    output: {kind}('socket')\n{stated}    shell: 'touch socket; sleep 10000'\nrule client:\n    input: 'socket'\n    output: 'first'\n    resources: mem_mb=300\n    shell: 'touch first'\n"
+        );
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().to_owned(),
+            scratch: folder.path().join("scratch"),
+            simulated: true,
+            ..Launch::default()
+        };
+        let options = snakemake_runtime::RunSettings {
+            local,
+            ..Default::default()
+        };
+        let mut driver =
+            snakemake_runtime::driver_with_options(&launch, Default::default(), options).unwrap();
+        let task = driver.start().expect("starts").remove(0);
+        let case = format!("{kind}, local {local}, {stated:?}");
+        assert_eq!(task.resources.memory_bytes, memory, "{case}");
+    }
+}
+
 #[test]
 fn executes_service_groups() {
     let folder = tempfile::tempdir().expect("a temporary directory");

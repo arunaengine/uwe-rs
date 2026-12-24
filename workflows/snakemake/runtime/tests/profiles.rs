@@ -308,6 +308,47 @@ fn counts_local_gpus() {
     }
 }
 
+/// Snakemake gives a local job without a statement on memory no default, and uwe no limit. The
+/// command still sees the default that a job of a scheduler asks for.
+#[test]
+fn frees_local_memory() {
+    let set = "set-resources:\n  a:\n    mem_mb: 500\n";
+    // The megabytes that the command sees, and the whole MiB that the task asks for.
+    for (settings, resources, seen, mebibytes, stated) in [
+        ("{}\n", "", 1000, 954, false),
+        ("{}\n", "    resources: runtime=5\n", 1000, 954, false),
+        ("default-resources:\n  - runtime=5\n", "", 1000, 954, false),
+        ("{}\n", "    resources: mem_mb=300\n", 300, 287, true),
+        ("{}\n", "    resources: mem='2 GB'\n", 2000, 1908, true),
+        ("default-resources:\n  - mem_mb=400\n", "", 400, 382, true),
+        (set, "", 500, 477, true),
+    ] {
+        for local in [true, false] {
+            let snakefile = format!(
+                "rule a:\n    output: 'a'\n{resources}    shell: 'echo {{resources.mem_mb}}'\n"
+            );
+            let folder = tempfile::tempdir().expect("a folder");
+            let launch = profile_launch(folder.path(), settings, &snakefile);
+            let options = snakemake_runtime::RunSettings {
+                local,
+                ..Default::default()
+            };
+            let mut driver =
+                snakemake_runtime::driver_with_options(&launch, Default::default(), options)
+                    .unwrap();
+            let task = driver.start().expect("starts").remove(0);
+            let case = format!("{settings}{resources}local {local}");
+            assert!(
+                task.command.concat().contains(&format!("echo {seen}")),
+                "{case}: {:?}",
+                task.command
+            );
+            let memory = (stated || !local).then_some(mebibytes << 20);
+            assert_eq!(task.resources.memory_bytes, memory, "{case}");
+        }
+    }
+}
+
 /// Snakemake 9.27 finds the wrapper `demo` under the profile's `wrapper-prefix`, here a local
 /// folder, and runs its `wrapper.py`.
 #[test]

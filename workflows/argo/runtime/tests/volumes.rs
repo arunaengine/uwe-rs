@@ -440,3 +440,29 @@ fn hides_private_copies() {
     });
     assert!(seen.is_empty(), "{seen:?}");
 }
+
+/// A new file with the content of a private one, like a renamed one, is private too, also in
+/// later steps; of several such files the strictest mode counts.
+#[test]
+fn keeps_renamed_private() {
+    let host = tempfile::tempdir().unwrap();
+    shell(
+        host.path(),
+        "echo s > secret; cp secret twin; echo p > public; : > empty; chmod 600 secret empty; chmod 640 twin",
+    );
+    let first =
+        "mv secret renamed; cp twin copy; cp twin tool; chmod +x tool; cp public other; : > none";
+    run_steps(host.path(), DATA, &[first, "mv renamed again"], ":");
+    let expected = [
+        ("again", 0o600),
+        ("copy", 0o600),
+        ("tool", 0o700),
+        ("twin", 0o640),
+        ("other", 0o644),
+        ("none", 0o644),
+    ];
+    for (name, mode) in expected {
+        let found = std::fs::metadata(host.path().join(name)).unwrap();
+        assert_eq!(found.permissions().mode() & 0o777, mode, "{name}");
+    }
+}

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use argo_parser::model::Template;
@@ -617,7 +617,15 @@ impl Run {
                     })
                     .chain((folders.iter()).map(|link| (location.join(link), selected.join(link))))
                     .collect();
-                write_back(&changed, selected)?;
+                // A new file with the content of a private one, like a renamed one, is private too.
+                let mut private: Vec<(u32, PathBuf)> = (mount.given.iter())
+                    .map(|relative| host.join(relative))
+                    .filter_map(|known| Some((known.symlink_metadata().ok()?, known)))
+                    .filter(|(found, _)| found.len() > 0 && found.mode() & 0o044 != 0o044)
+                    .map(|(found, known)| (found.mode() & 0o077, known))
+                    .collect();
+                private.sort();
+                write_back(&changed, selected, &private)?;
             }
             if !self.options.assume_inputs {
                 for relative in &mount.given {
@@ -697,7 +705,11 @@ impl Run {
 /// Copies the files that a task wrote into a host path to that path, over files of the same
 /// name. All copies are made beside their targets first and then renamed into place, so that
 /// a failed copy leaves the host path as it was.
-fn write_back(files: &[(PathBuf, PathBuf)], root: &Path) -> std::result::Result<(), String> {
+fn write_back(
+    files: &[(PathBuf, PathBuf)],
+    root: &Path,
+    private: &[(u32, PathBuf)],
+) -> std::result::Result<(), String> {
     let failed = |target: &Path, error: std::io::Error| {
         format!(
             "cannot write {} back to the host path: {error}",
@@ -709,8 +721,11 @@ fn write_back(files: &[(PathBuf, PathBuf)], root: &Path) -> std::result::Result<
     for (index, (file, target)) in files.iter().enumerate() {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let copy = target.with_file_name(format!(".{name}.uwe-{}-{index}", std::process::id()));
+        let model = (private.iter().map(|(_, known)| known))
+            .find(|known| !target.exists() && same(file, known))
+            .unwrap_or(target);
         result = confined(root, target.parent().unwrap_or(root))
-            .and_then(|()| stage_copy(file, &copy, target).map_err(|error| failed(target, error)));
+            .and_then(|()| stage_copy(file, &copy, model).map_err(|error| failed(target, error)));
         if result.is_err() {
             discard(&copy);
             break;
@@ -827,7 +842,6 @@ fn same(file: &Path, start: &Path) -> bool {
             && right.is_symlink()
             && std::fs::read_link(file).ok() == std::fs::read_link(start).ok();
     }
-    use std::os::unix::fs::MetadataExt;
     if (left.dev(), left.ino()) == (right.dev(), right.ino()) {
         return true;
     }

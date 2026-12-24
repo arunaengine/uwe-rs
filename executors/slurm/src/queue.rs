@@ -250,7 +250,7 @@ pub(crate) async fn named(
 ) -> Option<Vec<String>> {
     let mut command = Command::new(squeue);
     command
-        .args(["--noheader", "--states=all", "--format=%i|%o"])
+        .args(["--noheader", "--all", "--states=all", "--format=%i|%o"])
         .arg(format!("--name={name}"))
         .arg(format!("--user={user}"));
     if let Some(cluster) = cluster {

@@ -85,11 +85,12 @@ const HANGING_SBATCH: &str = "#!/bin/bash\nexec sleep 30\n";
 /// refuses the option, as SLURM before 21.08 does.
 const SQUEUE: &str = r#"#!/bin/bash
 state="$(dirname "$0")/state"
-json=
+json= all=
 for argument in "$@"; do
     case $argument in
         --jobs=*) jobs=${argument#--jobs=} ;;
         --name=*) name=${argument#--name=} ;;
+        --all) all=yes ;;
         --format=%N) echo node-3; exit 0 ;;
         '--format=%i|%o') commands=yes ;;
         '--format=%i|%T|%j|%V|%o') identified=yes ;;
@@ -108,7 +109,8 @@ if [ -n "$identified" ] && [ -e "$(dirname "$0")/identity-fails" ]; then
 fi
 [ ! -e "$(dirname "$0")/slow" ] || sleep 6
 echo "${json:-text}" >> "$state/squeue"
-if [ -n "$name" ]; then
+# A search by name leaves out the jobs of hidden partitions, unlike one by the id.
+if [ -n "$name" ] && [ -n "$all" ]; then
     for file in "$state"/*.name; do
         [ "$(cat "$file" 2>/dev/null)" = "$name" ] && jobs="$jobs,$(basename "$file" .name)"
     done

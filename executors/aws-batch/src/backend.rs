@@ -172,6 +172,10 @@ impl BatchBackend {
         if !spec.containers.is_empty() {
             return refuse("AWS Batch runs only tasks of one container");
         }
+        let volumes = &self.settings.volumes;
+        executor::batch::confine(job, executor::batch::VOLUME, |path| {
+            (volumes.iter()).any(|volume| path.starts_with(&volume.container))
+        })?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if image.reference.starts_with("job-definition://") {
             return refuse(

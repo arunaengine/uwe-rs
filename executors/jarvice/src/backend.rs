@@ -202,7 +202,8 @@ impl JarviceBackend {
             );
         }
         if self.stage.is_some() {
-            executor::batch::confine("JARVICE", job, "")?;
+            let message = "JARVICE runs a task as a user of its own, who may not create {}";
+            executor::batch::confine(job, message, executor::batch::foreign)?;
         }
         Ok(())
     }

@@ -190,6 +190,62 @@ async fn starts_in_image() {
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
+/// A volume of the settings outlives a job, so a task whose files would stay there is refused
+/// before it starts; one that only works there runs.
+#[tokio::test]
+async fn spares_shared_volumes() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeBatch::start(&folder.path().join("fake"));
+    let mut backend = backend(folder.path(), &fake);
+    let shared = folder.path().join("shared");
+    std::fs::create_dir(&shared).expect("makes the folder");
+    let place = shared.to_string_lossy().into_owned();
+    backend.settings.volumes = vec![Volume::parse(&place).expect("a volume")];
+    let placement = placement();
+    let source = folder.path().join("in.txt");
+    std::fs::write(&source, "hello\n").expect("writes the input");
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    for (name, path, runs) in [
+        ("run-A-1-1", Some("in.txt".to_owned()), false),
+        ("run-B-1-1", Some(format!("{place}/deep/in.txt")), false),
+        ("run-C-1-1", None, true),
+    ] {
+        let mut spec = spec(&format!("pwd > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = Some(place.clone());
+        let staging = Staging {
+            inputs: path
+                .map(|path| Staged {
+                    path,
+                    source: source.clone(),
+                    ..Staged::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Staging::default()
+        };
+        let job = Job {
+            name,
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        let ended = backend.run(job, &CancellationToken::new()).await;
+        let left = std::fs::read_dir(&shared).expect("lists").count();
+        assert_eq!((ended.is_ok(), left), (runs, 0), "{name}: {ended:?}");
+        if let Err(error) = ended {
+            assert!(
+                error.to_string().contains("a volume of the settings"),
+                "{error}"
+            );
+        }
+    }
+}
+
 /// Runs a task with an input through the fake, and compares the requests with those that
 /// nf-amazon sent for the same settings.
 #[tokio::test]

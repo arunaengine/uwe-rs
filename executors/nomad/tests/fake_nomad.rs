@@ -387,6 +387,68 @@ async fn keeps_image_users() {
     );
 }
 
+/// A volume of the settings outlives a job, so a task whose files would stay there is refused
+/// before it starts; one that only works there runs.
+#[tokio::test]
+async fn spares_shared_volumes() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeNomad::start(&folder.path().join("fake"));
+    let shared = folder.path().join("shared");
+    std::fs::create_dir(&shared).expect("makes the folder");
+    let place = shared.to_string_lossy().into_owned();
+    let volume = nomad_executor::Volume {
+        kind: "host".into(),
+        name: "shared".into(),
+        path: place.clone(),
+        read_only: false,
+    };
+    let settings = Settings {
+        task_folder: folder.path().join("node").to_string_lossy().into_owned(),
+        helper: Some(Helper::Path(
+            helper(folder.path()).to_string_lossy().into_owned(),
+        )),
+        volumes: vec![volume],
+        ..settings(&fake)
+    };
+    let backend = backend(folder.path(), settings, true);
+    let source = folder.path().join("in.txt");
+    std::fs::write(&source, "hello\n").expect("writes the input");
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    for (name, path, runs) in [
+        ("run-A-1-1", Some("in.txt".to_owned()), false),
+        ("run-B-1-1", Some(format!("{place}/deep/in.txt")), false),
+        ("run-C-1-1", None, true),
+    ] {
+        let mut spec = spec(&format!("pwd > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = Some(place.clone());
+        let staging = Staging {
+            inputs: path
+                .map(|path| Staged {
+                    path,
+                    source: source.clone(),
+                    ..Staged::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Staging::default()
+        };
+        let ended = run(&backend, name, &spec, &Placement::default(), &staging).await;
+        let left = std::fs::read_dir(&shared).expect("lists").count();
+        assert_eq!((ended.is_ok(), left), (runs, 0), "{name}: {ended:?}");
+        if let Err(error) = ended {
+            assert!(
+                error.to_string().contains("a volume of the settings"),
+                "{error}"
+            );
+        }
+    }
+}
+
 /// A cancelled task stops its job, which ends its command.
 #[tokio::test]
 async fn cancels_running_jobs() {

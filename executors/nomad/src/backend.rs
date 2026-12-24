@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{Client, NomadError};
 use crate::job::{Artifact, Shape, TASK};
+use crate::options::Options;
 use crate::outcome::{Ended, Seen, finish, machine, seen, unplaceable};
 use crate::settings::{Cleanup, Settings};
 
@@ -179,6 +180,13 @@ impl NomadBackend {
             return refuse(
                 "Nomad runs a task on shared folders as the user of uwe, not of its image",
             );
+        }
+        if self.stage.is_some() {
+            let options = Options::of(job.placement).map_err(ExecutorError::Unsupported)?;
+            let volumes = [&self.settings.volumes, &options.volumes];
+            executor::batch::confine(job, executor::batch::VOLUME, |path| {
+                (volumes.into_iter().flatten()).any(|volume| path.starts_with(&volume.path))
+            })?;
         }
         Ok(())
     }

@@ -131,8 +131,9 @@ impl Backend for AzureBackend {
         let queue = job.placement.queue.as_deref();
         let pool = queue.or(self.settings.pool.as_deref()).unwrap_or(AUTO);
         if self.settings.pool_settings(pool).run_as.is_none() {
-            let help = "; run_as of the pool can name a user with admin rights";
-            executor::batch::confine("Azure Batch", job, help)?;
+            let message = "Azure Batch runs a task as a user of its own, who may not create {}; \
+                           run_as of the pool can name a user with admin rights";
+            executor::batch::confine(job, message, executor::batch::foreign)?;
         }
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if spec.arguments.is_empty() {

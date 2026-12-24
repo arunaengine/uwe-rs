@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::path::Path;
+
 use config_file::{ConfigError, Table};
 use task_model::{RunAs, TaskSpec};
 
@@ -78,17 +80,29 @@ pub async fn admit(
     Ok(())
 }
 
-/// Refuses a task that needs files where the user that `service` runs it as may not write, as
-/// every user may below `/tmp`; `help` says what else the user can do.
-pub fn confine(service: &str, job: Job<'_>, help: &str) -> Result<(), ExecutorError> {
-    match crate::remote::outside(job).find(|path| !path.starts_with("/tmp")) {
+/// Refuses a task that needs files at a path that is `closed` to them, with `message`, whose
+/// `{}` stands for the path.
+pub fn confine(
+    job: Job<'_>,
+    message: &str,
+    closed: impl Fn(&Path) -> bool,
+) -> Result<(), ExecutorError> {
+    match crate::remote::outside(job).find(|path| closed(path)) {
         None => Ok(()),
-        Some(path) => Err(ExecutorError::Unsupported(format!(
-            "{service} runs a task as a user of its own, who may not create {}{help}",
-            path.display()
-        ))),
+        Some(path) => Err(ExecutorError::Unsupported(
+            message.replace("{}", &path.to_string_lossy()),
+        )),
     }
 }
+
+/// Whether the user that a service runs a task as may not write there, as all may in `/tmp`.
+pub fn foreign(path: &Path) -> bool {
+    !path.starts_with("/tmp")
+}
+
+/// Why a task whose files would stay on a volume of the settings does not run.
+pub const VOLUME: &str =
+    "a volume of the settings holds {}, where the files of the task would stay";
 
 /// Where the job gets the helper.
 #[derive(Clone, Copy, Debug)]

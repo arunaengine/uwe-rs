@@ -26,6 +26,8 @@ pub(crate) const NOW: &str = "echo \"${EPOCHREALTIME:-$(date +%s)}\"";
 /// What the task used, as the cgroup of its container counts it: `cpu_usec`, `memory_peak`,
 /// `read_bytes`, `write_bytes` and `oom_kills`, one per line with its number.
 pub const USAGE: &str = "usage";
+/// The key in the usage file of an exit code other than 0 that the task accepts.
+pub(crate) const ACCEPTED: &str = "exit_code";
 
 pub(crate) fn invalid_specification() -> String {
     "#!/bin/sh\necho 'uwe: invalid task specification' >&2\nexit 1\n".to_owned()
@@ -113,6 +115,14 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         "{} > \"$control/{STDOUT}\" 2> \"$control/{STDERR}\"{stdin}",
         arguments.join(" ")
     )));
+    // Backends and servers keep outputs only for 0, so they see 0 for an accepted code.
+    let codes: Vec<String> = spec.success_codes.iter().map(i32::to_string).collect();
+    if !codes.is_empty() {
+        let codes = codes.join("|");
+        script.push_str(&format!(
+            "tool=$status\ncase $status in {codes}) status=0 ;; esac\n"
+        ));
+    }
     script.push_str(&format!(
         "{NOW} > \"$control/{END}\"\necho \"$status\" > \"$control/{EXIT}\"\n"
     ));
@@ -120,6 +130,11 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         script.push_str("kill \"$watch\" 2> /dev/null\nwait \"$watch\" 2> /dev/null\n");
     }
     script.push_str(USAGE_SCRIPT);
+    if !codes.is_empty() {
+        script.push_str(&format!(
+            "[ \"$tool\" -eq \"$status\" ] || echo \"{ACCEPTED} $tool\" >> \"$control/{USAGE}\"\n"
+        ));
+    }
     script.push_str(COLLECT);
     script.push_str(&format!(": > \"$control/{MANIFEST}\"\n"));
     if as_image {

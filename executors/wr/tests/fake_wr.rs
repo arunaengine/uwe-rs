@@ -32,6 +32,7 @@ fn spec() -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     }
 }
 

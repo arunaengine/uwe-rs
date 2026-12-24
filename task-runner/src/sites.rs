@@ -458,6 +458,7 @@ mod tests {
             stdin: None,
             containers: Vec::new(),
             replaces_entrypoint: false,
+            success_codes: Default::default(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

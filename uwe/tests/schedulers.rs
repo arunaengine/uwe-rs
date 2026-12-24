@@ -354,6 +354,68 @@ fn runs_snakemake_rules() {
     assert!(folder.path().join("tools/state/1.sh").is_file());
 }
 
+/// A task that ends with an exit code that its workflow accepts keeps its files and its code,
+/// compiled or native, on a shared folder or through a staging root, and does not run again.
+#[test]
+fn keeps_accepted_outputs() {
+    let cwl = |position: &str, script: &str| {
+        format!(
+            "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [sh, -c]\n\
+             requirements:\n  DockerRequirement: {{dockerPull: 'docker://debian:stable-slim'}}\n  \
+             NetworkAccess: {{networkAccess: true}}\n\
+             arguments:\n  - {position}\n    valueFrom: |\n      {script}\n      exit 1\n\
+             successCodes: [0, 1]\ninputs: {{place: {{type: int, default: 1}}}}\n\
+             outputs:\n  kept: {{type: 'File?', outputBinding: {{glob: kept.txt}}}}\n  \
+             code: {{type: int, outputBinding: {{outputEval: $(runtime.exitCode)}}}}\n"
+        )
+    };
+    let wdl = |codes: &str| {
+        format!(
+            "version 1.1\ntask t {{\n  command <<< echo hi > kept.txt; exit 1 >>>\n  \
+             output {{ File kept = \"kept.txt\" }}\n  \
+             runtime {{ container: \"docker://debian:stable-slim\" returnCodes: {codes} }}\n}}\n\
+             workflow w {{\n  call t\n  output {{ File kept = t.kept }}\n}}\n"
+        )
+    };
+    let write = "echo hi > kept.txt";
+    let place = "position: $(inputs.place)";
+    let json = "echo hi > kept.txt; echo '{\"code\": 1, \"kept\": {\"class\": \"File\", \
+                \"path\": \"kept.txt\"}}' > cwl.output.json";
+    let mut lost = Vec::new();
+    for (name, text, staged) in [
+        ("compiled.cwl", cwl("position: 1", write), false),
+        ("native.cwl", cwl(place, write), false),
+        ("json.cwl", cwl("position: 1", json), false),
+        ("json.cwl", cwl("position: 1", json), true),
+        ("compiled.wdl", wdl("[0, 1]"), false),
+        ("native.wdl", wdl("\"*\""), true),
+    ] {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join(name), text).expect("writes the workflow");
+        let mut settings = "[executor.htcondor]\n".to_owned();
+        if staged {
+            settings.push_str(&format!(
+                "staging = 'object-store'\nstaging_root = '{}'\nnode_folder = '{}'\n\
+                 helper_path = '{}'\n",
+                folder.path().join("staging").display(),
+                folder.path().join("node").display(),
+                common::BINARY,
+            ));
+        }
+        let options = ["-executor", "htcondor", "-resume"];
+        for run in ["first", "resumed"] {
+            let (code, output) = uwe(folder.path(), name, &settings, &options);
+            let jobs = std::fs::read_to_string(folder.path().join("tools/state/last"));
+            let one = jobs.expect("a job count").trim() == "1001";
+            let coded = name.ends_with(".wdl") || output.contains("\"code\": 1");
+            if code != 0 || !one || !coded || !output.contains("kept.txt") {
+                lost.push(format!("{name} (staged: {staged}, {run}): {output}"));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
 /// `-resume` takes every task of an earlier run of a digest-pinned pipeline, through HTCondor,
 /// PBS and SLURM, and submits no job again.
 #[test]

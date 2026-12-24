@@ -2306,6 +2306,7 @@ esac"#,
             containers: Vec::new(),
             replaces_entrypoint: false,
             run_as: None,
+            success_codes: Default::default(),
         };
         let staging = executor::Staging::default();
         let mut placement = task_model::Placement::default();

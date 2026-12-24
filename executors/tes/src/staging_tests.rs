@@ -265,6 +265,7 @@ fn spec(shell: bool) -> TaskSpec {
         output_manifest: None,
         stdin: None,
         containers: Vec::new(),
+        success_codes: Default::default(),
     }
 }
 
@@ -531,6 +532,28 @@ async fn preserves_direct_argv() {
         json!(spec.arguments)
     );
     assert_eq!(std::fs::read(finished.stdout()).unwrap(), b"server tail");
+}
+
+#[tokio::test]
+async fn accepted_codes_wrap() {
+    let folder = tempfile::tempdir().unwrap();
+    let (operator, objects, source) = stores();
+    let server = server(operator, objects.clone(), "COMPLETE").await;
+    let backend = backend(&server, folder.path(), &source, &objects);
+    let mut spec = spec(false);
+    spec.success_codes = [1].into();
+    let job = Job {
+        name: "accepted-1",
+        spec: &spec,
+        staging: &Staging::default(),
+        placement: &Placement::default(),
+    };
+    let finished = backend.run(job, &CancellationToken::new()).await.unwrap();
+    assert_eq!(finished.files[0].path, "out/a.txt");
+    assert_eq!(
+        server.documents.lock().unwrap()[0]["executors"][0]["command"],
+        json!(["sh", crate::backend::WRAPPER])
+    );
 }
 
 #[tokio::test]

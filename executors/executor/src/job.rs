@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use task_model::{Digest, Placement, TaskSpec};
 
 use crate::manifest::{Collected, ManifestError, parse};
-use crate::wrapper::{END, EXIT, MANIFEST, ROOT, START, STDERR, STDOUT, USAGE};
+use crate::wrapper::{ACCEPTED, END, EXIT, MANIFEST, ROOT, START, STDERR, STDOUT, USAGE};
 
 /// The folders of a task's scratch directory: the work directory, the control files of the
 /// wrapper, the home folder of the task, and copies of inputs at absolute paths, which are
@@ -184,6 +184,18 @@ impl Finished {
                 .map_err(ExecutorError::Unsupported)?;
         }
         Ok(())
+    }
+
+    /// The exit code of the tool, also where the wrapper recorded 0 because the task accepts it.
+    pub fn tool_code(&self) -> Option<i32> {
+        if self.exit_code != Some(0) {
+            return self.exit_code;
+        }
+        let text = std::fs::read_to_string(self.root.join(CONTROL).join(USAGE)).ok();
+        let accepted = text.as_deref().and_then(|text| {
+            (text.lines()).find_map(|line| line.strip_prefix(ACCEPTED)?.trim().parse().ok())
+        });
+        accepted.or(self.exit_code)
     }
 
     /// When the tool of the task started and ended, as the wrapper wrote it in the control

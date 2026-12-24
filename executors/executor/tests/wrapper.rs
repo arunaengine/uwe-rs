@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+use executor::Finished;
 use executor::manifest::{Collected, parse};
 use executor::wrapper::{ENDED, Folders, wrapper};
 use task_model::{Digest, EnvironmentValue, FORMAT, OutputRule, TaskSpec};
@@ -36,6 +37,7 @@ fn spec(outputs: &[&str]) -> TaskSpec {
         stdin: None,
         containers: Vec::new(),
         replaces_entrypoint: false,
+        success_codes: Default::default(),
     }
 }
 
@@ -208,6 +210,26 @@ fn retains_failure_logs() {
     assert_eq!(read(&control.join("exit")), "3\n");
     assert_eq!(read(&control.join("manifest")), "");
     assert!(control.join("stdout").is_file() && control.join("stderr").is_file());
+}
+
+#[test]
+fn keeps_accepted_outputs() {
+    let mut spec = spec(&["out.txt"]);
+    spec.success_codes = [1].into();
+    for (code, recorded, manifest) in [
+        (0, "0\n", "file out.txt\n"),
+        (1, "0\n", "file out.txt\n"),
+        (3, "3\n", ""),
+    ] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let script = format!("echo hi > out.txt\nexit {code}\n");
+        assert_eq!(run(root.path(), &spec, &script), 0);
+        let control = root.path().join("control");
+        assert_eq!(read(&control.join("exit")), recorded);
+        assert_eq!(read(&control.join("manifest")), manifest);
+        let finished = Finished::from_control(root.path().to_owned()).expect("a result");
+        assert_eq!(finished.tool_code(), Some(code));
+    }
 }
 
 #[test]

@@ -132,6 +132,7 @@ impl CommandRunner {
             output_manifest: None,
             run_as: None,
             site: None,
+            success_codes: Default::default(),
             id,
             name: format!("command {shown}"),
             step: "command".into(),

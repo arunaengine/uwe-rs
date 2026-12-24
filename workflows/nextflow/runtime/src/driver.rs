@@ -1299,6 +1299,7 @@ pub fn task(
         output_manifest: None,
         run_as: None,
         site: None,
+        success_codes: Default::default(),
         // Only a `stdout` output reads the standard output, from its log.
         defer_logs: true,
         id: workflow_graph::TaskId(request.id.0),
@@ -1345,6 +1346,7 @@ fn exec_task(
         output_manifest: None,
         run_as: None,
         site: None,
+        success_codes: Default::default(),
         defer_logs: false,
         id: workflow_graph::TaskId(request.id.0),
         name: request.name.clone(),

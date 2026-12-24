@@ -377,6 +377,11 @@ fn keeps_accepted_outputs() {
              workflow w {{\n  call t\n  output {{ File kept = t.kept }}\n}}\n"
         )
     };
+    let galaxy = "<tool id=\"t\" name=\"t\" version=\"1\"><requirements>\
+                  <container type=\"docker\">docker://debian:stable-slim</container></requirements>\
+                  <stdio><exit_code range=\"2:\" level=\"fatal\"/></stdio>\
+                  <command>echo hi > kept.txt; exit 1</command>\
+                  <outputs><data name=\"kept\" format=\"txt\" from_work_dir=\"kept.txt\"/></outputs></tool>\n";
     let write = "echo hi > kept.txt";
     let place = "position: $(inputs.place)";
     let json = "echo hi > kept.txt; echo '{\"code\": 1, \"kept\": {\"class\": \"File\", \
@@ -389,6 +394,7 @@ fn keeps_accepted_outputs() {
         ("json.cwl", cwl("position: 1", json), true),
         ("compiled.wdl", wdl("[0, 1]"), false),
         ("native.wdl", wdl("\"*\""), true),
+        ("tool.xml", galaxy.to_owned(), false),
     ] {
         let folder = tempfile::tempdir().expect("a folder");
         std::fs::write(folder.path().join(name), text).expect("writes the workflow");
@@ -407,7 +413,7 @@ fn keeps_accepted_outputs() {
             let (code, output) = uwe(folder.path(), name, &settings, &options);
             let jobs = std::fs::read_to_string(folder.path().join("tools/state/last"));
             let one = jobs.expect("a job count").trim() == "1001";
-            let coded = name.ends_with(".wdl") || output.contains("\"code\": 1");
+            let coded = !name.ends_with(".cwl") || output.contains("\"code\": 1");
             if code != 0 || !one || !coded || !output.contains("kept.txt") {
                 lost.push(format!("{name} (staged: {staged}, {run}): {output}"));
             }

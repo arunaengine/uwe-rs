@@ -113,7 +113,9 @@ impl RemoteStage {
         within: bool,
     ) -> Result<Planned, ExecutorError> {
         // Such an output, like a volume at `/tmp`, would hold a copy of itself.
-        let holds = |rule: &&task_model::OutputRule| within && root.starts_with(&rule.pattern);
+        let base = Path::new(job.spec.workdir.as_deref().unwrap_or(WORK));
+        let holds =
+            |rule: &&task_model::OutputRule| within && root.starts_with(base.join(&rule.pattern));
         if let Some(rule) = job.spec.outputs.iter().find(holds) {
             return Err(ExecutorError::Unsupported(format!(
                 "the output {} holds the folder of the task, {}; set another task_folder",

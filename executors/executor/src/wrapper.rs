@@ -349,12 +349,22 @@ merge() {
     done
     return 0
 }
+# Whether $1 is or holds the folder of the attempt, or is in it or beside it for the attempt.
+# A work folder like `/tmp` may hold that folder, whose plan has signed addresses.
+attempt() {
+    local own=${control%/*}
+    case $work in "$own"/*) return 1 ;; esac
+    case $1 in "$own"*) return 0 ;; esac
+    case $own in "$1"/*) return 0 ;; esac
+    return 1
+}
 collect() {
     local IFS='
 ' match place keep
     for match in $1; do
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
+        case $match in /*) ;; *) ! attempt "$work/$match" || continue ;; esac
         case $match in
             /*) place=$control/root$match keep=-p ;;
             *) place=${outbox:+$outbox/$match} keep= ;;

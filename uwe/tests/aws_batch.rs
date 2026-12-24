@@ -359,6 +359,47 @@ fn keeps_volume_files() {
     }
 }
 
+/// The folder of the attempt in the work folder of a CWL tool, with the signed addresses of
+/// its plan, is no output, neither of a pattern nor of the results file.
+#[test]
+fn hides_attempt_folder() {
+    let tool = |script: &str, output: &str| {
+        NAMED
+            .replace("FOLDER/place", "FOLDER/node")
+            .replace("cat note.txt > made.txt\n", script)
+            .replace("{shown: File}", output)
+    };
+    let listed =
+        "{shown: {type: {type: array, items: [File, Directory]}, outputBinding: {glob: '*'}}}";
+    let whole = NAMED
+        .replace("FOLDER/place", "FOLDER/node")
+        .replace(
+            "File\", \"path\": \"made.txt\"",
+            "Directory\", \"path\": \".\"",
+        )
+        .replace("{shown: File}", "{shown: Directory}");
+    let pattern = tool("cat note.txt > made.txt; exit 0\n", listed);
+    for (text, works) in [(pattern, true), (whole, false)] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let root = folder.path();
+        let fake = FakeBatch::start(&root.join("fake"));
+        std::fs::write(
+            root.join("a.cwl"),
+            text.replace("FOLDER", &root.to_string_lossy()),
+        )
+        .expect("writes the tool");
+        let (code, output) = launch(root, &fake, &["-executor", "aws-batch", "a.cwl"]);
+        assert_eq!(code == 0, works, "{output}");
+        assert_eq!(output.contains("made.txt"), works, "{output}");
+        let found = std::process::Command::new("find")
+            .arg(root.join("cache"))
+            .args(["-name", "plan.json"])
+            .output()
+            .expect("lists the store");
+        assert_eq!(String::from_utf8_lossy(&found.stdout), "", "{output}");
+    }
+}
+
 /// What a job of AWS Batch cannot do for an Argo task is refused before any job starts.
 #[test]
 fn refuses_argo_features() {

@@ -478,3 +478,27 @@ fn fails_lost_outputs() {
     spec.outputs[0].pattern = root.path().to_string_lossy().into_owned();
     assert_ne!(collected(root.path(), &spec).0, "0\n");
 }
+
+/// A work folder like `/tmp` may hold the folder of the attempt, which no pattern collects.
+#[test]
+fn leaves_attempt_folder() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    for (name, pattern, expected) in [
+        ("one", "*", "directory made\nfile made.txt\n"),
+        (
+            "all",
+            "**",
+            "directory made\nfile made.txt\nfile made/a.txt\n",
+        ),
+    ] {
+        let folder = root.path().join(name);
+        let mut spec = spec(&[pattern]);
+        spec.workdir = Some(folder.to_string_lossy().into_owned());
+        let script = "mkdir made; echo a > made/a.txt; echo b > made.txt; mkdir attempt.uwe";
+        spec.arguments = ["bash", "-ec", script].map(str::to_owned).to_vec();
+        std::fs::create_dir_all(folder.join("attempt/control")).expect("makes the folders");
+        std::fs::write(folder.join("attempt/plan.json"), "signed").expect("writes the plan");
+        let (exit, manifest) = collected(&folder, &spec);
+        assert_eq!((exit.as_str(), manifest.as_str()), ("0\n", expected));
+    }
+}

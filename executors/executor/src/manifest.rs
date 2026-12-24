@@ -137,6 +137,13 @@ impl Discovery {
             }) {
                 continue;
             }
+            // A work folder like `/tmp` may hold the folder of the attempt, with its plan.
+            let own = root.starts_with(&source) || source.starts_with(root);
+            if own && !work.starts_with(root) && !source.starts_with(&captured) {
+                return Err(format!(
+                    "JSON output {path:?} holds the folder of the attempt"
+                ));
+            }
             let metadata = std::fs::metadata(&source)
                 .map_err(|error| format!("cannot collect JSON output {path:?}: {error}"))?;
             if !metadata.is_file() && !metadata.is_dir() {

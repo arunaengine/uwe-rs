@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use argo_parser::model::Template;
@@ -758,7 +758,10 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    std::fs::copy(file, copy)?;
+    // Nobody else may read the copy before it has the mode of a private file.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    std::io::copy(&mut std::fs::File::open(file)?, &mut options.open(copy)?)?;
     let made = metadata.permissions().mode();
     let old = std::fs::symlink_metadata(target)
         .ok()

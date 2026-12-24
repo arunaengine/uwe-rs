@@ -409,3 +409,34 @@ fn leaves_nested_mounts() {
     ];
     assert_eq!(listed(host.path()), expected);
 }
+
+/// Nobody else can read a private file while its changed copy goes back beside it.
+#[test]
+fn hides_private_copies() {
+    let host = tempfile::tempdir().unwrap();
+    shell(
+        host.path(),
+        "head -c 48000000 /dev/zero > secret; chmod 600 secret",
+    );
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut open = std::collections::BTreeSet::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for entry in std::fs::read_dir(host.path()).unwrap().flatten() {
+                    let mode = entry
+                        .metadata()
+                        .map_or(0, |known| known.permissions().mode());
+                    if mode & 0o077 != 0 {
+                        open.insert(format!("{:?} {:o}", entry.file_name(), mode & 0o777));
+                    }
+                }
+            }
+            open
+        });
+        run_steps(host.path(), DATA, &["echo more >> secret"], ":");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        watcher.join().unwrap()
+    });
+    assert!(seen.is_empty(), "{seen:?}");
+}

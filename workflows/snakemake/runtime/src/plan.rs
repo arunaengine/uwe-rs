@@ -119,6 +119,8 @@ pub struct Planner {
     index: HashMap<JobKey, usize>,
     /// Jobs whose task was asked for; they keep their plan when the workflow is planned again.
     pub fixed: HashSet<usize>,
+    /// Those of them that have not ended, whose outputs may be half written.
+    pub running: HashSet<usize>,
     /// Outputs of checkpoints that completed successfully in this run.
     pub checkpoints_done: HashSet<String>,
     checkpoints_ready: Rc<RefCell<HashSet<String>>>,
@@ -156,6 +158,7 @@ impl Planner {
             jobs: Vec::new(),
             index: HashMap::new(),
             fixed: HashSet::new(),
+            running: HashSet::new(),
             checkpoints_done: HashSet::new(),
             checkpoints_ready: Rc::default(),
             producers: HashMap::new(),
@@ -918,7 +921,9 @@ impl Planner {
         if !visiting.insert(job) {
             return false;
         }
-        let mut needed = self.forceall || self.matches_targets(job, &self.forcerun);
+        let mut needed = self.forceall
+            || self.running.contains(&job)
+            || self.matches_targets(job, &self.forcerun);
         for (file, dependency) in &self.jobs[job].dependencies {
             let upstream = self.visit_needrun(interpreter, *dependency, roots, result, visiting);
             let ancient = self.jobs[job]

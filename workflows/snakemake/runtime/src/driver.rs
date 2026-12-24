@@ -511,6 +511,9 @@ impl Session {
             .as_mut()
             .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
         planner.reset();
+        planner.running = (self.tasks.keys().copied())
+            .filter(|job| !self.done.contains(job))
+            .collect();
         let prioritize = self.state.borrow().profile.prioritize.clone();
         let [until, mut omit_from, forcerun, prioritize] = [
             &self.launch.until,
@@ -595,12 +598,13 @@ impl Session {
                 pending.extend(planner.jobs[job].dependencies.iter().map(|(_, job)| *job));
             }
         }
-        // Snakemake's `check_incomplete` when it first plans: outputs that are there with an
-        // incomplete record of a job that ran in place, of uwe or of Snakemake, stop the
-        // run unless the profile sets `rerun-incomplete`, which makes them again.
-        if self.tasks.is_empty() && self.done.is_empty() {
+        // Snakemake's `check_incomplete`: outputs that are there with an incomplete record of a
+        // job that ran in place, of uwe or of Snakemake, stop the run unless the profile sets
+        // `rerun-incomplete`, which also counts for jobs that wait when the run plans again.
+        let started = |job: &usize| self.tasks.contains_key(job);
+        if self.tasks.is_empty() || self.state.borrow().profile.rerun_incomplete {
             let mut incomplete = Vec::new();
-            for job in &self.order {
+            for job in self.order.iter().filter(|job| !started(job)) {
                 let outputs = (planner.jobs[*job].output.values.iter())
                     .filter(|value| value.tag("service").is_none())
                     .filter_map(Value::as_str);
@@ -764,7 +768,7 @@ impl Session {
         // may not write, other than a link, stops the run, whatever its flags.
         if !self.launch.simulated {
             for job in &self.order {
-                if !self.needrun.get(job).copied().unwrap_or(false) {
+                if !self.needrun.get(job).copied().unwrap_or(false) || started(job) {
                     continue;
                 }
                 let protected: Vec<&str> = (planner.jobs[*job].output.values.iter())

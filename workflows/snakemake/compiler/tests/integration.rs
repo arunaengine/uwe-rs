@@ -6,3 +6,5 @@
 mod compiler;
 #[path = "differential.rs"]
 mod differential;
+#[path = "reruns.rs"]
+mod reruns;

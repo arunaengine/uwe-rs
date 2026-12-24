@@ -92,9 +92,11 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
     {
         return Err(format!("the command exited with code {code}"));
     }
-    let made: BTreeMap<String, OutputFile> = (outcome.files.iter())
+    let mut made: BTreeMap<String, OutputFile> = (outcome.files.iter())
         .map(|file| (file.path.trim_end_matches('/').to_owned(), file.clone()))
         .collect();
+    // The note of the runner is no output, so no glob finds it.
+    let folder = made.remove(FOLDER);
     let mut names = state.names.clone();
     if let Some(Value::Object(task)) = names.get_mut("task") {
         task.insert("return_code".into(), Value::Int(code));
@@ -103,7 +105,7 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
         names,
         staged: &state.staged,
         made: &made,
-        folder: (made.get(FOLDER)).and_then(|file| read_location(settings, &file.location).ok()),
+        folder: folder.and_then(|file| read_location(settings, &file.location).ok()),
         settings,
     };
     let mut outputs = IndexMap::new();

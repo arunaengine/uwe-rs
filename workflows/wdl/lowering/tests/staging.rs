@@ -395,6 +395,7 @@ task printed {
     Map[String, File] mapped = read_map("map.txt")
     Array[File] listed = read_json("list.json")
     Directory whole = read_string("folder.txt")
+    Array[File] others = glob("*/f*")
   }
 }
 "#;
@@ -410,7 +411,7 @@ fn printed_paths_lead() {
             let whole = given["whole"].take();
             let text = "d/a.txt\n";
             let expected = json!({"single": text, "lines": [text], "mapped": {"a": text},
-                "listed": [text], "whole": null});
+                "listed": [text], "whole": null, "others": []});
             assert_eq!(given, expected, "{place:?}");
             assert_eq!(whole, "d/folder/b.txt\n");
         }

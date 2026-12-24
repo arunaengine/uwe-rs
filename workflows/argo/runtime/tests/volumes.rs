@@ -656,6 +656,18 @@ fn keeps_content_private() {
     run_steps(&folder.path().join("in"), &both, &["cp a ../out/a"], ":");
     let found = std::fs::metadata(folder.path().join("out/a")).unwrap();
     assert_eq!(found.permissions().mode() & 0o777, 0o600);
+    // The user changes the private file while a task that only reads the folder copies it.
+    let folder = tempfile::tempdir().unwrap();
+    shell(folder.path(), "mkdir in out; echo a > in/s; chmod 600 in/s");
+    let during = "echo b > s";
+    run_steps(
+        &folder.path().join("in"),
+        &reading,
+        &["cp s ../out/s"],
+        during,
+    );
+    let found = std::fs::metadata(folder.path().join("out/s")).unwrap();
+    assert_eq!(found.permissions().mode() & 0o777, 0o600);
 }
 
 /// Of two tasks that change or remove one file at the same time the last one wins, and uwe

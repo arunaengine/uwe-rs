@@ -878,8 +878,15 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path, private: &Privates) -> st
     };
     let own = LazyCell::new(|| digest(file).ok());
     let from = |size: u64| (size, PathBuf::new(), None);
+    // Nothing tells what a private file held that changed since a task read it.
+    let gone = |place: &Path, start: &Path, then| {
+        let now = place.metadata().and_then(|known| known.modified()).ok();
+        place == start && now != then
+    };
     let mode = (private.range(from(metadata.len())..from(metadata.len() + 1)))
-        .filter(|(_, (start, known, _))| *known.get_or_init(|| digest(start).ok()) == *own)
+        .filter(|((_, place, then), (start, known, _))| {
+            gone(place, start, *then) || *known.get_or_init(|| digest(start).ok()) == *own
+        })
         .fold(mode, |mode, (_, (.., open))| mode & open);
     std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode))
 }

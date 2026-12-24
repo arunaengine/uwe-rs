@@ -306,10 +306,11 @@ impl Run {
         // Output files by the path the task asked for; paths the executor spelled
         // differently, like literal braces the simulator reads as a glob, by their position.
         let asked: Vec<String> = self.emitted_outputs(index, first + slot);
+        let simulated = self.options.assume_inputs;
         let file = |path: &str| {
             let files: Vec<&OutputFile> =
                 outcomes.iter().flat_map(|outcome| &outcome.files).collect();
-            output_at(files.iter().copied(), &asked, path).or_else(|| {
+            output_at(files.iter().copied(), &asked, path, simulated).or_else(|| {
                 let position = asked.iter().position(|output| output == path)?;
                 (files.len() == asked.len()).then(|| files[position])
             })
@@ -601,17 +602,18 @@ impl Run {
 }
 
 /// The output of a task at `path`, where `data` is not `/data`. A simulated task gives an output
-/// without its first slash, which counts unless the task asked for that one too.
+/// without its first slash, which counts there unless the task asked for that one too.
 pub(crate) fn output_at<'a>(
     files: impl Iterator<Item = &'a OutputFile> + Clone,
     asked: &[String],
     path: &str,
+    simulated: bool,
 ) -> Option<&'a OutputFile> {
     let is = |path: &str, wanted: &str| path.trim_end_matches('/') == wanted;
     let find = |wanted: &str| files.clone().find(|file| is(&file.path, wanted));
     let short = path.trim_matches('/');
-    let other = asked.iter().any(|output| is(output, short));
-    find(path.trim_end_matches('/')).or_else(|| find(short).filter(|_| !other))
+    let other = (asked.iter()).any(|output| is(output.trim_start_matches("./"), short));
+    find(path.trim_end_matches('/')).or_else(|| find(short).filter(|_| simulated && !other))
 }
 
 /// The init containers of a template that runs containers, each with whether it mirrors the

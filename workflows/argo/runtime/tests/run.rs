@@ -40,6 +40,13 @@ impl Executor for Scripted {
 impl Scripted {
     fn execute(&mut self, task: &Task) -> Result<Outcome, ExecuteError> {
         let mut outcome = self.simulator.simulate(task)?;
+        // Like a real executor, by the path that the task asked for.
+        for file in &mut outcome.files {
+            let asked = format!("/{}", file.path);
+            if (task.outputs.iter()).any(|output| output.trim_end_matches('/') == asked) {
+                file.path = asked;
+            }
+        }
         let call = self.calls.entry(task.step.clone()).or_default();
         fn pick<T: Clone>(list: Option<&Vec<T>>, call: usize) -> Option<T> {
             list.and_then(|list| list.get(call).or(list.last()).cloned())

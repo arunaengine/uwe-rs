@@ -593,7 +593,8 @@ impl Run {
                 continue;
             };
             let asked = self.emitted_outputs(index, mount.slot);
-            let found = output_at(outcome.files.iter(), &asked, &mount.path);
+            let simulated = self.options.assume_inputs;
+            let found = output_at(outcome.files.iter(), &asked, &mount.path, simulated);
             let Some(OutputFile { location, .. }) = found.filter(|file| file.directory) else {
                 continue;
             };

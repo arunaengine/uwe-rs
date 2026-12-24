@@ -32,6 +32,9 @@ const SCRIPT: &str = ".wdl/command.sh";
 const STDOUT: &str = ".wdl/stdout";
 const STDERR: &str = ".wdl/stderr";
 
+/// Where a task notes the real path of its work folder, which files that it makes may name.
+const FOLDER: &str = ".wdl/folder";
+
 /// Runs the script with its streams in files for `stdout()` and `stderr()`, and shows them.
 const RUNNER: &str = "mkdir -p .wdl\nbash .wdl/command.sh > .wdl/stdout 2> .wdl/stderr\nstatus=$?\ncat .wdl/stdout\ncat .wdl/stderr >&2\nexit $status\n";
 
@@ -43,6 +46,7 @@ const RESOLVE: &str = r#"for uwe_file; do
     exit 125
   }
 done
+printf '%s' "$PWD" > .wdl/folder
 "#;
 
 /// What a run gives every task.
@@ -241,6 +245,10 @@ pub fn plan(
         command[2] = [HERE, RESOLVE, RUNNER].concat();
         command.push("uwe".into());
         command.extend(marked);
+        // Outputs that only the results tell may name files by their real paths.
+        if planned.values().any(Option::is_none) {
+            patterns.insert(FOLDER.into());
+        }
     }
     let task = Task {
         id,

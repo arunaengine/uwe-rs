@@ -12,7 +12,9 @@ use wdl_ast::AstToken;
 use wdl_ast::v1::BoundDecl;
 use workflow_graph::{Outcome, OutputFile};
 
-use super::{Frame, STDERR, STDOUT, Settings, State, inner, read_location, size_location};
+use super::{
+    FOLDER, Frame, STDERR, STDOUT, Settings, State, WORK, inner, read_location, size_location,
+};
 use crate::document::declared;
 use crate::expression::{self, Environment, Error, Stream};
 use crate::value::Value;
@@ -101,6 +103,7 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
         names,
         staged: &state.staged,
         made: &made,
+        folder: (made.get(FOLDER)).and_then(|file| read_location(settings, &file.location).ok()),
         settings,
     };
     let mut outputs = IndexMap::new();
@@ -124,10 +127,8 @@ pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<V
     let mut outputs = Value::Object(outputs);
     // Outputs that refer to other outputs read them at the paths the task sees.
     outputs.visit_paths(&mut |path, _| {
-        if let Some(file) = made.get(inner(path)) {
-            *path = file.location.clone();
-        } else if let Some(source) = state.staged.get(path.as_str()) {
-            *path = source.clone();
+        if let Some(location) = results.location(path) {
+            *path = location;
         }
     });
     Ok(outputs)
@@ -216,18 +217,28 @@ struct Results<'a> {
     names: BTreeMap<String, Value>,
     staged: &'a BTreeMap<String, String>,
     made: &'a BTreeMap<String, OutputFile>,
+    /// The real path of the work folder, where the task noted it.
+    folder: Option<String>,
     settings: &'a Settings,
 }
 
 impl Results<'_> {
     fn location(&self, file: &str) -> Option<String> {
-        let file = file.trim_end_matches('/');
-        (self.made.get(inner(file)).map(|made| made.location.clone())).or_else(|| {
+        let file = self.inside(file);
+        (self.made.get(file).map(|made| made.location.clone())).or_else(|| {
             self.staged
-                .get(file)
-                .or_else(|| self.staged.get(&format!("{file}/")))
+                .get(&format!("{WORK}/{file}"))
+                .or_else(|| self.staged.get(&format!("{WORK}/{file}/")))
                 .cloned()
         })
+    }
+
+    /// A path relative to the work folder, also from its real path.
+    fn inside<'p>(&self, path: &'p str) -> &'p str {
+        let path = path.trim_end_matches('/');
+        let folder = self.folder.as_deref();
+        let rest = folder.and_then(|folder| path.strip_prefix(folder)?.strip_prefix('/'));
+        rest.unwrap_or_else(|| inner(path))
     }
 
     /// Checks that the files of an output exist; a missing optional file is `None`.
@@ -303,11 +314,7 @@ impl Environment for Results<'_> {
     }
 
     fn size(&mut self, file: &str) -> Result<u64, Error> {
-        if let Some(size) = self
-            .made
-            .get(inner(file.trim_end_matches('/')))
-            .and_then(|made| made.size)
-        {
+        if let Some(size) = self.made.get(self.inside(file)).and_then(|made| made.size) {
             return Ok(size);
         }
         let location = self

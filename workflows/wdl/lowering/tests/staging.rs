@@ -150,6 +150,9 @@ fn read(value: Json) -> Json {
     match value {
         Json::Array(items) => items.into_iter().map(read).collect(),
         Json::Object(object) => match object.get("location").and_then(Json::as_str) {
+            Some(path) if Path::new(path).is_dir() => {
+                json!(std::fs::read_to_string(Path::new(path).join("b.txt")).expect("reads a file"))
+            }
             Some(path) => json!(std::fs::read_to_string(path).expect("reads an output")),
             None => Json::Object(object.into_iter().map(|(k, v)| (k, read(v))).collect()),
         },
@@ -371,4 +374,45 @@ fn passed_inputs_stay() {
     let expected = Ok(json!({"text": "d/x.bam\nindex"}));
     let found = outputs(PASSED, (false, ""), &["d/x.bam"], json!({"bam": "d/x.bam"}));
     assert_eq!(found, [expected.clone(), expected]);
+}
+
+/// A task that writes the paths of its inputs, which its outputs read.
+const PRINTED: &str = r#"version 1.2
+task printed {
+  input {
+    File text
+    Directory folder
+  }
+  command <<<
+    echo ~{text}
+    echo ~{folder} > folder.txt
+    printf 'a\t%s\n' ~{text} > map.txt
+    echo '["~{text}"]' > list.json
+  >>>
+  output {
+    File single = read_string(stdout())
+    Array[File] lines = read_lines(stdout())
+    Map[String, File] mapped = read_map("map.txt")
+    Array[File] listed = read_json("list.json")
+    Directory whole = read_string("folder.txt")
+  }
+}
+"#;
+
+#[test]
+fn printed_paths_lead() {
+    let files = ["d/a.txt", "d/folder/b.txt"];
+    let inputs = json!({"text": "d/a.txt", "folder": "d/folder"});
+    for place in ["", " here"] {
+        let found = outputs(PRINTED, (false, place), &files, inputs.clone());
+        for given in found {
+            let mut given = given.expect("the outputs");
+            let whole = given["whole"].take();
+            let text = "d/a.txt\n";
+            let expected = json!({"single": text, "lines": [text], "mapped": {"a": text},
+                "listed": [text], "whole": null});
+            assert_eq!(given, expected, "{place:?}");
+            assert_eq!(whole, "d/folder/b.txt\n");
+        }
+    }
 }

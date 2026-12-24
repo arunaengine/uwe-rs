@@ -1274,6 +1274,10 @@ fn splits_paired_reads() {
             "Parameter `pe` and `elem` conflicts",
         ),
         (
+            "map { it[0..1] }.splitFastq(elem: [1, 2], limit: 1)",
+            "`elem` names an element that a tuple does not have",
+        ),
+        (
             "splitFastq(elem: [-1, -2])",
             "Parameter `elem` has a negative index",
         ),

@@ -198,8 +198,9 @@ pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
 }
 
 pub fn split(node: &Split) -> Result<Kind, String> {
-    let fastq = matches!(node.splitter.format, Format::Fastq(_));
+    let fastq = matches!(node.splitter.format, Format::Fastq(None));
     let pair = match node.elems[..] {
+        _ if node.paired && !fastq => return Err("a paired split into record maps".into()),
         _ if node.paired => Some(json!("auto")),
         [] | [_] => None,
         [first, second] if fastq && first != second => Some(json!({"at": [first, second]})),

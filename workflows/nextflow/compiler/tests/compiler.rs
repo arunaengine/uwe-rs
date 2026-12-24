@@ -101,6 +101,9 @@ fn compiles_paired_splits() {
     }
     let compiled = compile("workflow { channel.of(['a', 'b']).splitText(elem: [0, 1]).view() }");
     assert!(!compiled.full(), "wir pairs only FASTQ files");
+    let records = format!("{pairs}.splitFastq(by: 1, pe: true, record: true).view()");
+    let compiled = compile(&format!("workflow {{ {records} }}"));
+    assert!(!compiled.full(), "wir gives a lone record without its list");
 }
 
 /// The source text of the bytes that a scope names.

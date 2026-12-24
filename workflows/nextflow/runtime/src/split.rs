@@ -106,6 +106,10 @@ impl Behaviour for Split {
                     Some(items) => items.get(position).cloned().unwrap_or(Value::Null),
                     None => value.clone(),
                 };
+                if self.elems.len() > 1 && matches!(target, Value::Null) {
+                    let message = "`elem` names an element that a tuple does not have";
+                    return Err(failed(message));
+                }
                 let (chunks, base, source) = match &target {
                     Value::Path(path) => {
                         let reader = context.interpreter.host().open(path)?;

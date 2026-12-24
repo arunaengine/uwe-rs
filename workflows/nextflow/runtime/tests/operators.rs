@@ -743,6 +743,39 @@ fn finalizes_collected_files() {
     );
 }
 
+/// The entries of files join as bytes, like gzip files, also beside texts and without their
+/// first lines.
+#[test]
+fn collects_binary_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path().display();
+    let (a, b) = (b"h\n\x1f\x8b\x08\x00\n", b"h\n\xff\xe9\r\n\x00");
+    std::fs::write(directory.path().join("a.bin"), a).unwrap();
+    std::fs::write(directory.path().join("b.bin"), b).unwrap();
+    for (options, expected) in [
+        ("sort: { it.name }", [&a[..], b].concat()),
+        ("sort: { it.name }, skip: 1", [&a[2..], &b[2..]].concat()),
+        (
+            "sort: { it.name }, keepHeader: true, newLine: true",
+            [&a[..], b"\n", &b[2..], b"\n"].concat(),
+        ),
+        ("sort: false, seed: 'é'", ["é".as_bytes(), a, b].concat()),
+    ] {
+        run(&format!(
+            "channel.fromPath(['{d}/a.bin', '{d}/b.bin']).collectFile(name: 'all.gz', storeDir: '{d}', {options})"
+        ))
+        .unwrap();
+        let joined = std::fs::read(directory.path().join("all.gz")).unwrap();
+        assert_eq!(joined, expected, "{options}");
+    }
+    run(&format!(
+        "channel.of(['mixed', 'é\\n', file('{d}/a.bin')]).collectFile(sort: false, storeDir: '{d}')"
+    ))
+    .unwrap();
+    let mixed = std::fs::read(directory.path().join("mixed")).unwrap();
+    assert_eq!(mixed, ["é\n".as_bytes(), a].concat());
+}
+
 #[test]
 fn preserves_collection_sorting() {
     let directory = tempfile::tempdir().unwrap();

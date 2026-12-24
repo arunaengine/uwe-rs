@@ -142,6 +142,54 @@ fn recorded(path: &str, pick: impl Fn(&Value) -> bool) -> Value {
     found.find(|body| pick(body)).expect("a recorded request")
 }
 
+/// A task that gets no inputs starts in the work folder of its image, also in one that it may
+/// not write and through a link of the image, as CWL tools with a results file do.
+#[tokio::test]
+async fn starts_in_image() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeBatch::start(&folder.path().join("fake"));
+    let backend = backend(folder.path(), &fake);
+    let app = folder.path().join("image/app");
+    std::fs::create_dir_all(&app).expect("makes the folder");
+    std::fs::write(app.join("kept.txt"), "kept\n").expect("writes a file");
+    std::os::unix::fs::symlink("image", folder.path().join("link")).expect("links");
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(&app, mode(0o555)).expect("locks the folder");
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    let (staging, placement) = (Staging::default(), placement());
+    let mut lost = Vec::new();
+    for (name, place, results) in [
+        ("run-APP-1-1", "image/app", None),
+        ("run-APP-2-1", "image/app", Some("cwl.output.json")),
+        ("run-APP-3-1", "link/app", None),
+        ("run-APP-4-1", "link/app", Some("cwl.output.json")),
+    ] {
+        let mut spec = spec(&format!("cat kept.txt > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = Some(folder.path().join(place).to_string_lossy().into_owned());
+        spec.output_manifest = results.map(str::to_owned);
+        let job = Job {
+            name,
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        match backend.run(job, &CancellationToken::new()).await {
+            Ok(finished) => {
+                let output = std::fs::read_to_string(finished.local_path(&made));
+                assert_eq!(output.expect("the output"), "kept\n");
+            }
+            Err(error) => lost.push(format!("{place}, {results:?}: {error}")),
+        }
+    }
+    std::fs::set_permissions(&app, mode(0o755)).expect("unlocks the folder");
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
 /// Runs a task with an input through the fake, and compares the requests with those that
 /// nf-amazon sent for the same settings.
 #[tokio::test]

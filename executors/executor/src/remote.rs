@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
@@ -135,7 +135,8 @@ impl RemoteStage {
         let mut plan = Plan {
             directories: layout.directories,
             open,
-            work,
+            // The work folder of an image may be read-only, and stays as it is without inputs.
+            work: work.filter(|_| outside(job).next().is_some()),
             discovery,
             ..Plan::default()
         };
@@ -551,6 +552,18 @@ impl RemoteStage {
             headers: signed.headers,
         })
     }
+}
+
+/// Where a helper in the container of a task places things outside the folder of the attempt:
+/// at absolute paths, and in the work folder that the task names.
+pub fn outside(job: Job<'_>) -> impl Iterator<Item = PathBuf> {
+    // A task that runs as Kubernetes runs it only starts in the folder that it names.
+    let named = (job.spec.workdir.as_deref()).filter(|_| job.spec.run_as.is_none());
+    (job.staging.inputs.iter().map(|input| &input.path))
+        .chain(&job.staging.directories)
+        .chain(job.staging.direct.iter().map(|direct| &direct.path))
+        .filter(move |path| named.is_some() || path.starts_with('/'))
+        .map(move |path| Path::new(named.unwrap_or_default()).join(path))
 }
 
 /// The digest and size of a local file that attempts stage again and again, like an image

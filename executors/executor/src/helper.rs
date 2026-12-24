@@ -167,8 +167,12 @@ pub fn stage_in(folder: &Path, plan: &Plan) -> Result<(), String> {
 /// Uploads the numbered output files and then the control records that exist. A record in
 /// `control`, like the log of the job, comes before one that the task wrote.
 pub fn stage_out(folder: &Path, control: Option<&Path>, plan: &Plan) -> Result<(), String> {
-    if let Some(discovery) = &plan.discovery {
-        discover(folder, discovery, plan.files.len())?;
+    if let Some(mut discovery) = plan.discovery.clone() {
+        // The image may have a link on the way to the work folder that the task names.
+        if let Some(Ok(work)) = discovery.work.as_ref().map(std::fs::canonicalize) {
+            discovery.work = Some(work.to_string_lossy().into_owned());
+        }
+        discover(folder, &discovery, plan.files.len())?;
     }
     let client = client(None)?;
     // A multipart upload that holds no complete file goes away, also when an upload failed,

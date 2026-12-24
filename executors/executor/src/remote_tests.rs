@@ -240,6 +240,41 @@ async fn places_absolute_inputs() {
     assert!(root.join(WORK).is_dir());
 }
 
+/// The plan of a task that gets no inputs leaves its work folder out, as the image has it and
+/// an older helper on a node does not know the field.
+#[tokio::test]
+async fn leaves_image_folders() {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = RemoteStage {
+        objects: Store::local(folder.path()).unwrap(),
+        expiry: Duration::from_secs(60),
+        max_outputs: 8,
+        credentials: false,
+        cleanup: false,
+        multipart: None,
+    };
+    let mut spec = spec();
+    spec.workdir = Some("/app".into());
+    let inputs = [Vec::new(), vec!["made".to_owned()]];
+    for (directories, work) in inputs.into_iter().zip([None, Some("/app")]) {
+        let staging = Staging {
+            directories,
+            ..Staging::default()
+        };
+        let job = Job {
+            name: "image-1",
+            spec: &spec,
+            staging: &staging,
+            placement: &Placement::default(),
+        };
+        let root = Path::new("/tmp/uwe/image-1");
+        let planned = stage.plan_discovery(job, root, &[], &[], RECORDS, false, None, true);
+        let text = std::fs::read(folder.path().join(planned.await.unwrap().plan)).unwrap();
+        let plan: crate::helper::Plan = serde_json::from_slice(&text).unwrap();
+        assert_eq!(plan.work.as_deref(), work);
+    }
+}
+
 /// A binary for the jobs in the folder `folder`.
 fn binary(folder: &Path, bytes: &[u8]) -> Binary {
     let file = folder.join("uwe");

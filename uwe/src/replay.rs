@@ -8,7 +8,7 @@ use std::path::Path;
 use content_store::Store;
 use run_database::{Database, Log, RunStart, TaskDetail};
 use task_model::Digest;
-use workflow_graph::{Driver, DriverError, Engine, Language, Outcome, Task, Writable};
+use workflow_graph::{Driver, DriverError, Engine, Language, Outcome, Task, TaskId, Writable};
 
 use super::duration;
 use crate::arguments::Arguments;
@@ -341,6 +341,14 @@ struct Replay {
     outcome: Option<Outcome>,
 }
 
+impl Replay {
+    /// Whether the task ended with a code other than 0 that its workflow accepts.
+    fn accepted(&self) -> bool {
+        (self.task.iter().zip(&self.outcome))
+            .any(|(task, outcome)| task.success_codes.contains(&outcome.exit_code))
+    }
+}
+
 impl Driver for Replay {
     fn language(&self) -> Language {
         self.language
@@ -355,10 +363,13 @@ impl Driver for Replay {
         Ok(Vec::new())
     }
 
+    fn take_acceptance(&mut self, _task: TaskId, _attempt: u32) -> bool {
+        self.accepted()
+    }
+
     fn finish(&mut self) -> Result<(), DriverError> {
-        let accepts = |code| (self.task.iter()).any(|task| task.success_codes.contains(&code));
         match &self.outcome {
-            Some(outcome) if outcome.exit_code != 0 && !accepts(outcome.exit_code) => {
+            Some(outcome) if outcome.exit_code != 0 && !self.accepted() => {
                 Err(DriverError::new(format!(
                     "the replayed task failed with exit code {}",
                     outcome.exit_code
@@ -372,7 +383,7 @@ impl Driver for Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workflow_graph::{Input, TaskId};
+    use workflow_graph::Input;
 
     #[test]
     fn accepts_success_codes() {
@@ -391,6 +402,9 @@ mod tests {
                 ..Outcome::default()
             };
             driver.complete(outcome).unwrap();
+            // The record of the run shows another code than 0 as a success only with this.
+            let taken = driver.take_acceptance(TaskId(0), 1);
+            assert_eq!(taken, exit_code == 1, "exit {exit_code}");
             assert_eq!(driver.finish().is_ok(), accepted, "exit {exit_code}");
         }
     }

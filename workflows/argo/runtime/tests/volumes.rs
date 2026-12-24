@@ -296,7 +296,7 @@ fn keeps_host_links() {
 fn moves_folder_links() {
     let host = tempfile::tempdir().unwrap();
     shell(host.path(), FOLDER);
-    let first = "mkdir v3; echo 3 > v3/x; ln -sfn v3 current";
+    let first = "mkdir v3; echo 3 > v3/x; chmod 444 v3/x; ln -sfn v3 current";
     let second = "cat current/x > seen; echo n > current/new";
     let warnings = run_steps(host.path(), "", &[first, second], ":");
     let found = listed(host.path());
@@ -307,6 +307,9 @@ fn moves_folder_links() {
         );
     }
     assert!(!host.path().join("v2/new").exists(), "{found:?}");
+    // A store keeps its files read-only, those of the user stay writable.
+    let copied = std::fs::metadata(host.path().join("current/x")).unwrap();
+    assert_eq!(copied.permissions().mode() & 0o200, 0o200);
     let said = |text: &str| warnings.iter().any(|warning| warning.contains(text));
     assert!(said("current") && said("nowhere"), "{warnings:?}");
 }

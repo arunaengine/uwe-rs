@@ -716,7 +716,12 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path) -> std::io::Result<()> {
         return std::os::unix::fs::symlink(std::fs::read_link(file)?, copy);
     }
     if metadata.is_dir() {
-        return crate::archives::copy_tree(file, copy);
+        std::fs::create_dir(copy)?;
+        for entry in std::fs::read_dir(file)? {
+            let name = entry?.file_name();
+            stage_copy(&file.join(&name), &copy.join(&name), &target.join(&name))?;
+        }
+        return Ok(());
     }
     std::fs::copy(file, copy)?;
     let made = metadata.permissions().mode();

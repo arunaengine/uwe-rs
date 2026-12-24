@@ -1412,6 +1412,21 @@ impl Builder<'_> {
                 | "countFasta" | "countFastq",
                 [] | [Value::Closure(_)],
             ) => {
+                let paired = option(&options, "pe").is_some_and(|value| value.truth());
+                let elems = match option(&options, "elem") {
+                    Some(Value::List(_)) => indexes(&options, "elem").unwrap_or_default(),
+                    _ => positive(options.as_ref(), "elem").into_iter().collect(),
+                };
+                if paired && name != "splitFastq" {
+                    let message = format!("Unknown argument 'pe' for operator '{name}'");
+                    return Err(thrown(message));
+                }
+                if paired && !elems.is_empty() {
+                    return Err(thrown("Parameter `pe` and `elem` conflicts".into()));
+                }
+                if elems.iter().any(|elem| *elem > u32::MAX as usize) {
+                    return Err(thrown("Parameter `elem` has a negative index".into()));
+                }
                 // The count operators give the number of records in a value channel.
                 let counting = name.starts_with("count");
                 let output = self.network.channel(counting);
@@ -1445,7 +1460,8 @@ impl Builder<'_> {
                 let node = Split {
                     output,
                     splitter,
-                    elem: positive(options.as_ref(), "elem"),
+                    elems,
+                    paired,
                     each: match (rest, option(&options, "each")) {
                         ([Value::Closure(closure)], _) => Some(closure.clone()),
                         ([], Some(Value::Closure(closure))) => Some(closure),

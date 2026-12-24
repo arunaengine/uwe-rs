@@ -85,6 +85,24 @@ fn op<'a>(graph: &'a Json, path: &str) -> &'a Json {
     found.unwrap_or_else(|| panic!("op {path} in {graph}"))
 }
 
+/// Paired reads split in step in a compiled run too; what the op cannot split stays native.
+#[test]
+fn compiles_paired_splits() {
+    let pairs = "channel.fromFilePairs('*_{1,2}.fq', flat: true)";
+    for (options, pair) in [
+        ("pe: true", json!("auto")),
+        ("elem: [1, 2]", json!({"at": [1, 2]})),
+    ] {
+        let script = format!("workflow {{ {pairs}.splitFastq(by: 2, {options}).view() }}");
+        let document = full(&script);
+        let ops = graph(&document, "main")["ops"].as_array().unwrap();
+        let split = ops.iter().find_map(|op| op["kind"].get("split"));
+        assert_eq!(split.expect("a split")["pair"], pair, "{options}");
+    }
+    let compiled = compile("workflow { channel.of(['a', 'b']).splitText(elem: [0, 1]).view() }");
+    assert!(!compiled.full(), "wir pairs only FASTQ files");
+}
+
 /// The source text of the bytes that a scope names.
 fn scoped<'a>(script: &'a str, scope: &Json) -> &'a str {
     let start = scope["start"].as_u64().unwrap() as usize;

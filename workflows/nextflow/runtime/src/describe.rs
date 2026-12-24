@@ -2,6 +2,9 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use nextflow_evaluator::split::Format;
+use serde_json::json;
+
 use crate::export::{Callback, Criteria, Kind, Order, callback, value};
 use crate::files::CollectFile;
 use crate::keyed::{Combine, Cross, GroupTuple, Join};
@@ -195,9 +198,17 @@ pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
 }
 
 pub fn split(node: &Split) -> Result<Kind, String> {
+    let fastq = matches!(node.splitter.format, Format::Fastq(_));
+    let pair = match node.elems[..] {
+        _ if node.paired => Some(json!("auto")),
+        [] | [_] => None,
+        [first, second] if fastq && first != second => Some(json!({"at": [first, second]})),
+        _ => return Err("a split of several elements that are no FASTQ pair".into()),
+    };
     Ok(Kind::Split {
         splitter: node.splitter.clone(),
-        elem: node.elem,
+        elem: node.elems.first().copied().filter(|_| pair.is_none()),
+        pair,
         each: callback(&node.each)?,
         decompress: node.decompress,
         count: node.total.is_some(),

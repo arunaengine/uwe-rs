@@ -1231,3 +1231,58 @@ fn keeps_split_results() {
     ];
     assert_eq!(printed, expected);
 }
+
+/// `pe` and a list as `elem` split the files of a tuple in step, as Nextflow's `SplitOp` does.
+#[test]
+fn splits_paired_reads() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let reads = |mate: &str, count: usize| -> String {
+        (1..=count)
+            .map(|read| format!("@r{read}/{mate}\nAC\n+\nII\n"))
+            .collect()
+    };
+    for (name, count) in [("s_1.fq", 3), ("s_2.fq", 3), ("short_2.fq", 2)] {
+        let mate = if name == "s_1.fq" { "1" } else { "2" };
+        std::fs::write(directory.path().join(name), reads(mate, count)).expect("writes the file");
+    }
+    let d = directory.path().display();
+    let ids = "{ k, a, b -> [k, a, b].collect { (it instanceof Path ? it.text : it).findAll(/r\\d.\\d/) ?: it } }";
+    let expected = ["[s, [r1/1, r2/1], [r1/2, r2/2]]", "[s, [r3/1], [r3/2]]"];
+    for options in [
+        "pe: true",
+        "elem: [1, 2]",
+        "pe: true, file: true",
+        "pe: true, file: 'part'",
+    ] {
+        let body = format!(
+            "channel.fromFilePairs('{d}/s_{{1,2}}.fq', flat: true).splitFastq(by: 2, {options}).view {ids}"
+        );
+        assert_eq!(lines(&body), expected, "{options}");
+    }
+    let source = format!("channel.of(['s', file('{d}/s_1.fq'), file('{d}/short_2.fq')])");
+    for (operator, message) in [
+        (
+            "splitFastq(by: 2, pe: true)",
+            "the paired files have different numbers of records",
+        ),
+        (
+            "map { it[0..1] }.splitFastq(pe: true)",
+            "`pe` needs two files in every tuple",
+        ),
+        (
+            "splitFastq(pe: true, elem: 1)",
+            "Parameter `pe` and `elem` conflicts",
+        ),
+        (
+            "splitFastq(elem: [-1, -2])",
+            "Parameter `elem` has a negative index",
+        ),
+        (
+            "splitText(pe: true)",
+            "Unknown argument 'pe' for operator 'splitText'",
+        ),
+    ] {
+        let error = run(&format!("{source}.{operator}.view()")).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+}

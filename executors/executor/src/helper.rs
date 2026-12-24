@@ -572,7 +572,7 @@ fn download(
     match partial.persist_noclobber(path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(format!("{} is placed twice", path.display()))
+            Err(format!("{} is there already", path.display()))
         }
         Err(error) => Err(error.error.to_string()),
     }

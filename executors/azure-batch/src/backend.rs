@@ -169,7 +169,9 @@ fn admit(job: Job<'_>, spec: &TaskSpec) -> Result<(), ExecutorError> {
         return refuse("Azure Batch runs only tasks of one container");
     }
     if spec.run_as.is_some() {
-        return refuse("Azure Batch runs a task as a user of its pool; set run_as of the pool");
+        return refuse(
+            "Azure Batch runs a task as a user of its pool, not as the user of its image",
+        );
     }
     Ok(())
 }

@@ -4,7 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use config_file::{ConfigError, Table};
+use task_model::{RunAs, TaskSpec};
 
+use crate::daemon::DAEMON_ENV;
+use crate::job::ExecutorError;
+use crate::registry::ImageConfigs;
 use crate::wrapper::timed;
 
 /// The folder of the container where each job makes the folder of its attempt, by default.
@@ -43,6 +47,35 @@ pub fn helper(table: &Table<'_>) -> Result<Option<Helper>, ConfigError> {
             "takes no helper_url; name the binary on the hosts or the address to download",
         )),
     }
+}
+
+/// Refuses what a job of `service` cannot do for an Argo task, as it runs as the user of its
+/// image and keeps the entrypoint of its image around its command.
+pub async fn admit(
+    service: &str,
+    spec: &TaskSpec,
+    configs: &ImageConfigs,
+) -> Result<(), ExecutorError> {
+    let refuse = |why: &str| Err(ExecutorError::Unsupported(format!("{service} {why}")));
+    if spec.environment.contains_key(DAEMON_ENV) {
+        return refuse("cannot run a daemon, which other tasks reach and the run stops");
+    }
+    let Some(run_as) = spec.run_as else {
+        return Ok(());
+    };
+    if run_as != RunAs::default() {
+        return refuse(
+            "runs a task as the user of its image; it cannot set runAsUser or runAsGroup",
+        );
+    }
+    if let Some(image) = spec.image.as_ref().filter(|_| !spec.replaces_entrypoint)
+        && !configs.get(&image.reference).await?.entrypoint.is_empty()
+    {
+        return refuse(
+            "cannot give the arguments of a container without a command to the entrypoint of its image",
+        );
+    }
+    Ok(())
 }
 
 /// Where the job gets the helper.
@@ -131,6 +164,43 @@ fn same_machine(machine: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Argo task that leaves the user to its image runs, unless it gives arguments to the
+    /// entrypoint of the image; every other user and daemons are refused.
+    #[tokio::test]
+    async fn admits_argo_tasks() {
+        let entrypoint = |words: &[&str]| crate::registry::ImageConfig {
+            entrypoint: words.iter().map(|word| (*word).to_owned()).collect(),
+            ..Default::default()
+        };
+        let known = [("plain", entrypoint(&[])), ("tool", entrypoint(&["/tool"]))];
+        let configs = ImageConfigs::known(known.map(|(name, config)| (name.to_owned(), config)));
+        let user = |user| Some(RunAs { user, group: None });
+        for (run_as, replaces, image, daemon, refusal) in [
+            (None, false, "tool", false, ""),
+            (user(None), true, "tool", false, ""),
+            (user(None), false, "plain", false, ""),
+            (user(None), false, "tool", false, "to the entrypoint"),
+            (user(Some(0)), true, "plain", false, "runAsUser"),
+            (user(None), true, "plain", true, "daemon"),
+        ] {
+            let mut spec: TaskSpec = serde_json::from_value(serde_json::json!({
+                "format": task_model::FORMAT, "namespace": "", "image": {"reference": image, "platform": null},
+                "arguments": ["a"], "workdir": null, "environment": {}, "inputs": [],
+                "outputs": [], "stdin": null, "replaces_entrypoint": replaces,
+            }))
+            .expect("a specification");
+            spec.run_as = run_as;
+            if daemon {
+                let settings = task_model::EnvironmentValue::Literal("{}".into());
+                spec.environment.insert(DAEMON_ENV.into(), settings);
+            }
+            let admitted = admit("Service", &spec, &configs).await;
+            let message = admitted.map_or_else(|error| error.to_string(), |()| String::new());
+            let expected = message.is_empty() == refusal.is_empty() && message.contains(refusal);
+            assert!(expected, "{refusal:?}: {message:?}");
+        }
+    }
 
     #[test]
     fn runs_through_helper() {

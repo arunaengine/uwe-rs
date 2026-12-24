@@ -123,6 +123,7 @@ impl Backend for NomadBackend {
         }
         let mut spec = job.spec.clone();
         self.admit(job, &spec)?;
+        executor::batch::admit("Nomad", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if spec.arguments.is_empty() {
             // Nomad runs the entrypoint of the image around the command of the job.
@@ -174,8 +175,10 @@ impl NomadBackend {
         if !spec.containers.is_empty() {
             return refuse("the Nomad executor runs only tasks of one container");
         }
-        if spec.run_as.is_some() {
-            return refuse("the Nomad executor runs a task as the user of uwe or of its image");
+        if spec.run_as.is_some() && self.stage.is_none() {
+            return refuse(
+                "Nomad runs a task on shared folders as the user of uwe, not of its image",
+            );
         }
         Ok(())
     }
@@ -264,7 +267,7 @@ impl NomadBackend {
             name: job.name,
             image,
             root: &root,
-            workdir: spec.workdir.as_deref(),
+            workdir: spec.workdir.as_deref().filter(|_| spec.run_as.is_none()),
             mounts: &[],
             owner: (0, 0),
             cpus: job.placement.cpus.max(1),

@@ -136,6 +136,7 @@ impl Backend for BatchBackend {
         }
         let mut spec = job.spec.clone();
         self.admit(job, &spec)?;
+        executor::batch::admit("AWS Batch", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if spec.arguments.is_empty() {
             // AWS Batch runs the entrypoint of the image around the command of every job.
@@ -171,9 +172,6 @@ impl BatchBackend {
         if !spec.containers.is_empty() {
             return refuse("AWS Batch runs only tasks of one container");
         }
-        if spec.run_as.is_some() {
-            return refuse("AWS Batch runs a task as the user of its image; it cannot set one");
-        }
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if image.reference.starts_with("job-definition://") {
             return refuse(
@@ -206,7 +204,7 @@ impl BatchBackend {
             name: job.name,
             image,
             root: &root,
-            workdir: spec.workdir.as_deref(),
+            workdir: spec.workdir.as_deref().filter(|_| spec.run_as.is_none()),
             mounts: &[],
             owner: (0, 0),
             cpus: job.placement.cpus.max(1),

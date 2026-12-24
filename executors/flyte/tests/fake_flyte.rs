@@ -192,6 +192,38 @@ async fn runs_flyte_tasks() {
     );
 }
 
+/// A task that runs as Kubernetes runs it takes the user of its image, and no other one.
+#[tokio::test]
+async fn keeps_image_users() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeFlyte::start(&folder.path().join("fake"));
+    let backend = backend(folder.path(), &fake, None);
+    let mut spec = spec("echo hello > out.txt");
+    (spec.replaces_entrypoint, spec.workdir) = (true, Some("/tmp".into()));
+    spec.outputs[0].pattern = format!("{}/out.txt", folder.path().display());
+    spec.arguments[2] = format!("pwd > '{}'", spec.outputs[0].pattern);
+    spec.run_as = Some(task_model::RunAs::default());
+    let empty = Staging::default();
+    let finished = run(&backend, "run-IMAGE-1-1", &spec, &empty)
+        .await
+        .expect("ends");
+    let output = std::fs::read_to_string(finished.local_path(&spec.outputs[0].pattern));
+    assert_eq!(
+        output.expect("the output"),
+        "/tmp\n",
+        "it starts in its folder"
+    );
+    spec.run_as = Some(task_model::RunAs {
+        user: Some(5),
+        group: None,
+    });
+    let refused = run(&backend, "run-IMAGE-2-1", &spec, &empty).await;
+    assert!(
+        matches!(refused, Err(ExecutorError::Unsupported(_))),
+        "{refused:?}"
+    );
+}
+
 /// A run that cannot start the helper fails as a failure of the machine, with the end of its
 /// log from the log stream.
 #[tokio::test]

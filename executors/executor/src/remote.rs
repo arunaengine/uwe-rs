@@ -112,10 +112,21 @@ impl RemoteStage {
         mut discovery: Option<Discovery>,
         within: bool,
     ) -> Result<Planned, ExecutorError> {
+        // Such an output, like a volume at `/tmp`, would hold a copy of itself.
+        let holds = |rule: &&task_model::OutputRule| within && root.starts_with(&rule.pattern);
+        if let Some(rule) = job.spec.outputs.iter().find(holds) {
+            return Err(ExecutorError::Unsupported(format!(
+                "the output {} holds the folder of the task, {}; set another task_folder",
+                rule.pattern,
+                root.display()
+            )));
+        }
         let prefix = crate::capture::attempt_prefix(job)?;
         let layout = self.upload(job, root, extra, files).await?;
         let own = || root.join(WORK).to_string_lossy().into_owned();
-        let work = (job.spec.workdir.clone())
+        // A task that runs as Kubernetes runs it only starts in the folder that it names.
+        let named = (job.spec.workdir.clone()).filter(|_| job.spec.run_as.is_none());
+        let work = named
             .or_else(|| (!layout.mounts.is_empty()).then(own))
             .filter(|_| within);
         if let Some(discovery) = &mut discovery {

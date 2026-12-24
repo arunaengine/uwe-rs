@@ -295,6 +295,53 @@ async fn runs_staged_jobs() {
     );
 }
 
+/// A task that runs as Kubernetes runs it takes the user of its image, and no other one.
+#[tokio::test]
+async fn keeps_image_users() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeGoogle::start(&folder.path().join("fake"));
+    let backend = backend(folder.path(), &fake);
+    let mut spec = spec("echo hello > out.txt");
+    (spec.replaces_entrypoint, spec.workdir) = (true, Some("/tmp".into()));
+    spec.outputs[0].pattern = format!("{}/out.txt", folder.path().display());
+    spec.arguments[2] = format!("pwd > '{}'", spec.outputs[0].pattern);
+    spec.run_as = Some(task_model::RunAs::default());
+    let (empty, placement) = (Staging::default(), placement());
+    let job = Job {
+        name: "run-IMAGE-1-1",
+        spec: &spec,
+        staging: &empty,
+        placement: &placement,
+    };
+    let finished = backend
+        .run(job, &CancellationToken::new())
+        .await
+        .expect("ends");
+    let output = std::fs::read_to_string(finished.local_path(&spec.outputs[0].pattern));
+    assert_eq!(
+        output.expect("the output"),
+        "/tmp\n",
+        "it starts in its folder"
+    );
+    let other = TaskSpec {
+        run_as: Some(task_model::RunAs {
+            user: Some(5),
+            group: None,
+        }),
+        ..spec.clone()
+    };
+    let job = Job {
+        name: "run-IMAGE-2-1",
+        spec: &other,
+        ..job
+    };
+    let refused = backend.run(job, &CancellationToken::new()).await;
+    assert!(
+        matches!(refused, Err(ExecutorError::Unsupported(_))),
+        "{refused:?}"
+    );
+}
+
 /// A cancelled task deletes its job, which stops it.
 #[tokio::test]
 async fn cancels_running_jobs() {

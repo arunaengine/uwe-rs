@@ -197,7 +197,9 @@ impl JarviceBackend {
             return refuse("the JARVICE executor runs only tasks of one container");
         }
         if spec.run_as.is_some() {
-            return refuse("the JARVICE executor runs a task as the user of its job");
+            return refuse(
+                "JARVICE runs a task as the user of its job, not as the user of its image",
+            );
         }
         Ok(())
     }

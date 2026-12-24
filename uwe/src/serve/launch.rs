@@ -287,6 +287,11 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "run {id} took its parameters from a file; repeat it with `uwe repeat {id}`"
         )));
     }
+    if let Some(preset) = &given.preset {
+        return Err(Refusal::failed(format!(
+            "run {id} took values from the preset {preset}; start it with `uwe run -preset {preset}`"
+        )));
+    }
     if let Some(option) = unkept(&given, &configured(backend)?) {
         return Err(Refusal::failed(format!(
             "a repeat from this page would lose `{option}` of run {id}; use `uwe repeat {id}`"
@@ -519,13 +524,14 @@ mod tests {
         ];
         // A line that does not read, one that names only the run it repeats, one whose
         // parameters are in a file, and options that a request has no field for.
-        let refused: [&[&str]; 7] = [
+        let refused: [&[&str]; 8] = [
             &["run", "main.nf", "-no-network", "-gone"],
             &["repeat", "offline"],
             &["run", "main.nf", "-inputs", "params.json"],
             &["run", "main.nf", "--until", "align", "--"],
             &["run", "main.nf", "-task-minutes", "30"],
             &["run", "main.nf", "-strict-provenance"],
+            &["run", "--preset", "demo", "--"],
             &["run", "Snakefile", "one.txt", "two.txt"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {

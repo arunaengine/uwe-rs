@@ -1469,6 +1469,12 @@ pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool
     })
 }
 
+/// Whether an output pattern can take hidden files or files in hidden folders.
+pub(crate) fn names_hidden(pattern: &str, options: &Value) -> bool {
+    option(options, "hidden").is_some_and(|value| value.truth())
+        || (alternatives(pattern).iter()).any(|pattern| format!("/{pattern}").contains("/."))
+}
+
 /// The patterns that a glob with choices like `{a,b}.txt` stands for.
 fn alternatives(pattern: &str) -> Vec<String> {
     let group = pattern.split_once('{').and_then(|(before, rest)| {

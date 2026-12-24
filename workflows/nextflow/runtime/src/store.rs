@@ -9,7 +9,10 @@ use nextflow_evaluator::interpreter::{
 };
 use nextflow_evaluator::value::{PathValue, Value};
 
-use crate::process::{TaskOutcome, output_matches, output_type};
+use crate::process::{TaskOutcome, names_hidden, output_matches, output_type};
+
+/// The start of the name of a folder that holds a copy into the store until it is complete.
+const STORING: &str = ".storing-";
 
 pub(crate) fn directory(directives: &[TaskDirective], host: &mut dyn Host) -> Option<PathValue> {
     let value = directives
@@ -53,7 +56,7 @@ pub(crate) fn files(
                     let mut listed = |file_type| {
                         let options = GlobOptions {
                             file_type,
-                            hidden: Some(true),
+                            hidden: Some(names_hidden(pattern, options)),
                             ..GlobOptions::default()
                         };
                         glob::glob(host, &directory.resolve(pattern).uri(), &options)
@@ -68,7 +71,8 @@ pub(crate) fn files(
                     for path in listed(kind)? {
                         let name = named(&path);
                         let known = stored.files.iter().any(|(known, _)| known == &name);
-                        if !known && output_matches(pattern, options, &name) {
+                        let ready = !name.split('/').any(|part| part.starts_with(STORING));
+                        if !known && ready && output_matches(pattern, options, &name) {
                             stored.files.push((name, path));
                         }
                     }
@@ -126,7 +130,7 @@ fn copy(source: &PathValue, target: &PathValue, host: &mut dyn Host) -> Result<(
     let parent = path.parent().unwrap_or(std::path::Path::new("/"));
     std::fs::create_dir_all(parent).map_err(failed)?;
     let ready = tempfile::Builder::new()
-        .prefix(".storing-")
+        .prefix(STORING)
         .tempdir_in(parent)
         .map_err(failed)?;
     let staged = ready.path().join("content");

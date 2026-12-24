@@ -177,8 +177,8 @@ fn run_steps(host: &Path, mounts: &str, scripts: &[&str], during: &str) -> Vec<S
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let (mut steps, mut templates) = (String::new(), String::new());
-    for index in 0..scripts.len() {
-        let group = if scripts[index].starts_with('&') {
+    for (index, script) in scripts.iter().enumerate() {
+        let group = if script.starts_with('&') {
             "      -"
         } else {
             "    - -"

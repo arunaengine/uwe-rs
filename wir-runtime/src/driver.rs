@@ -2145,21 +2145,10 @@ fn deliver(
                     .or_else(|| location.rsplit('/').next())
                     .unwrap_or("output");
                 let inside = local.starts_with(root);
-                // A basename like `../outside` never leads out of the output folder.
-                let placed = |names: &[&str]| {
-                    workflow_graph::files::place(root, names)
-                        .map_err(|error| format!("the output file {name:?}: {error}"))
-                };
-                let mut place = match inside {
+                let place = match inside {
                     true => local.clone(),
-                    false => placed(&[name])?,
+                    false => numbered(root, name, &local, places)?,
                 };
-                // As the CWL driver does, a later file of a taken name goes to a numbered folder.
-                let mut number = 2;
-                while !inside && places.get(&place).is_some_and(|other| *other != local) {
-                    place = placed(&[&format!("{name}-{number}"), name])?;
-                    number += 1;
-                }
                 if let Some(other) = places.insert(place.clone(), local.clone())
                     && other != local
                 {
@@ -2189,12 +2178,14 @@ fn deliver(
             {
                 // A folder without a location is made of what it lists.
                 let name = object.get("basename").and_then(Json::as_str);
-                let name = name.unwrap_or("output");
-                let folder = workflow_graph::files::place(root, &[name])
-                    .map_err(|error| format!("the output folder {name:?}: {error}"))?;
+                let folder = numbered(root, name.unwrap_or("output"), Path::new(""), places)?;
+                let shown = folder.display();
                 if folder.is_symlink() {
-                    let folder = folder.display();
-                    return Err(format!("the output folder {folder} is a symbolic link"));
+                    return Err(format!("the output folder {shown} is a symbolic link"));
+                }
+                if !root.to_string_lossy().contains("://") {
+                    std::fs::create_dir_all(&folder)
+                        .map_err(|error| format!("cannot make {shown}: {error}"))?;
                 }
                 deliver(&mut listing, &folder, deliveries, places)?;
                 let location = Json::String(folder.to_string_lossy().into_owned());
@@ -2220,6 +2211,33 @@ fn deliver(
         _ => {}
     }
     Ok(())
+}
+
+/// The place of `name` in `root`. As the CWL driver does, a later file of a name that another
+/// source has taken, or whose folder holds one, goes to a numbered folder.
+fn numbered(
+    root: &Path,
+    name: &str,
+    source: &Path,
+    places: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, String> {
+    // A basename like `../outside` never leads out of the output folder.
+    let placed = |names: &[&str]| {
+        workflow_graph::files::place(root, names)
+            .map_err(|error| format!("the output file {name:?}: {error}"))
+    };
+    let taken = |place: &Path| {
+        (places.range::<Path, _>((Bound::Included(place), Bound::Unbounded)))
+            .take_while(|(other, _)| other.starts_with(place))
+            .any(|(_, other)| other != source)
+    };
+    let mut place = placed(&[name])?;
+    let mut number = 2;
+    while taken(&place) {
+        place = placed(&[&format!("{name}-{number}"), name])?;
+        number += 1;
+    }
+    Ok(place)
 }
 
 /// Refuses a delivery to a place that holds, or lies in, another place of `places`: copying
@@ -2299,6 +2317,19 @@ mod tests {
         let place = |name: &str| root.path().join(name).to_string_lossy().into_owned();
         assert_eq!(targets, [place("d/b.txt"), place("d/sub/c.txt")]);
         assert_eq!(value["location"], place("d"));
+        // Another folder of the name, listed or not, gets a numbered folder, as natively.
+        let mut value = folder("d", Json::Array(vec![file("/store/other/b.txt")]));
+        deliver(&mut value, root.path(), &mut deliveries, &mut places).expect("delivers");
+        assert_eq!(value["listing"][0]["location"], place("d-2/d/b.txt"));
+        let mut value = serde_json::json!({"class": "Directory", "location": "/store/d"});
+        deliver(&mut value, root.path(), &mut deliveries, &mut places).expect("delivers");
+        assert_eq!(value["location"], place("d-3/d"));
+        nested(&deliveries, &places).expect("places of their own");
+        let mut value = folder("empty", Json::Array(Vec::new()));
+        deliver(&mut value, root.path(), &mut deliveries, &mut places).expect("delivers");
+        assert!(root.path().join("empty").is_dir());
+        std::fs::remove_dir_all(root.path().join("d")).expect("removes the folder");
+        places.clear();
         let away = tempfile::tempdir().expect("a folder");
         std::os::unix::fs::symlink(away.path(), root.path().join("d")).expect("links");
         let mut value = folder("d", Json::Array(vec![file("/store/b.txt")]));

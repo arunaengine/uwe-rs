@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{Client, NomadError};
 use crate::job::{Artifact, Shape, TASK};
+use crate::options::Options;
 use crate::outcome::{Ended, Seen, finish, machine, seen, unplaceable};
 use crate::settings::{Cleanup, Settings};
 
@@ -123,6 +124,7 @@ impl Backend for NomadBackend {
         }
         let mut spec = job.spec.clone();
         self.admit(job, &spec)?;
+        executor::batch::admit("Nomad", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if spec.arguments.is_empty() {
             // Nomad runs the entrypoint of the image around the command of the job.
@@ -174,14 +176,17 @@ impl NomadBackend {
         if !spec.containers.is_empty() {
             return refuse("the Nomad executor runs only tasks of one container");
         }
-        if spec.run_as.is_some() {
-            return refuse("the Nomad executor runs a task as the user of uwe or of its image");
+        if spec.run_as.is_some() && self.stage.is_none() {
+            return refuse(
+                "Nomad runs a task on shared folders as the user of uwe, not of its image",
+            );
         }
-        let absolute = (job.staging.inputs.iter().map(|input| &input.path))
-            .chain(&job.staging.directories)
-            .any(|path| path.starts_with('/'));
-        if absolute && self.stage.is_some() {
-            return refuse("Nomad object-store staging cannot place inputs at absolute paths");
+        if self.stage.is_some() {
+            let options = Options::of(job.placement).map_err(ExecutorError::Unsupported)?;
+            let volumes = [&self.settings.volumes, &options.volumes];
+            executor::batch::confine(job, executor::batch::VOLUME, |path| {
+                (volumes.into_iter().flatten()).any(|volume| path.starts_with(&volume.path))
+            })?;
         }
         Ok(())
     }
@@ -270,7 +275,7 @@ impl NomadBackend {
             name: job.name,
             image,
             root: &root,
-            workdir: spec.workdir.as_deref(),
+            workdir: spec.workdir.as_deref().filter(|_| spec.run_as.is_none()),
             mounts: &[],
             owner: (0, 0),
             cpus: job.placement.cpus.max(1),
@@ -292,7 +297,7 @@ impl NomadBackend {
         let discovery = executor::helper::Discovery::of(spec, job.staging);
         let extra = [("control/wrapper.sh", script)];
         let planned = stage
-            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery)
+            .plan_discovery(job, &root, &extra, &[], RECORDS, false, discovery, true)
             .await?;
         *staged = Some((planned.prefix.clone(), planned.plan.clone()));
         let time = job.placement.time_seconds;

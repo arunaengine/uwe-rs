@@ -100,6 +100,7 @@ pub fn fingerprint(task: &Task, states: &[Option<InputState>]) -> String {
         resources: Resources::default(),
         after: Vec::new(),
         site: None,
+        mounts: Vec::new(),
         ..task.clone()
     };
     let mut hasher = Sha256::new();

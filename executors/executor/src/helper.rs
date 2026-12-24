@@ -50,6 +50,14 @@ pub struct Plan {
     /// than the helper.
     #[serde(default)]
     pub open: bool,
+    /// The work folder of the task, for a helper in its container, where nothing is mounted:
+    /// what goes to `work/` goes there, and what goes to `mounts/` to its absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+    /// The folders of the container that a mount hides elsewhere, like the volumes of Argo. Here
+    /// the files of the image would mix with theirs, so the image may have none in them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<Discovery>,
     /// The multipart uploads for output files above `threshold`, one for each such file.
@@ -146,13 +154,21 @@ pub fn main(arguments: &[String]) -> Result<(), String> {
 /// Paths must stay in the folder, and no symbolic link on the way is followed.
 pub fn stage_in(folder: &Path, plan: &Plan) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let filled = |place: &&String| {
+        std::fs::read_dir(place).is_ok_and(|mut entries| entries.next().is_some())
+    };
+    if let Some(place) = plan.hidden.iter().find(filled) {
+        return Err(format!(
+            "the image has files in {place}, which would mix with those of the volume or input there"
+        ));
+    }
     let client = client(Some(IDLE))?;
     for directory in &plan.directories {
-        let path = inside(folder, directory)?;
+        let path = placed(folder, plan, directory)?;
         make_folders(folder, &path, plan.open)?;
     }
     for input in &plan.inputs {
-        let path = inside(folder, &input.path)?;
+        let path = placed(folder, plan, &input.path)?;
         make_folders(folder, path.parent().expect("a parent"), plan.open)?;
         retried(|| download(&client, input, &path, plan.open))
             .map_err(|error| format!("cannot download {}: {error}", input.path))?;
@@ -163,8 +179,12 @@ pub fn stage_in(folder: &Path, plan: &Plan) -> Result<(), String> {
 /// Uploads the numbered output files and then the control records that exist. A record in
 /// `control`, like the log of the job, comes before one that the task wrote.
 pub fn stage_out(folder: &Path, control: Option<&Path>, plan: &Plan) -> Result<(), String> {
-    if let Some(discovery) = &plan.discovery {
-        discover(folder, discovery, plan.files.len())?;
+    if let Some(mut discovery) = plan.discovery.clone() {
+        // The image may have a link on the way to the work folder that the task names.
+        if let Some(Ok(work)) = discovery.work.as_ref().map(std::fs::canonicalize) {
+            discovery.work = Some(work.to_string_lossy().into_owned());
+        }
+        discover(folder, &discovery, plan.files.len())?;
     }
     let client = client(None)?;
     // A multipart upload that holds no complete file goes away, also when an upload failed,
@@ -462,14 +482,29 @@ fn inside(folder: &Path, relative: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Where stage-in puts `relative`: in `folder`, or where the task looks in its container.
+fn placed(folder: &Path, plan: &Plan, relative: &str) -> Result<PathBuf, String> {
+    let path = inside(folder, relative)?;
+    let Some(work) = &plan.work else {
+        return Ok(path);
+    };
+    let places = [(crate::WORK, work.as_str()), (crate::job::MOUNTS, "/")];
+    let found = (places.iter()).find_map(|(name, place)| {
+        let rest = path.strip_prefix(folder.join(name)).ok()?;
+        Some(Path::new(place).join(rest))
+    });
+    Ok(found.unwrap_or(path))
+}
+
 /// Makes the folders from `folder` down to `path`, refusing links and files on the way.
+/// Outside `folder` are the places of the container, where links of its image count.
 fn make_folders(folder: &Path, path: &Path, open: bool) -> Result<(), String> {
+    let Ok(inner) = path.strip_prefix(folder) else {
+        return std::fs::create_dir_all(path)
+            .map_err(|error| format!("cannot make {} in the container: {error}", path.display()));
+    };
     let mut current = folder.to_owned();
-    for part in path
-        .strip_prefix(folder)
-        .expect("a path in the folder")
-        .components()
-    {
+    for part in inner.components() {
         current.push(part);
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -553,7 +588,7 @@ fn download(
     match partial.persist_noclobber(path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(format!("{} is placed twice", path.display()))
+            Err(format!("{} is there already", path.display()))
         }
         Err(error) => Err(error.error.to_string()),
     }

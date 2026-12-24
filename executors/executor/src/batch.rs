@@ -3,8 +3,14 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use config_file::{ConfigError, Table};
+use std::path::Path;
 
+use config_file::{ConfigError, Table};
+use task_model::{RunAs, TaskSpec};
+
+use crate::daemon::DAEMON_ENV;
+use crate::job::{ExecutorError, Job};
+use crate::registry::ImageConfigs;
 use crate::wrapper::timed;
 
 /// The folder of the container where each job makes the folder of its attempt, by default.
@@ -44,6 +50,66 @@ pub fn helper(table: &Table<'_>) -> Result<Option<Helper>, ConfigError> {
         )),
     }
 }
+
+/// Refuses what a job of `service` cannot do for an Argo task, as it runs as the user of its
+/// image and keeps the entrypoint of its image around its command.
+pub async fn admit(
+    service: &str,
+    spec: &TaskSpec,
+    configs: &ImageConfigs,
+) -> Result<(), ExecutorError> {
+    let refuse = |why: &str| Err(ExecutorError::Unsupported(format!("{service} {why}")));
+    if spec.environment.contains_key(DAEMON_ENV) {
+        return refuse("cannot run a daemon, which other tasks reach and the run stops");
+    }
+    let Some(run_as) = spec.run_as else {
+        return Ok(());
+    };
+    if run_as != RunAs::default() {
+        return refuse(
+            "runs a task as the user of its image; it cannot set runAsUser or runAsGroup",
+        );
+    }
+    let made = spec.outputs.iter().map(|rule| &rule.pattern);
+    if made
+        .chain(spec.inputs.iter().map(|input| &input.path))
+        .any(|path| !path.starts_with('/'))
+    {
+        return refuse("cannot take a relative path of an Argo task; name absolute paths");
+    }
+    if let Some(image) = spec.image.as_ref().filter(|_| !spec.replaces_entrypoint)
+        && !configs.get(&image.reference).await?.entrypoint.is_empty()
+    {
+        return refuse(
+            "cannot give the arguments of a container without a command to the entrypoint of its image",
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a task that needs files at a path that is `closed` to them, with `message`, whose
+/// `{}` stands for the path.
+pub fn confine(
+    job: Job<'_>,
+    message: &str,
+    closed: impl Fn(&Path) -> bool,
+) -> Result<(), ExecutorError> {
+    match crate::remote::outside(job).find(|path| closed(path)) {
+        None => Ok(()),
+        Some(path) => Err(ExecutorError::Unsupported(
+            message.replace("{}", &path.to_string_lossy()),
+        )),
+    }
+}
+
+/// Whether the user that a service runs a task as may not write there, as all may in `/tmp`.
+pub fn foreign(path: &Path) -> bool {
+    !path.starts_with("/tmp")
+}
+
+/// Why a task whose files would stay on a volume of the settings does not run.
+pub const VOLUME: &str =
+    "a volume of the settings holds {}, where the files of the task would stay";
 
 /// Where the job gets the helper.
 #[derive(Clone, Copy, Debug)]
@@ -106,7 +172,7 @@ pub fn command(root: &str, plan: &str, source: Source<'_>, seconds: Option<u64>)
             words.extend([path.to_owned(), sha256.to_owned()]);
         }
     }
-    let run = timed("sh \"$1/control/wrapper.sh\"", seconds).replace('\n', "\n    ");
+    let run = timed("sh \"$1/control/wrapper.sh\" within", seconds).replace('\n', "\n    ");
     script.push_str(&format!(
         "if \"$helper\" __stage in \"$1\" \"$2\"; then\n    {}\nelse\n    status=125\nfi\n\
          \"$helper\" __stage out \"$1\" || exit 125\nexit \"$status\"\n",
@@ -132,6 +198,52 @@ fn same_machine(machine: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    /// An Argo task that leaves the user to its image runs, unless it gives arguments to the
+    /// entrypoint of the image; every other user and daemons are refused.
+    #[tokio::test]
+    async fn admits_argo_tasks() {
+        let entrypoint = |words: &[&str]| crate::registry::ImageConfig {
+            entrypoint: words.iter().map(|word| (*word).to_owned()).collect(),
+            ..Default::default()
+        };
+        let known = [("plain", entrypoint(&[])), ("tool", entrypoint(&["/tool"]))];
+        let configs = ImageConfigs::known(known.map(|(name, config)| (name.to_owned(), config)));
+        let user = |user| Some(RunAs { user, group: None });
+        for (run_as, replaces, image, daemon, refusal) in [
+            (None, false, "tool", false, ""),
+            (user(None), true, "relative", false, "a relative path"),
+            (user(None), true, "tool", false, ""),
+            (user(None), false, "plain", false, ""),
+            (user(None), false, "tool", false, "to the entrypoint"),
+            (user(Some(0)), true, "plain", false, "runAsUser"),
+            (user(None), true, "plain", true, "daemon"),
+        ] {
+            let mut spec: TaskSpec = serde_json::from_value(serde_json::json!({
+                "format": task_model::FORMAT, "namespace": "", "image": {"reference": image, "platform": null},
+                "arguments": ["a"], "workdir": null, "environment": {}, "inputs": [],
+                "outputs": [], "stdin": null, "replaces_entrypoint": replaces,
+            }))
+            .expect("a specification");
+            spec.run_as = run_as;
+            let pattern = if image == "relative" {
+                "out.txt"
+            } else {
+                "/tmp/out.txt"
+            };
+            spec.outputs = vec![task_model::OutputRule {
+                pattern: pattern.into(),
+            }];
+            if daemon {
+                let settings = task_model::EnvironmentValue::Literal("{}".into());
+                spec.environment.insert(DAEMON_ENV.into(), settings);
+            }
+            let admitted = admit("Service", &spec, &configs).await;
+            let message = admitted.map_or_else(|error| error.to_string(), |()| String::new());
+            let expected = message.is_empty() == refusal.is_empty() && message.contains(refusal);
+            assert!(expected, "{refusal:?}: {message:?}");
+        }
+    }
+
     #[test]
     fn runs_through_helper() {
         let words = command("/tmp/uwe/a", "https://plan", Source::Path("/opt/uwe"), None);
@@ -142,7 +254,7 @@ mod tests {
         );
         let expected = "mkdir -p \"$1\" || exit 125\nhelper=\"$3\"\n\
             if \"$helper\" __stage in \"$1\" \"$2\"; then\n    \
-            sh \"$1/control/wrapper.sh\"\n    status=$?\nelse\n    status=125\nfi\n\
+            sh \"$1/control/wrapper.sh\" within\n    status=$?\nelse\n    status=125\nfi\n\
             \"$helper\" __stage out \"$1\" || exit 125\nexit \"$status\"\n";
         assert_eq!(words[2], expected);
         let source = Source::Download {

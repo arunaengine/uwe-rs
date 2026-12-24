@@ -57,6 +57,70 @@ fn places_checked_inputs() {
     assert_eq!(metadata.permissions().mode() & 0o777, 0o666);
 }
 
+/// In the container of a task, inputs go to the work folder that it names and to their absolute
+/// paths, also through a link of the image, and the wrapper stays in the folder of the attempt.
+#[test]
+fn fills_container_folders() {
+    let store = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    std::fs::create_dir(image.path().join("run")).unwrap();
+    std::os::unix::fs::symlink("run", image.path().join("link")).unwrap();
+    let work = image.path().join("link/task");
+    let given = image.path().join("given/in.txt");
+    let plan = Plan {
+        inputs: vec![
+            input(store.path(), "work/inputs/in.txt", b"input", false),
+            input(
+                store.path(),
+                &format!("mounts{}", given.display()),
+                b"given",
+                false,
+            ),
+            input(store.path(), "control/wrapper.sh", b"wrapper", false),
+        ],
+        directories: vec!["work".into(), "work/empty".into()],
+        work: Some(work.to_string_lossy().into_owned()),
+        ..Plan::default()
+    };
+    stage_in(folder.path(), &plan).unwrap();
+    let placed = std::fs::read(image.path().join("run/task/inputs/in.txt"));
+    assert_eq!(placed.unwrap(), b"input");
+    assert_eq!(std::fs::read(given).unwrap(), b"given");
+    assert!(work.join("empty").is_dir());
+    assert!(folder.path().join("control/wrapper.sh").is_file());
+    assert!(!folder.path().join("work").exists());
+    let blocked = Plan {
+        work: Some("/dev/null/task".into()),
+        ..plan
+    };
+    let error = stage_in(folder.path(), &blocked).unwrap_err();
+    assert!(error.contains("cannot make /dev/null/task"), "{error}");
+}
+
+/// A folder that a mount hides elsewhere must have no files in the image; an empty one may be
+/// there, also with another such folder in it.
+#[test]
+fn refuses_filled_folders() {
+    let folder = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let at = |name: &str| image.path().join(name).to_string_lossy().into_owned();
+    std::fs::create_dir(image.path().join("data")).unwrap();
+    let plan = Plan {
+        directories: ["data", "data/cache"]
+            .map(|name| format!("mounts{}", at(name)))
+            .to_vec(),
+        work: Some(at("work")),
+        hidden: vec![at("data"), at("data/cache")],
+        ..Plan::default()
+    };
+    stage_in(folder.path(), &plan).unwrap();
+    assert!(image.path().join("data/cache").is_dir());
+    std::fs::write(image.path().join("data/tool.cfg"), "image").unwrap();
+    let error = stage_in(folder.path(), &plan).unwrap_err();
+    assert!(error.contains("the image has files in"), "{error}");
+}
+
 #[test]
 fn refuses_unsafe_inputs() {
     let store = tempfile::tempdir().unwrap();

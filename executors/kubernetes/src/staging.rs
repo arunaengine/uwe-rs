@@ -128,7 +128,7 @@ impl PodStaging {
                 let open = spec.run_as.is_some_and(|run_as| run_as.user.is_none());
                 let planned = self
                     .stage
-                    .plan_discovery(job, root, &extra, &[], RECORDS, open, discovery)
+                    .plan_discovery(job, root, &extra, &[], RECORDS, open, discovery, false)
                     .await?;
                 return Ok(Prepared {
                     prefix: planned.prefix,

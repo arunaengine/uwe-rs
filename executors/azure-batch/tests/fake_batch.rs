@@ -128,21 +128,26 @@ fn placement() -> Placement {
 /// the resources of the task and the plan as a resource file, and the run ends its job.
 #[tokio::test]
 async fn runs_staged_tasks() {
-    let folder = tempfile::tempdir().expect("a folder");
+    let folder = tempfile::tempdir_in("/tmp").expect("a folder");
     let fake = FakeAzure::start(&folder.path().join("fake"));
     fake.add_pool("small", 4);
     let backend = backend(folder.path(), &fake, shared_key());
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let spec = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut spec = spec(&script);
+    spec.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let placement = placement();
     let job = Job {
         name: "run-ALIGN-1-1",
@@ -156,7 +161,7 @@ async fn runs_staged_tasks() {
         .expect("the task ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     assert_eq!(
         fake.unsigned(),
         Vec::<String>::new(),
@@ -394,6 +399,77 @@ async fn cancels_running_tasks() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(!fake.running(&fake.tasks()[0]));
+}
+
+/// The user of a task may not write outside `/tmp`, so a task that needs files there is refused
+/// before uwe asks for its pool, unless the pool names a user; one without inputs runs.
+#[tokio::test]
+async fn refuses_closed_folders() {
+    let folder = tempfile::tempdir_in("/tmp").expect("a folder");
+    let image = tempfile::tempdir_in("/var/tmp").expect("a folder of the image");
+    let fake = FakeAzure::start(&folder.path().join("fake"));
+    fake.add_pool("small", 4);
+    let mut backend = backend(folder.path(), &fake, shared_key());
+    let source = folder.path().join("in.txt");
+    std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = image.path().join("in.txt").to_string_lossy().into_owned();
+    let place = image.path().to_string_lossy().into_owned();
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    let placement = placement();
+    for (user, name, path, workdir, runs) in [
+        (None, "run-A-1-1", Some("in.txt"), Some(&place), false),
+        (None, "run-B-1-1", Some(given.as_str()), None, false),
+        (None, "run-C-1-1", None, Some(&place), true),
+        (
+            Some("root"),
+            "run-D-1-1",
+            Some("in.txt"),
+            Some(&place),
+            true,
+        ),
+    ] {
+        let named = PoolSettings {
+            run_as: user.map(str::to_owned),
+            ..PoolSettings::default()
+        };
+        backend.settings.pools.insert("small".into(), named);
+        let inputs = path.map(|path| Staged {
+            path: path.into(),
+            source: source.clone(),
+            ..Staged::default()
+        });
+        let staging = Staging {
+            inputs: inputs.into_iter().collect(),
+            ..Staging::default()
+        };
+        let mut spec = spec(&format!("echo ran > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = workdir.cloned();
+        let job = Job {
+            name,
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        let before = fake.requests("").len();
+        let ended = backend.run(job, &CancellationToken::new()).await;
+        match (runs, ended) {
+            (true, ended) => assert_eq!(ended.expect(name).exit_code, Some(0)),
+            (false, Err(ExecutorError::Unsupported(message))) => {
+                assert!(
+                    message.contains(&format!("may not create {given}")),
+                    "{message}"
+                );
+                assert!(message.contains("run_as of the pool"), "{message}");
+                assert_eq!(fake.requests("").len(), before, "{name} asked Azure Batch");
+            }
+            (false, ended) => panic!("{name} was not refused: {ended:?}"),
+        }
+    }
 }
 
 /// A task whose helper is missing fails with the end of its output, and stays for a look.

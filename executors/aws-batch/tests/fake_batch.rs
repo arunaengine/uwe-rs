@@ -142,6 +142,110 @@ fn recorded(path: &str, pick: impl Fn(&Value) -> bool) -> Value {
     found.find(|body| pick(body)).expect("a recorded request")
 }
 
+/// A task that gets no inputs starts in the work folder of its image, also in one that it may
+/// not write and through a link of the image, as CWL tools with a results file do.
+#[tokio::test]
+async fn starts_in_image() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeBatch::start(&folder.path().join("fake"));
+    let backend = backend(folder.path(), &fake);
+    let app = folder.path().join("image/app");
+    std::fs::create_dir_all(&app).expect("makes the folder");
+    std::fs::write(app.join("kept.txt"), "kept\n").expect("writes a file");
+    std::os::unix::fs::symlink("image", folder.path().join("link")).expect("links");
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(&app, mode(0o555)).expect("locks the folder");
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    let (staging, placement) = (Staging::default(), placement());
+    let mut lost = Vec::new();
+    for (name, place, results) in [
+        ("run-APP-1-1", "image/app", None),
+        ("run-APP-2-1", "image/app", Some("cwl.output.json")),
+        ("run-APP-3-1", "link/app", None),
+        ("run-APP-4-1", "link/app", Some("cwl.output.json")),
+    ] {
+        let mut spec = spec(&format!("cat kept.txt > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = Some(folder.path().join(place).to_string_lossy().into_owned());
+        spec.output_manifest = results.map(str::to_owned);
+        let job = Job {
+            name,
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        match backend.run(job, &CancellationToken::new()).await {
+            Ok(finished) => {
+                let output = std::fs::read_to_string(finished.local_path(&made));
+                assert_eq!(output.expect("the output"), "kept\n");
+            }
+            Err(error) => lost.push(format!("{place}, {results:?}: {error}")),
+        }
+    }
+    std::fs::set_permissions(&app, mode(0o755)).expect("unlocks the folder");
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
+/// A volume of the settings outlives a job, so a task whose files would stay there is refused
+/// before it starts; one that only works there runs.
+#[tokio::test]
+async fn spares_shared_volumes() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let fake = FakeBatch::start(&folder.path().join("fake"));
+    let mut backend = backend(folder.path(), &fake);
+    let shared = folder.path().join("shared");
+    std::fs::create_dir(&shared).expect("makes the folder");
+    let place = shared.to_string_lossy().into_owned();
+    backend.settings.volumes = vec![Volume::parse(&place).expect("a volume")];
+    let placement = placement();
+    let source = folder.path().join("in.txt");
+    std::fs::write(&source, "hello\n").expect("writes the input");
+    let made = folder
+        .path()
+        .join("made.txt")
+        .to_string_lossy()
+        .into_owned();
+    for (name, path, runs) in [
+        ("run-A-1-1", Some("in.txt".to_owned()), false),
+        ("run-B-1-1", Some(format!("{place}/deep/in.txt")), false),
+        ("run-C-1-1", None, true),
+    ] {
+        let mut spec = spec(&format!("pwd > '{made}'"));
+        spec.outputs[0].pattern = made.clone();
+        spec.workdir = Some(place.clone());
+        let staging = Staging {
+            inputs: path
+                .map(|path| Staged {
+                    path,
+                    source: source.clone(),
+                    ..Staged::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Staging::default()
+        };
+        let job = Job {
+            name,
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        let ended = backend.run(job, &CancellationToken::new()).await;
+        let left = std::fs::read_dir(&shared).expect("lists").count();
+        assert_eq!((ended.is_ok(), left), (runs, 0), "{name}: {ended:?}");
+        if let Err(error) = ended {
+            assert!(
+                error.to_string().contains("a volume of the settings"),
+                "{error}"
+            );
+        }
+    }
+}
+
 /// Runs a task with an input through the fake, and compares the requests with those that
 /// nf-amazon sent for the same settings.
 #[tokio::test]
@@ -151,15 +255,20 @@ async fn runs_staged_jobs() {
     let backend = backend(folder.path(), &fake);
     let source = folder.path().join("in.txt");
     std::fs::write(&source, "hello\n").expect("writes the input");
+    let given = folder.path().join("given/in.txt");
     let staging = Staging {
-        inputs: vec![Staged {
-            path: "in.txt".into(),
-            source,
-            ..Staged::default()
-        }],
+        inputs: ["in.txt".as_ref(), given.as_path()]
+            .map(|path| Staged {
+                path: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                ..Staged::default()
+            })
+            .into(),
         ..Staging::default()
     };
-    let spec = spec("tr a-z A-Z < in.txt > out.txt");
+    let script = format!("cat in.txt '{}' | tr a-z A-Z > out.txt", given.display());
+    let mut spec = spec(&script);
+    spec.workdir = Some(folder.path().join("place").to_string_lossy().into_owned());
     let placement = placement();
     let job = Job {
         name: "run-ALIGN-1-1",
@@ -173,7 +282,7 @@ async fn runs_staged_jobs() {
         .expect("the job ends");
     assert_eq!(finished.exit_code, Some(0));
     let output = std::fs::read_to_string(finished.local_path("out.txt")).expect("the output");
-    assert_eq!(output, "HELLO\n");
+    assert_eq!(output, "HELLO\nHELLO\n");
     let submitted = &fake.requests("submitjob")[0];
     let signed = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/";
     assert!(

@@ -270,6 +270,7 @@ impl Run {
                 content: None,
                 ..Default::default()
             };
+            task.mounts.push(path.clone());
             match source {
                 Source::Shared { key, host } => {
                     let before = task.inputs.len();

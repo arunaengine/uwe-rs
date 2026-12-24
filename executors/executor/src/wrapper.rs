@@ -155,7 +155,9 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         script.push_str("fi\n");
     }
     if !outbox.is_empty() {
-        script.push_str("chmod -R a+rwX \"$work\" \"$outbox\" \"$control\" 2> /dev/null\n");
+        // A helper `within` the container is the user of the task, who may read everything.
+        script.push_str("[ \"${1:-}\" = within ] || chmod -R a+rwX \"$work\" 2> /dev/null\n");
+        script.push_str("chmod -R a+rwX \"$outbox\" \"$control\" 2> /dev/null\n");
     }
     script.push_str(&hand_back(owner, "\"${control%/*}\""));
     script.push_str(&format!("echo {}\nexit 0\n", quote(ENDED)));
@@ -212,7 +214,7 @@ pub fn stoppable(command: &str) -> String {
 /// the image has it, wherever its `PATH` has it: Bash collects outputs with `**` and hidden
 /// files, as Nextflow's globs do. In plain `sh`, as in Alpine, the patterns are those of `sh`.
 pub(crate) const BASH: &str = r#"if [ -z "${BASH_VERSION:-}" ] && command -v bash > /dev/null 2>&1; then
-    exec bash "$0"
+    exec bash "$0" "$@"
 fi
 "#;
 
@@ -351,10 +353,30 @@ merge() {
     done
     return 0
 }
+# Whether $1 belongs to the attempt and is no output: its plan, which has signed addresses, and
+# its control files, and for a pattern from outside also its folder, what is beside it for the
+# attempt, and a folder that holds it, as `/tmp` may.
+attempt() {
+    case $1 in "$own/plan.json" | "$own/control" | "$own/control"/*) return 0 ;; esac
+    case $real/ in "$own"/*) return 1 ;; esac
+    case $1 in "$own"*) return 0 ;; esac
+    case $own in "$1"/*) return 0 ;; esac
+    return 1
+}
 collect() {
     local IFS='
 ' match place keep dot
+    local from real own
+    own=$(CDPATH= cd "${control%/*}" && pwd -P)
+    # The real folder that the matches start from, which a pattern can name in several ways.
+    from=${1%%[*?[]*}
+    case $from in */*) from=${from%/*}/ ;; *) from= ;; esac
+    real=$(CDPATH= cd -- "${from:-.}" 2> /dev/null && pwd -P) || return 0
     for match in $1; do
+        # A volume that holds the attempt goes on to `merge`, which fails for it.
+        if attempt "$real/${match#"$from"}"; then
+            case $1 in /*) [ "$match" = "$1" ] && [ -d "$match" ] || continue ;; *) continue ;; esac
+        fi
         [ -e "$match" ] || [ -L "$match" ] || continue
         match=${match#./}
         match=${match%/}

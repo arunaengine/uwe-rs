@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
@@ -90,11 +90,13 @@ impl RemoteStage {
             records,
             open,
             Discovery::of(job.spec, job.staging),
+            false,
         )
         .await
     }
 
-    /// Keeps discovery metadata independent of reference inputs omitted from the upload.
+    /// Keeps discovery metadata independent of reference inputs omitted from the upload. A
+    /// helper `within` the container of the task places inputs where the task looks for them.
     #[expect(
         clippy::too_many_arguments,
         reason = "Discovery retains original input aliases when the upload job omits references."
@@ -107,13 +109,45 @@ impl RemoteStage {
         files: &[(&str, &Path)],
         records: &[&str],
         open: bool,
-        discovery: Option<Discovery>,
+        mut discovery: Option<Discovery>,
+        within: bool,
     ) -> Result<Planned, ExecutorError> {
+        // Such an output, like a volume at `/tmp`, would hold a copy of itself.
+        let base = Path::new(job.spec.workdir.as_deref().unwrap_or(WORK));
+        let holds =
+            |rule: &&task_model::OutputRule| within && root.starts_with(base.join(&rule.pattern));
+        if let Some(rule) = job.spec.outputs.iter().find(holds) {
+            return Err(ExecutorError::Unsupported(format!(
+                "the output {} holds the folder of the task, {}; set another task_folder",
+                rule.pattern,
+                root.display()
+            )));
+        }
         let prefix = crate::capture::attempt_prefix(job)?;
         let layout = self.upload(job, root, extra, files).await?;
+        let own = || root.join(WORK).to_string_lossy().into_owned();
+        // A task that runs as Kubernetes runs it only starts in the folder that it names.
+        let named = (job.spec.workdir.clone()).filter(|_| job.spec.run_as.is_none());
+        let work = named
+            .or_else(|| (!layout.mounts.is_empty()).then(own))
+            .filter(|_| within);
+        if let Some(discovery) = &mut discovery {
+            discovery.work = work.clone();
+        }
         let mut plan = Plan {
             directories: layout.directories,
             open,
+            // The work folder of an image may be read-only, and stays as it is without inputs.
+            work: work.filter(|_| outside(job).next().is_some()),
+            // A relative folder is in the work folder that the task names, if it names one.
+            hidden: (job.spec.inputs.iter())
+                .filter(|input| input.kind == task_model::FileKind::Directory)
+                .map(|input| &input.path)
+                .chain(&job.placement.mounts)
+                .map(|path| base.join(path))
+                .filter(|place| within && place.is_absolute())
+                .map(|place| place.to_string_lossy().into_owned())
+                .collect(),
             discovery,
             ..Plan::default()
         };
@@ -529,6 +563,18 @@ impl RemoteStage {
             headers: signed.headers,
         })
     }
+}
+
+/// Where a helper in the container of a task places things outside the folder of the attempt:
+/// at absolute paths, and in the work folder that the task names.
+pub fn outside(job: Job<'_>) -> impl Iterator<Item = PathBuf> {
+    // A task that runs as Kubernetes runs it only starts in the folder that it names.
+    let named = (job.spec.workdir.as_deref()).filter(|_| job.spec.run_as.is_none());
+    (job.staging.inputs.iter().map(|input| &input.path))
+        .chain(&job.staging.directories)
+        .chain(job.staging.direct.iter().map(|direct| &direct.path))
+        .filter(move |path| named.is_some() || path.starts_with('/'))
+        .map(move |path| Path::new(named.unwrap_or_default()).join(path))
 }
 
 /// The digest and size of a local file that attempts stage again and again, like an image

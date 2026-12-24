@@ -1353,6 +1353,7 @@ pub fn task(
         containers: Vec::new(),
         replaces_entrypoint: false,
         reuse,
+        mounts: Vec::new(),
     })
 }
 
@@ -1399,6 +1400,7 @@ fn exec_task(
         containers: Vec::new(),
         replaces_entrypoint: false,
         reuse,
+        mounts: Vec::new(),
     }
 }
 

@@ -142,7 +142,9 @@ impl RemoteStage {
             // A relative folder is in the work folder that the task names, if it names one.
             hidden: (job.spec.inputs.iter())
                 .filter(|input| input.kind == task_model::FileKind::Directory)
-                .map(|input| base.join(&input.path))
+                .map(|input| &input.path)
+                .chain(&job.placement.mounts)
+                .map(|path| base.join(path))
                 .filter(|place| within && place.is_absolute())
                 .map(|place| place.to_string_lossy().into_owned())
                 .collect(),

@@ -202,6 +202,7 @@ pub fn request(
             queue: resources.queue.clone(),
             labels: resources.labels.clone(),
             options: resources.options.clone(),
+            mounts: task.mounts.clone(),
             ..Placement::default()
         },
     }

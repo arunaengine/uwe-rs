@@ -360,37 +360,67 @@ fn keeps_volume_files() {
 }
 
 /// A volume hides what the image has in its place, which a job of AWS Batch cannot do, so the
-/// task does not start there and the folder of the user gets no files of the image.
+/// task does not start there and the folder of the user gets no files of the image. A volume
+/// that comes as single files does so too, and one file by `subPath` hides nothing.
 #[test]
 fn refuses_filled_mounts() {
-    let host = r#"  - name: make
-    volumes: [{name: work, hostPath: {path: FOLDER/host, type: Directory}}]
-    container:
-      image: ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-      command: [sh, -c]
-      args: ["echo ran > FOLDER/ran"]
-      volumeMounts: [{name: work, mountPath: FOLDER/image}]
-"#;
-    for filled in [true, false] {
-        let folder = tempfile::tempdir().expect("a folder");
-        let root = folder.path();
-        let fake = FakeBatch::start(&root.join("fake"));
-        for name in ["host", "image"] {
-            std::fs::create_dir(root.join(name)).expect("makes the folder");
+    let digest = "0123456789abcdef".repeat(4);
+    let host = "{name: work, hostPath: {path: FOLDER/host, type: Directory}}";
+    let config = "{name: work, configMap: {name: settings}}";
+    let claim = "{name: work, persistentVolumeClaim: {claimName: shared}}";
+    let (whole, one) = (
+        "mountPath: FOLDER/image",
+        "mountPath: FOLDER/image/key, subPath: key",
+    );
+    let cases = [
+        (MAKE.to_owned(), host, whole, true),
+        (MAKE.to_owned(), config, whole, true),
+        (format!("{PAUSE}{MAKE}"), config, whole, true),
+        (MAKE.to_owned(), config, one, false),
+        (
+            format!("    - - {{name: fill, template: fill}}\n{MAKE}"),
+            claim,
+            "readOnly: true, mountPath: FOLDER/image",
+            true,
+        ),
+    ];
+    for (steps, volume, mount, hides) in cases {
+        let container = |script: &str, mount: &str| {
+            format!(
+                "    container:\n      image: ubuntu@sha256:{digest}\n      command: [sh, -c]\n      \
+                 args: ['{script}']\n      volumeMounts: [{{name: work, {mount}}}]\n"
+            )
+        };
+        let templates = format!(
+            "  - name: pause\n    suspend: {{duration: 1s}}\n  - name: fill\n{}  - name: make\n{}  \
+             volumes: [{volume}]\n  volumeClaimTemplates: [{{metadata: {{name: shared}}, spec: \
+             {{accessModes: [ReadWriteOnce], resources: {{requests: {{storage: 1Mi}}}}}}}}]\n---\n\
+             apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: settings}}\ndata: {{key: value}}\n",
+            container("echo mine > FOLDER/fill/key", "mountPath: FOLDER/fill"),
+            container("echo ran > FOLDER/ran", mount)
+        );
+        for filled in [true, false] {
+            let folder = tempfile::tempdir().expect("a folder");
+            let root = folder.path();
+            let fake = FakeBatch::start(&root.join("fake"));
+            for name in ["host", "image"] {
+                std::fs::create_dir(root.join(name)).expect("makes the folder");
+            }
+            std::fs::write(root.join("host/mine.txt"), "mine\n").expect("writes a file");
+            if filled {
+                std::fs::write(root.join("image/tool.cfg"), "image\n").expect("writes a file");
+            }
+            let (code, output) = argo(root, &fake, &steps, &templates);
+            let names: Vec<_> = (std::fs::read_dir(root.join("host")).expect("lists"))
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            assert_eq!(names, ["mine.txt"], "{output}");
+            let runs = !(filled && hides);
+            assert_eq!(code == 0, runs, "{volume} {mount}: {output}");
+            assert_eq!(root.join("ran").exists(), runs, "{output}");
+            let said = output.contains("the image has files in");
+            assert_eq!(said, !runs, "{output}");
         }
-        std::fs::write(root.join("host/mine.txt"), "mine\n").expect("writes a file");
-        if filled {
-            std::fs::write(root.join("image/tool.cfg"), "image\n").expect("writes a file");
-        }
-        let (code, output) = argo(root, &fake, MAKE, host);
-        let names: Vec<_> = (std::fs::read_dir(root.join("host")).expect("lists"))
-            .map(|entry| entry.expect("an entry").file_name())
-            .collect();
-        assert_eq!(names, ["mine.txt"], "{output}");
-        assert_eq!(code == 0, !filled, "{output}");
-        assert_eq!(root.join("ran").exists(), !filled, "{output}");
-        let said = output.contains("the image has files in");
-        assert_eq!(said, filled, "{output}");
     }
 }
 

@@ -112,6 +112,9 @@ pub struct Task {
     /// the outputs, like `successCodes` of CWL and `returnCodes` of WDL.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub success_codes: BTreeSet<i32>,
+    /// Where volumes lie in the container, like a ConfigMap of Argo whose files are inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<String>,
 }
 
 /// The user and group that a container runs as, like `runAsUser` and `runAsGroup` of a

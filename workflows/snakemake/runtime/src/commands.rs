@@ -165,6 +165,7 @@ impl CommandRunner {
             containers: Vec::new(),
             replaces_entrypoint: false,
             reuse: workflow_graph::Reuse::Allowed,
+            mounts: Vec::new(),
         }
     }
 

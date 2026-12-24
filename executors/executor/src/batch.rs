@@ -7,7 +7,7 @@ use config_file::{ConfigError, Table};
 use task_model::{RunAs, TaskSpec};
 
 use crate::daemon::DAEMON_ENV;
-use crate::job::ExecutorError;
+use crate::job::{ExecutorError, Job};
 use crate::registry::ImageConfigs;
 use crate::wrapper::timed;
 
@@ -76,6 +76,18 @@ pub async fn admit(
         );
     }
     Ok(())
+}
+
+/// Refuses a task that needs files where the user that `service` runs it as may not write, as
+/// every user may below `/tmp`; `help` says what else the user can do.
+pub fn confine(service: &str, job: Job<'_>, help: &str) -> Result<(), ExecutorError> {
+    match crate::remote::outside(job).find(|path| !path.starts_with("/tmp")) {
+        None => Ok(()),
+        Some(path) => Err(ExecutorError::Unsupported(format!(
+            "{service} runs a task as a user of its own, who may not create {}{help}",
+            path.display()
+        ))),
+    }
 }
 
 /// Where the job gets the helper.

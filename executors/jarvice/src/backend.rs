@@ -201,6 +201,9 @@ impl JarviceBackend {
                 "JARVICE runs a task as the user of its job, not as the user of its image",
             );
         }
+        if self.stage.is_some() {
+            executor::batch::confine("JARVICE", job, "")?;
+        }
         Ok(())
     }
 

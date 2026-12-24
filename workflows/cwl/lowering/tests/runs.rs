@@ -217,12 +217,16 @@ impl Executor for Maker {
 
 /// Runs a tool that made `made`, natively and lowered, and delivers it as `results` into two
 /// folders that `prepare` fills; the folders with the errors of their runs.
-fn delivered(made: &Path, prepare: &dyn Fn(&Path)) -> Vec<(PathBuf, Option<String>)> {
+fn delivered(
+    made: &Path,
+    listing: &str,
+    prepare: &dyn Fn(&Path),
+) -> Vec<(PathBuf, Option<String>)> {
     let root = made.parent().expect("a folder");
     let class = if made.is_dir() { "Directory" } else { "File" };
     let tool = format!(
         "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: make\ninputs: []\noutputs:\n  \
-         made: {{type: {class}, outputBinding: {{glob: results}}}}\n"
+         made: {{type: {class}, outputBinding: {{glob: results, loadListing: {listing}}}}}\n"
     );
     std::fs::write(root.join("make.cwl"), tool).expect("writes the tool");
     let document = cwl_parser::load_file(root.join("make.cwl"), Default::default());
@@ -307,7 +311,7 @@ fn merges_result_folders() {
         ("results/sub/c.txt", "new"),
     ];
     let mut problems = Vec::new();
-    for (folder, error) in delivered(&made, &|folder| fill(folder, &before)) {
+    for (folder, error) in delivered(&made, "no_listing", &|folder| fill(folder, &before)) {
         problems.extend(error);
         problems.extend(wrong(&folder, &after));
         assert!(folder.join("results/empty").is_dir());
@@ -332,7 +336,7 @@ fn keeps_other_kinds() {
     let mut check = |made: &str, kept: &str, prepare: &dyn Fn(&Path)| {
         let place = tempfile::tempdir().expect("a temporary directory");
         fill(place.path(), &[(made, "new")]);
-        for (folder, error) in delivered(&place.path().join("made"), prepare) {
+        for (folder, error) in delivered(&place.path().join("made"), "no_listing", prepare) {
             problems.extend(wrong(&folder, &[(kept, "mine")]));
             match error {
                 Some(error) => assert!(error.contains("results"), "{error}"),
@@ -353,5 +357,31 @@ fn keeps_other_kinds() {
         std::fs::create_dir(folder.join("results")).expect("makes a folder");
         link(folder.join("results/sub"));
     });
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The files that a listing names are in the delivered folder, and go nowhere else.
+#[test]
+fn delivers_listings_once() {
+    let mut problems = Vec::new();
+    for listing in ["shallow_listing", "deep_listing"] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let made = root.path().join("results");
+        fill(&made, &[("b.txt", "new"), ("sub/c.txt", "new")]);
+        let before = [("b.txt", "mine")];
+        for (folder, error) in delivered(&made, listing, &|folder| fill(folder, &before)) {
+            problems.extend(error);
+            let after = [
+                ("b.txt", "mine"),
+                ("results/b.txt", "new"),
+                ("results/sub/c.txt", "new"),
+            ];
+            problems.extend(wrong(&folder, &after));
+            let count = std::fs::read_dir(&folder).expect("lists").count();
+            if count != 2 {
+                problems.push(format!("{} entries in {}", count, folder.display()));
+            }
+        }
+    }
     assert!(problems.is_empty(), "{problems:#?}");
 }

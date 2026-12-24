@@ -2134,6 +2134,7 @@ fn deliver(
                 .get("location")
                 .and_then(Json::as_str)
                 .map(str::to_owned);
+            let mut moved = None;
             if matches!(class, Some("File" | "Directory"))
                 && let Some(location) = location
             {
@@ -2182,9 +2183,21 @@ fn deliver(
                     });
                     object.insert("location".into(), Json::String(target));
                 }
+                moved = Some((local, place));
             }
-            for item in object.values_mut() {
-                deliver(item, root, deliveries, places)?;
+            for (key, item) in object.iter_mut() {
+                match &moved {
+                    // The listed files are delivered with their folder.
+                    Some((source, place)) if key == "listing" => {
+                        *item = crate::load::located(item.take(), &|location| {
+                            let path = cwl_parser::iri::file_path(location);
+                            let path = path.unwrap_or(PathBuf::from(location));
+                            let inner = path.strip_prefix(source).ok()?;
+                            Some(place.join(inner).to_string_lossy().into_owned())
+                        });
+                    }
+                    _ => deliver(item, root, deliveries, places)?,
+                }
             }
         }
         _ => {}
@@ -2234,6 +2247,26 @@ mod tests {
         assert!(error.contains("is not a plain file name"), "{error}");
         assert!(deliveries.is_empty() && places.is_empty());
         assert!(!folder.path().join("outside").exists());
+    }
+
+    #[test]
+    fn names_listed_files() {
+        let file = |path: &str| serde_json::json!({"class": "File", "location": path});
+        let mut inner = file("file:///store/d/sub");
+        inner["class"] = "Directory".into();
+        inner["listing"] = serde_json::json!([file("/store/d/sub/c.txt")]);
+        let mut value = file("/store/d");
+        value["class"] = "Directory".into();
+        value["listing"] = serde_json::json!([file("/store/d/b.txt"), inner]);
+        let (mut deliveries, mut places) = (Vec::new(), BTreeMap::new());
+        deliver(&mut value, Path::new("/out"), &mut deliveries, &mut places).expect("delivers");
+        nested(&deliveries, &places).expect("one place");
+        let targets: Vec<&str> = deliveries.iter().map(|item| item.target.as_str()).collect();
+        assert_eq!(targets, ["/out/d"]);
+        let listing = &value["listing"];
+        assert_eq!(listing[0]["location"], "/out/d/b.txt");
+        assert_eq!(listing[1]["location"], "/out/d/sub");
+        assert_eq!(listing[1]["listing"][0]["location"], "/out/d/sub/c.txt");
     }
 
     #[test]

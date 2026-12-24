@@ -282,6 +282,35 @@ fn loops_without_items() {
     assert_eq!(other, one);
 }
 
+const REGIONS: &str = r#"  entrypoint: main
+  templates:
+  - name: main
+    steps:
+    - - name: cut
+        template: cut
+        withItems: [{chrom: chr1, start: 1000000, end: 5000000, files: [a, b]}]
+        arguments: {parameters: [{name: region, value: "{{item.chrom}}:{{item.start}}-{{item.end}} {{item.files}}"}]}
+  - name: cut
+    inputs: {parameters: [{name: region}]}
+    container: {image: alpine:3.20, command: [echo, "{{inputs.parameters.region}}"]}
+    outputs: {artifacts: [{name: out, path: /tmp/out, archive: {none: {}}}]}
+"#;
+
+#[test]
+fn keeps_item_fields() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let file = workflow(root, REGIONS);
+    let (one, other) = both(root, &file, &[], Writer::new);
+    one.0.as_ref().unwrap();
+    assert_eq!(other, one);
+    let commands = ["native", "wir"].map(|run| {
+        let delivered = files(&root.join(run));
+        std::fs::read_to_string(root.join(run).join(&delivered[0])).unwrap()
+    });
+    assert_eq!(commands, [r#"echo chr1:1000000-5000000 ["a","b"]"#; 2]);
+}
+
 const SKIPPED: &str = r#"  entrypoint: main
   templates:
   - name: main

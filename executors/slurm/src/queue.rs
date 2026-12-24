@@ -22,6 +22,7 @@ pub(crate) async fn output(
     command: &mut Command,
     grace: Duration,
 ) -> std::io::Result<std::process::Output> {
+    unfiltered(command, std::env::vars_os().map(|(name, _)| name));
     tokio::time::timeout(grace, command.kill_on_drop(true).output())
         .await
         .map_err(|_| {
@@ -30,6 +31,17 @@ pub(crate) async fn output(
                 "SLURM tool did not finish before its deadline",
             )
         })?
+}
+
+/// Keeps settings of the user like `SQUEUE_PARTITION`, which hide jobs from these tools, out of
+/// the call.
+fn unfiltered(command: &mut Command, names: impl Iterator<Item = std::ffi::OsString>) {
+    for name in names {
+        let text = name.to_string_lossy();
+        if text.starts_with("SQUEUE_") || text.starts_with("SCANCEL_") {
+            command.env_remove(&name);
+        }
+    }
 }
 
 pub(crate) async fn look_one(
@@ -660,6 +672,23 @@ mod tests {
             .arg(path)
             .status();
         assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn drops_user_filters() {
+        let mut command = Command::new("squeue");
+        command.env("TZ", "UTC");
+        let names = ["SQUEUE_PARTITION", "SCANCEL_STATE", "SLURM_CONF", "PATH"];
+        unfiltered(&mut command, names.into_iter().map(Into::into));
+        let changed: Vec<_> = command.as_std().get_envs().collect();
+        assert_eq!(
+            changed,
+            [
+                ("SCANCEL_STATE".as_ref(), None),
+                ("SQUEUE_PARTITION".as_ref(), None),
+                ("TZ".as_ref(), Some("UTC".as_ref()))
+            ]
+        );
     }
 
     #[tokio::test]

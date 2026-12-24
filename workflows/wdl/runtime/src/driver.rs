@@ -156,7 +156,7 @@ impl WdlDriver {
                     self.deliveries.push(Delivery {
                         location: path.clone(),
                         target: target.clone(),
-                        mode: DeliveryMode::Copy,
+                        mode: DeliveryMode::Merge,
                         overwrite: true,
                     });
                 }

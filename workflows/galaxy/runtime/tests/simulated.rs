@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use galaxy_runtime::{GalaxyDriver, Options};
 use serde_json::{Value as Json, json};
-use workflow_graph::{Driver, Launch, Simulator, execute};
+use workflow_graph::{
+    Attempt, Driver, Executor, Files, Launch, LocalFiles, Outcome, OutputFile, Running, Simulator,
+    execute,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -132,6 +135,66 @@ fn filters_and_containers() {
         "{script}"
     );
     assert!(script.contains("sed -i '1i lines'"), "the header: {script}");
+}
+
+/// Writes each output of a task in this folder.
+struct Maker(PathBuf);
+
+impl Executor for Maker {
+    fn run(&mut self, attempt: Attempt) -> Running {
+        let files = (attempt.task.outputs.iter())
+            .map(|output| {
+                let name = output.rsplit('/').next().unwrap_or(output);
+                let location = self.0.join(name);
+                std::fs::write(&location, "new").expect("writes an output");
+                OutputFile {
+                    path: output.clone(),
+                    location: location.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                }
+            })
+            .collect();
+        Running::ended(Ok(Outcome {
+            id: attempt.task.id,
+            attempt: attempt.number,
+            files,
+            ..Outcome::default()
+        }))
+    }
+
+    fn files(&self) -> Option<std::sync::Arc<dyn Files>> {
+        Some(std::sync::Arc::new(LocalFiles))
+    }
+}
+
+#[test]
+fn keeps_existing_folders() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    std::fs::write(root.join("lines.txt"), "one\n").expect("writes the input");
+    let job = json!({"input": root.join("lines.txt"), "header": "false"});
+    std::fs::write(root.join("job.json"), job.to_string()).expect("writes the job");
+    // A folder of the user has the name of an output file.
+    let notes = root.join("out/output/output.txt/notes.txt");
+    std::fs::create_dir_all(notes.parent().expect("a folder")).expect("makes the folder");
+    std::fs::write(&notes, "mine").expect("writes the notes");
+    let launch = Launch {
+        target: fixture("count_lines.xml"),
+        inputs: Some(root.join("job.json")),
+        scratch: root.join("scratch"),
+        output_dir: Some(root.join("out")),
+        ..Launch::default()
+    };
+    let options = Options {
+        print: false,
+        ..Options::default()
+    };
+    let mut driver = GalaxyDriver::new(&launch, options).expect("a driver");
+    let ended = execute("galaxy", &mut driver, &mut Maker(root.to_owned())).into_result();
+    let kept = std::fs::read_to_string(&notes).ok();
+    assert_eq!(kept.as_deref(), Some("mine"), "{ended:?}");
+    let error = ended.expect_err("a folder is there").to_string();
+    assert!(error.contains("is a folder"), "{error}");
 }
 
 #[test]

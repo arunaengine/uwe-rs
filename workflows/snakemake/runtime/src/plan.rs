@@ -913,12 +913,15 @@ impl Planner {
                 }
             }
             for (consumer, file) in consumers.get(&job).into_iter().flatten() {
+                if result[consumer] {
+                    continue;
+                }
                 let ancient =
                     self.jobs[*consumer].input.values.iter().any(|value| {
                         value.as_str() == Some(*file) && value.tag("ancient").is_some()
                     });
                 let allowed = self.runs(self.jobs[*consumer].rule);
-                if !result[consumer] && !(ancient && self.exists(interpreter, file)) && allowed {
+                if !(ancient && self.exists(interpreter, file)) && allowed {
                     result.insert(*consumer, true);
                     pending.push(*consumer);
                 }
@@ -966,13 +969,16 @@ impl Planner {
         for (file, dependency) in &self.jobs[job].dependencies {
             let given = (roots, times);
             let upstream = self.visit_needrun(interpreter, *dependency, given, result, visiting);
+            // A job that must run already needs no look through all its inputs.
+            if needed || !(upstream || self.fixed.contains(dependency)) {
+                continue;
+            }
             let ancient = self.jobs[job]
                 .input
                 .values
                 .iter()
                 .any(|value| value.as_str() == Some(file) && value.tag("ancient").is_some());
-            needed |= (upstream || self.fixed.contains(dependency))
-                && !(ancient && self.exists(interpreter, file));
+            needed = !(ancient && self.exists(interpreter, file));
         }
         let outputs = self.jobs[job].output_files();
         let own_outputs: Vec<String> = self.jobs[job]
@@ -1052,11 +1058,15 @@ impl Planner {
     }
 }
 
-/// When a file last changed. A linked output counts by the time of the link, a linked input
-/// by the later of that and its target's time.
+/// When a file last changed, a folder by its `.snakemake_timestamp` if it has one. A linked
+/// output counts by the time of the link, a linked input by the later of that and its target's.
 fn modified(interpreter: &Interpreter, file: &str, input: bool) -> Option<f64> {
     let path = interpreter.host.resolve(file);
-    let followed = interpreter.host.stat(&path).map(|stat| stat.modified);
+    let stat = interpreter.host.stat(&path);
+    let stamp = (stat.as_ref())
+        .filter(|stat| stat.kind == python_evaluator::FileKind::Directory)
+        .and_then(|_| interpreter.host.stat(&path.join(".snakemake_timestamp")));
+    let followed = stamp.or(stat).map(|stat| stat.modified);
     let link = (interpreter.host.is_symlink(&path))
         .then(|| std::fs::symlink_metadata(&path).ok()?.modified().ok())
         .flatten()

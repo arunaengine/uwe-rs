@@ -686,3 +686,30 @@ fn follows_first_reader() {
         assert_eq!(first_steps(&snakefile, &files), expected, "{targets}");
     }
 }
+
+/// Snakemake 9.27 gives a folder the time of its `.snakemake_timestamp`, as output and as
+/// input: what changed in the folder after its job ended does not count.
+#[test]
+fn reads_folder_stamps() {
+    let output = "rule all:\n    input: 'parts'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\nrule split:\n    input: 'x.bam'\n    output: directory('parts')\n    shell: 'unused'\n";
+    let input = "rule join:\n    input: 'parts'\n    output: 'out.txt'\n    shell: 'unused'\n";
+    for (snakefile, file, expected) in [(output, "raw.txt", 1), (input, "out.txt", 0)] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::write(path("Snakefile"), snakefile).unwrap();
+        std::fs::create_dir(path("parts")).unwrap();
+        for name in [file, "parts/.snakemake_timestamp"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        age(&path("parts/.snakemake_timestamp"), 3);
+        age(&path(file), 2);
+        age(&path("parts"), 1);
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: path("scratch"),
+            ..Launch::default()
+        };
+        let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+        assert_eq!(tasks.len(), expected, "{file}");
+    }
+}

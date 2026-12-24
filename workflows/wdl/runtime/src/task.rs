@@ -94,6 +94,7 @@ pub fn plan(
         names: BTreeMap::new(),
         staged: BTreeMap::new(),
         places: Places::default(),
+        passed: BTreeSet::new(),
         written: Vec::new(),
         settings: settings.clone(),
     };
@@ -201,6 +202,11 @@ pub fn plan(
             plan_output(document, &decl, &mut frame, &mut planned, &mut patterns)?;
         }
     }
+    // An input that is an output goes along with the files that the task makes beside it.
+    let folder = |path: &str| path.rsplit_once('/').map(|(folder, _)| folder.to_owned());
+    let made: BTreeSet<_> = patterns.iter().map(|path| folder(path)).collect();
+    frame.passed.retain(|path| made.contains(&folder(path)));
+    patterns.append(&mut frame.passed);
     let mut inputs: Vec<Input> = vec![Input {
         path: SCRIPT.into(),
         content: Some(script.clone()),
@@ -314,6 +320,8 @@ struct Frame {
     names: BTreeMap<String, Value>,
     staged: BTreeMap<String, String>,
     places: Places,
+    /// The staged files that outputs name.
+    passed: BTreeSet<String>,
     written: Vec<(String, String)>,
     settings: Settings,
 }

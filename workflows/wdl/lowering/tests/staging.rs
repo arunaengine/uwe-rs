@@ -320,3 +320,50 @@ fn commands_change_folders() {
     let found = outputs(MOVED, (true, ""), &["d/a.txt"], inputs);
     assert_eq!(found, [expected.clone(), expected]);
 }
+
+/// A workflow that stays native, whose first task hands on its input and an index beside it.
+const PASSED: &str = r#"version 1.1
+workflow passed {
+  input {
+    File bam
+  }
+  call index { input: bam = bam }
+  call view { input: bam = index.same, bai = index.bai }
+  output {
+    String text = read_string(view.text)
+  }
+}
+
+task index {
+  input {
+    File bam
+  }
+  command <<<
+    echo index > ~{bam}.bai
+  >>>
+  output {
+    File same = bam
+    File bai = "~{bam}.bai"
+  }
+}
+
+task view {
+  input {
+    File bam
+    File bai
+  }
+  command <<<
+    cat ~{bam} ~{bam}.bai
+  >>>
+  output {
+    File text = stdout()
+  }
+}
+"#;
+
+#[test]
+fn passed_inputs_stay() {
+    let expected = Ok(json!({"text": "d/x.bam\nindex"}));
+    let found = outputs(PASSED, (false, ""), &["d/x.bam"], json!({"bam": "d/x.bam"}));
+    assert_eq!(found, [expected.clone(), expected]);
+}

@@ -47,7 +47,9 @@ pub(super) fn plan_output(
                 .coerce(&ty)
                 .map_err(|error| Error::failed(format!("output `{name}`: {error}")))?;
             value.visit_paths(&mut |path, directory| {
-                if !planning.frame.staged.contains_key(path.as_str()) {
+                if planning.frame.staged.contains_key(path.as_str()) {
+                    planning.frame.passed.insert(inner(path).to_owned());
+                } else {
                     let path = inner(path);
                     found.insert(if directory {
                         format!("{path}/")

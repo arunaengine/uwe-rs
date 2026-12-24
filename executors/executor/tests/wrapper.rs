@@ -410,3 +410,71 @@ fn continues_killed_dependencies() {
     assert_eq!(codes, [Some(1), Some(137)]);
     assert!(!work.join("ran.txt").exists());
 }
+
+/// Runs the wrapper of `spec` in `root` with an outbox and gives what it recorded.
+fn collected(root: &Path, spec: &TaskSpec) -> (String, String) {
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let work = spec.workdir.clone().unwrap_or_else(|| at("attempt/work"));
+    let folders = Folders {
+        owner: "",
+        work: &work,
+        control: &at("attempt/control"),
+        home: &at("attempt/home"),
+        outbox: &at("attempt/outbox"),
+    };
+    let text = wrapper(spec, &folders);
+    let status = Command::new("bash").arg("-c").arg(text).status();
+    assert!(status.expect("runs bash").success());
+    let control = root.join("attempt/control");
+    (read(&control.join("exit")), read(&control.join("manifest")))
+}
+
+/// A folder output keeps all its files when a file of it is an output of its own, at an
+/// absolute path as in the work folder, also beside a link that leads nowhere.
+#[test]
+fn merges_folder_outputs() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let data = root.path().join("data").to_string_lossy().into_owned();
+    let file = format!("{data}/result.txt");
+    let mut spec = spec(&[&file, &data, "made/result.txt", "made"]);
+    let script = "for folder in \"$0\" made; do\n    mkdir -p \"$folder/deep\"\n    \
+                  echo result > \"$folder/result.txt\"\n    echo keep > \"$folder/deep/.keep\"\n    \
+                  ln -s gone \"$folder/nowhere\"\ndone\n";
+    spec.arguments = ["bash", "-ec", script, &data].map(str::to_owned).to_vec();
+    let (exit, manifest) = collected(root.path(), &spec);
+    assert_eq!(exit, "0\n");
+    let expected = format!("file {file}\ndirectory {data}\nfile made/result.txt\ndirectory made\n");
+    assert_eq!(manifest, expected);
+    for place in [format!("control/root{data}"), "outbox/made".into()] {
+        let place = root.path().join("attempt").join(place);
+        assert_eq!(read(&place.join("result.txt")), "result\n");
+        assert_eq!(
+            read(&place.join("deep/.keep")),
+            "keep\n",
+            "{}",
+            place.display()
+        );
+    }
+}
+
+/// A task whose output cannot be copied fails and says so, as its files would count as removed.
+#[test]
+fn fails_lost_outputs() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let data = root.path().join("data");
+    std::fs::create_dir(&data).expect("makes the folder");
+    std::fs::write(data.join("keep.txt"), "keep\n").expect("writes a file");
+    let mut spec = spec(&[&data.to_string_lossy()]);
+    spec.arguments = vec!["true".into()];
+    // A folder in the place of the file stops the copy for every user.
+    let copy = format!("attempt/control/root{}/keep.txt", data.display());
+    std::fs::create_dir_all(root.path().join(copy)).expect("makes a folder");
+    let (exit, _) = collected(root.path(), &spec);
+    assert_ne!(exit, "0\n");
+    let said = read(&root.path().join("attempt/control/stderr"));
+    let expected = format!("cannot copy the output {}", data.display());
+    assert!(said.contains(&expected), "{said}");
+    // Neither can a folder that holds the folder of the attempt.
+    spec.outputs[0].pattern = root.path().to_string_lossy().into_owned();
+    assert_ne!(collected(root.path(), &spec).0, "0\n");
+}

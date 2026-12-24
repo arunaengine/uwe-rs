@@ -303,6 +303,62 @@ fn runs_argo_steps() {
     }
 }
 
+/// A task that writes a parameter into a mounted volume leaves the other files of the volume
+/// there, in a folder of the user as in one that steps share.
+#[test]
+fn keeps_volume_files() {
+    let step = |name: &str, script: &str, more: &str| {
+        format!(
+            "  - name: {name}\n    container:\n      image: {}\n      command: [sh, -c]\n      \
+             args: ['{script}']\n      volumeMounts: [{{name: work, mountPath: FOLDER/{name}}}]\n{more}",
+            "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+    };
+    let result = |name: &str| {
+        format!(
+            "    outputs: {{parameters: [{{name: result, valueFrom: {{path: \
+             FOLDER/{name}/result.txt}}}}]}}\n"
+        )
+    };
+    let mine = "    volumes: [{name: work, hostPath: {path: FOLDER/host, type: Directory}}]\n";
+    let host = step(
+        "make",
+        "echo made > FOLDER/make/result.txt",
+        &(result("make") + mine),
+    );
+    let shared = step("first", "echo keep > FOLDER/first/keep.txt", "")
+        + &step(
+            "second",
+            "echo made > FOLDER/second/result.txt",
+            &result("second"),
+        )
+        + &step(
+            "third",
+            "cat FOLDER/third/keep.txt FOLDER/third/result.txt",
+            "",
+        )
+        + "  volumeClaimTemplates: [{metadata: {name: work}, spec: {accessModes: \
+           [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}}]\n";
+    let steps = ["first", "second", "third"]
+        .map(|name| format!("    - - {{name: {name}, template: {name}}}\n"))
+        .concat();
+    for (steps, templates) in [(MAKE, host), (steps.as_str(), shared)] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let root = folder.path();
+        let fake = FakeBatch::start(&root.join("fake"));
+        std::fs::create_dir(root.join("host")).expect("makes the folder");
+        std::fs::write(root.join("host/mine.txt"), "mine\n").expect("writes a file");
+        let (code, output) = argo(root, &fake, steps, &templates);
+        let kept = std::fs::read_to_string(root.join("host/mine.txt"));
+        assert_eq!(kept.unwrap_or_default(), "mine\n", "{output}");
+        assert_eq!(code, 0, "{output}");
+        if steps == MAKE {
+            let made = std::fs::read_to_string(root.join("host/result.txt"));
+            assert_eq!(made.expect("the new file"), "made\n");
+        }
+    }
+}
+
 /// What a job of AWS Batch cannot do for an Argo task is refused before any job starts.
 #[test]
 fn refuses_argo_features() {

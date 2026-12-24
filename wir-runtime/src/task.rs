@@ -368,16 +368,16 @@ pub fn build(
 /// script does so itself, as no program starts with a word of more than 128 KiB.
 fn resolved(mut command: Vec<String>) -> Vec<String> {
     let start = format!(
-        "{HERE}words=()\nfor word; do words+=(\"${{word//\\/uwe-work\\//$here}}\"); done\n"
+        "{HERE}uwe_words=()\nfor uwe_word; do uwe_words+=(\"${{uwe_word//\\/@uwe@\\//$uwe_here}}\"); done\n"
     );
     if let [shell, flag, script, ..] = command.as_mut_slice()
         && (shell.as_str(), flag.as_str()) == ("bash", "-c")
         && !script.contains(WORK)
     {
-        *script = format!("{start}set -- \"${{words[@]}}\"\n{script}");
+        *script = format!("{start}set -- \"${{uwe_words[@]}}\"\n{script}");
         return command;
     }
-    let script = format!("{start}exec \"${{words[@]}}\"\n");
+    let script = format!("{start}exec \"${{uwe_words[@]}}\"\n");
     let mut words = vec!["bash".into(), "-c".into(), script, "uwe".into()];
     words.append(&mut command);
     words
@@ -1499,8 +1499,8 @@ mod tests {
         let root = folder.path().canonicalize().expect("a folder");
         let script = "printf '%s|' \"$0\" \"$@\"";
         for (command, shown) in [
-            (["bash", "-c", script, "wdl", "in /uwe-work/a"], "wdl|in "),
-            (["printf", "%s|", "wdl", "", "in /uwe-work/a"], "wdl||in "),
+            (["bash", "-c", script, "wdl", "in /@uwe@/a"], "wdl|in "),
+            (["printf", "%s|", "wdl", "", "in /@uwe@/a"], "wdl||in "),
         ] {
             let words = super::resolved(command.map(str::to_owned).to_vec());
             let output = std::process::Command::new(&words[0])

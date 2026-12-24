@@ -35,10 +35,13 @@ const STDERR: &str = ".wdl/stderr";
 /// Runs the script with its streams in files for `stdout()` and `stderr()`, and shows them.
 const RUNNER: &str = "mkdir -p .wdl\nbash .wdl/command.sh > .wdl/stdout 2> .wdl/stderr\nstatus=$?\ncat .wdl/stdout\ncat .wdl/stderr >&2\nexit $status\n";
 
-/// Puts the work folder in the texts of a task whose paths name it, before the command runs.
-const RESOLVE: &str = r#"for file in .wdl/command.sh .wdl/written/*; do
-  [ -f "$file" ] || continue
-  sed "s|/uwe-work/|$here|g" "$file" > "$file.here" && mv -f "$file.here" "$file"
+/// Puts the work folder in the files that the arguments name, whose paths hold its mark, before
+/// the command runs, which does not start without them.
+const RESOLVE: &str = r#"for uwe_file; do
+  sed "s|/@uwe@/|$uwe_here|g" "$uwe_file" > "$uwe_file.new" && mv -f "$uwe_file.new" "$uwe_file" || {
+    echo "uwe: cannot put the work folder in $uwe_file; the image needs sed and mv" >&2
+    exit 125
+  }
 done
 "#;
 
@@ -230,17 +233,21 @@ pub fn plan(
     for input in &mut inputs {
         input.path = inner(input.path.trim_end_matches('/')).to_owned();
     }
-    let marked = |input: &Input| (input.content.as_ref()).is_some_and(|text| text.contains(WORK));
-    let runner = match inputs.iter().any(marked) {
-        true => [HERE, RESOLVE, RUNNER].concat(),
-        false => RUNNER.to_owned(),
-    };
+    let marked = |input: &&Input| (input.content.as_ref()).is_some_and(|text| text.contains(WORK));
+    let marked = inputs.iter().filter(marked).map(|input| input.path.clone());
+    let marked: Vec<String> = marked.collect();
+    let mut command = vec!["bash".into(), "-c".into(), RUNNER.to_owned()];
+    if !marked.is_empty() {
+        command[2] = [HERE, RESOLVE, RUNNER].concat();
+        command.push("uwe".into());
+        command.extend(marked);
+    }
     let task = Task {
         id,
         name,
         step,
         image: Some(image),
-        command: vec!["bash".into(), "-c".into(), runner],
+        command,
         script: Some(script),
         environment,
         inputs,
@@ -436,4 +443,36 @@ pub fn size_location(settings: &Settings, location: &str) -> Result<u64, Error> 
     }
     let local = settings.local(location)?;
     total(&local).map_err(|error| Error::failed(format!("{location}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{HERE, RESOLVE, RUNNER, SCRIPT, WORK};
+
+    #[test]
+    fn failed_folder_stops() {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let work = folder.path();
+        std::fs::create_dir_all(work.join(".wdl")).expect("makes a folder");
+        let script = format!("touch ran\ncat {WORK}/a\n");
+        std::fs::write(work.join(SCRIPT), script).expect("writes the script");
+        // An image whose `sed` does not work.
+        let sed = work.join("sed");
+        std::fs::write(&sed, "#!/bin/sh\nexit 1\n").expect("writes a program");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&sed, mode).expect("makes it a program");
+        let path = std::env::var("PATH").unwrap_or_default();
+        let output = std::process::Command::new("bash")
+            .args(["-c", &[HERE, RESOLVE, RUNNER].concat(), "uwe", SCRIPT])
+            .env("PATH", format!("{}:{path}", work.display()))
+            .current_dir(work)
+            .output()
+            .expect("bash runs");
+        assert_eq!(output.status.code(), Some(125));
+        assert!(!work.join("ran").exists(), "the command did not start");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("cannot put the work folder"), "{errors}");
+    }
 }

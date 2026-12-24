@@ -4,15 +4,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// Stands for the work folder in the paths that a task sees, as each executor picks its own.
 /// The task puts the real path in its place as it starts, so its cache key stays the same.
-pub const WORK: &str = "/uwe-work";
+/// Nobody writes this path by chance, it needs no quotes, and it is short for long commands.
+pub const WORK: &str = "/@uwe@";
 
-/// Sets `here` to what takes the place of `/uwe-work/` in Bash: the folder where a task starts,
+/// Sets `uwe_here` to what takes the place of `/@uwe@/` in Bash: the folder where a task starts,
 /// or nothing, for relative paths, when a command could not hold its path without quotes.
-pub const HERE: &str = "case $PWD in *[![:alnum:]._/+@%:=,-]*) here=;; *) here=$PWD/;; esac\n";
+pub const HERE: &str =
+    "case $PWD in *[![:alnum:]._/+@%:=,-]*) uwe_here=;; *) uwe_here=$PWD/;; esac\n";
 
 /// The numbered folders of the input files of one task.
 #[derive(Default)]
@@ -40,20 +42,16 @@ impl Places {
     }
 }
 
-/// A local path without `.` and `..` parts, so that one folder has one name; an address as it
-/// is.
+/// A local path in the real place of its folder, as only the file system knows where `..`
+/// leads after a link; an address, or a path whose folder is not here, as it is.
 fn plain(source: &str) -> String {
-    if source.contains("://") {
-        return source.trim_end_matches('/').to_owned();
+    let source = source.trim_end_matches('/');
+    let path = Path::new(source);
+    let folder = path.parent().and_then(|folder| folder.canonicalize().ok());
+    match (folder, path.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name).to_string_lossy().into_owned(),
+        _ => source.to_owned(),
     }
-    let mut path = PathBuf::new();
-    for part in Path::new(source).components() {
-        match part {
-            Component::ParentDir => drop(path.pop()),
-            part => path.push(part),
-        }
-    }
-    path.to_string_lossy().into_owned()
 }
 
 /// The folder that a file comes from. The runner of a lowered task copies outputs to
@@ -91,15 +89,30 @@ mod tests {
             local,
             ["inputs/0", "inputs/1", "inputs/1", "inputs/0", "inputs/0"]
         );
-        let spelled = folders(&[
-            "/a/x.bam",
-            "/a/./x.bai",
-            "/a//b/../x.csi",
-            "/a/b/../../x.fa",
-        ]);
-        assert_eq!(spelled, ["inputs/0", "inputs/0", "inputs/0", "inputs/1"]);
         let remote = folders(&["s3://b/a/x.bam", "s3://b/x.bam", "s3://b/a/x.bai"]);
         assert_eq!(remote, ["inputs/0", "inputs/1", "inputs/0"]);
+    }
+
+    #[test]
+    fn links_name_folders() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let at = |path: &str| root.path().join(path).to_string_lossy().into_owned();
+        for folder in ["data/sub", "other/deep"] {
+            std::fs::create_dir_all(at(folder)).expect("makes a folder");
+        }
+        std::os::unix::fs::symlink(at("other/deep"), at("data/link")).expect("links");
+        // `data/link/..` is `other`, so the second file is not the first.
+        let sources = [
+            at("data/x.bam"),
+            at("data/link/../x.bam"),
+            at("data/./x.bai"),
+            at("data/sub/../x.csi"),
+            at("other/x.bai"),
+            at("none/../x.fa"),
+        ];
+        let found = folders(&sources.each_ref().map(String::as_str));
+        let numbers = [0, 1, 0, 0, 1, 2].map(|number| format!("inputs/{number}"));
+        assert_eq!(found, numbers);
     }
 
     #[test]

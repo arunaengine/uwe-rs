@@ -40,6 +40,8 @@ impl Executor for Shell {
         let output = Command::new(&task.command[0])
             .args(&task.command[1..])
             .current_dir(&work)
+            // An image may set variables with the names that a runner could use.
+            .envs(["here", "file", "word", "words"].map(|name| (name, "kept")))
             .output()
             .expect("runs the command");
         self.errors
@@ -285,6 +287,7 @@ task moved {
   String index = sub(text, "\\.txt$", ".idx")
   command <<<
     set -e
+    echo "$here $file $word $words /uwe-work/a" > names.txt
     mkdir out
     cd out
     cat ~{text} ~{write_lines(words)} > copy.txt
@@ -292,6 +295,7 @@ task moved {
     echo index > ~{index}
   >>>
   output {
+    File names = "names.txt"
     File copy = "out/copy.txt"
     File linked = "out/linked.txt"
     File named = "out/~{"linked"}.txt"
@@ -307,6 +311,7 @@ task moved {
 #[test]
 fn commands_change_folders() {
     let expected = Ok(json!({
+        "names": "kept kept kept kept /uwe-work/a\n",
         "copy": "d/a.txt\none\ntwo\n",
         "linked": "d/a.txt\n",
         "named": "d/a.txt\n",

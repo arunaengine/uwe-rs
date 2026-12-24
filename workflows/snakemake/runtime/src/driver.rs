@@ -611,43 +611,25 @@ impl Session {
                 for output in outputs {
                     let marked =
                         crate::metadata::snakemake_incomplete(&self.workdir, output).is_file();
-                    // A delivery that did not end only matters where the file is not made again.
-                    let delivered = planner.runs(planner.jobs[*job].rule)
-                        || !crate::metadata::incomplete_path(&self.workdir, output).exists();
                     let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
-                    if (marked || !delivered) && std::fs::symlink_metadata(path).is_ok() {
-                        incomplete.push((*job, output.to_owned(), marked));
+                    if marked && std::fs::symlink_metadata(path).is_ok() {
+                        incomplete.push((*job, output.to_owned()));
                     }
                 }
             }
-            // A rule that may not run makes no file again, so an allowed rule must not read it.
-            let read = |job: usize, file: &str| {
-                let readers = self.order.iter().map(|reader| &planner.jobs[*reader]);
-                let mut allowed = readers.filter(|reader| planner.runs(reader.rule));
-                allowed.any(|reader| {
-                    let mut inputs = reader.dependencies.iter();
-                    inputs.any(|(input, producer)| *producer == job && input == file)
-                })
-            };
-            let rerun = self.state.borrow().profile.rerun_incomplete;
-            let files: Vec<&str> = (incomplete.iter())
-                .filter(|(job, file, marked)| {
-                    *marked && !rerun || !planner.runs(planner.jobs[*job].rule) && read(*job, file)
-                })
-                .map(|(_, file, _)| file.as_str())
-                .collect();
-            if !files.is_empty() {
+            if !incomplete.is_empty() && !self.state.borrow().profile.rerun_incomplete {
+                let files: Vec<&str> = incomplete.iter().map(|(_, file)| file.as_str()).collect();
                 let message = format!(
                     "IncompleteFilesException: The files below seem to be incomplete. If you are \
                      sure that certain files are not incomplete, mark them as complete by \
                      removing their records in .snakemake/incomplete. To re-generate the \
-                     files, set `rerun-incomplete: true` in a profile that does not exclude \
-                     their rules with `allowed-rules`.\nIncomplete files:\n{}",
+                     files, set \
+                     `rerun-incomplete: true` in a profile.\nIncomplete files:\n{}",
                     files.join("\n")
                 );
                 return Err(DriverError::new(message));
             }
-            for (job, ..) in incomplete {
+            for (job, _) in incomplete {
                 self.needrun
                     .insert(job, planner.runs(planner.jobs[job].rule));
             }
@@ -769,6 +751,27 @@ impl Session {
                 !(planner.jobs[*job].dependencies.iter())
                     .any(|(_, producer)| self.needrun[producer])
             });
+        }
+        // A rule that may not run makes no file again, so no job may start on one of its files
+        // that is incomplete, or whose delivery did not end.
+        let marked = |file: &str| {
+            crate::metadata::snakemake_incomplete(&self.workdir, file).is_file()
+                || crate::metadata::incomplete_path(&self.workdir, file).is_file()
+        };
+        let unmade: Vec<&str> = (self.order.iter())
+            .filter(|job| self.needrun.get(job).copied().unwrap_or(false) && !started(job))
+            .flat_map(|job| &planner.jobs[*job].dependencies)
+            .filter(|(file, producer)| !planner.runs(planner.jobs[*producer].rule) && marked(file))
+            .map(|(file, _)| file.as_str())
+            .collect();
+        if !unmade.is_empty() {
+            return Err(DriverError::new(format!(
+                "IncompleteFilesException: The files below seem to be incomplete, and \
+                 `allowed-rules` keeps their rules from making them again. If you are sure that \
+                 certain files are not incomplete, remove their records in .snakemake/incomplete \
+                 and .snakemake/uwe-incomplete.\nIncomplete files:\n{}",
+                unmade.join("\n")
+            )));
         }
         // Snakemake's `check_directory_outputs`: no output of a job lies in a directory
         // output of another job. Logs and benchmarks do not count, as in Snakemake.

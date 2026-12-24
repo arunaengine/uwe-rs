@@ -1215,6 +1215,8 @@ mod tests {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
+                let limit = Some(Duration::from_secs(60));
+                stream.set_read_timeout(limit).unwrap();
                 let mut reader = std::io::BufReader::new(&mut stream);
                 let mut first = String::new();
                 if reader.read_line(&mut first).unwrap_or(0) == 0 {

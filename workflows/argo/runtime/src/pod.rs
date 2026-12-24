@@ -609,8 +609,6 @@ pub(crate) fn output_at<'a>(
     path: &str,
     simulated: bool,
 ) -> Option<&'a OutputFile> {
-    // A real task gives `./data` as `data`.
-    let path = path.trim_start_matches("./");
     let is = |path: &str, wanted: &str| path.trim_end_matches('/') == wanted;
     let find = |wanted: &str| files.clone().find(|file| is(&file.path, wanted));
     let short = path.trim_matches('/');

@@ -214,6 +214,7 @@ fn reuses_named_hidden() {
     std::fs::set_permissions(&private, mode(0o700)).unwrap();
     for (pattern, expected) in [
         ("'{.b.txt,*.txt}'", "[.b.txt, a.txt]\n"),
+        ("'{[.]b.txt,*.txt}'", "[.b.txt, a.txt]\n"),
         ("'*.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
         ("'**.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
     ] {

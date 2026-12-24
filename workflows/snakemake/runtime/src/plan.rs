@@ -1033,11 +1033,7 @@ impl Planner {
             return false;
         };
         outputs.iter().any(|output| {
-            let path = interpreter.host.resolve(output);
-            interpreter
-                .host
-                .stat(&path)
-                .is_some_and(|output| output.modified <= script.modified)
+            modified(interpreter, output, true).is_some_and(|time| time <= script.modified)
         })
     }
 

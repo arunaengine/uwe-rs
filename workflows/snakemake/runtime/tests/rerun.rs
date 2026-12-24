@@ -688,12 +688,17 @@ fn follows_first_reader() {
 }
 
 /// Snakemake 9.27 gives a folder the time of its `.snakemake_timestamp`, as output and as
-/// input: what changed in the folder after its job ended does not count.
+/// input, also beside a script: what changed in the folder after its job ended does not count.
 #[test]
 fn reads_folder_stamps() {
     let output = "rule all:\n    input: 'parts'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    shell: 'unused'\nrule split:\n    input: 'x.bam'\n    output: directory('parts')\n    shell: 'unused'\n";
     let input = "rule join:\n    input: 'parts'\n    output: 'out.txt'\n    shell: 'unused'\n";
-    for (snakefile, file, expected) in [(output, "raw.txt", 1), (input, "out.txt", 0)] {
+    let script = "rule make:\n    output: directory('parts')\n    script: 'make.py'\n";
+    for (snakefile, file, expected) in [
+        (output, "raw.txt", 1),
+        (input, "out.txt", 0),
+        (script, "make.py", 1),
+    ] {
         let folder = tempfile::tempdir().unwrap();
         let path = |name: &str| folder.path().join(name);
         std::fs::write(path("Snakefile"), snakefile).unwrap();

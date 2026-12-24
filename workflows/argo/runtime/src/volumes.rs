@@ -877,8 +877,8 @@ fn stage_copy(file: &Path, copy: &Path, target: &Path, private: &Privates) -> st
         None => made | 0o200,
     };
     let own = LazyCell::new(|| digest(file).ok());
-    let mode = (private.iter())
-        .filter(|((size, ..), _)| *size == metadata.len())
+    let from = |size: u64| (size, PathBuf::new(), None);
+    let mode = (private.range(from(metadata.len())..from(metadata.len() + 1)))
         .filter(|(_, (start, known, _))| *known.get_or_init(|| digest(start).ok()) == *own)
         .fold(mode, |mode, (_, (.., open))| mode & open);
     std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode))

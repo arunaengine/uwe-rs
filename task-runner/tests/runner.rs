@@ -29,6 +29,8 @@ struct Fake {
     varies: bool,
     /// Whether each task is a daemon, which runs on after its result.
     daemon: std::sync::atomic::AtomicBool,
+    /// What the wrapper of each task wrote into its usage file.
+    usage: Mutex<&'static str>,
 }
 
 impl Backend for Fake {
@@ -63,6 +65,8 @@ impl Backend for Fake {
         // The other containers of a task that runs several say their names and end well.
         let control = finished.root.join("control");
         std::fs::write(control.join("exit"), format!("{}\n", self.exit_code))?;
+        std::fs::write(control.join("usage"), *self.usage.lock().unwrap())?;
+        finished.usage = executor::Usage::of(&finished.root);
         for container in job.spec.containers.iter().skip(1) {
             let own = control.join("containers").join(&container.name);
             std::fs::create_dir_all(&own)?;
@@ -132,6 +136,7 @@ fn runner_with(
         delay,
         varies,
         daemon: Default::default(),
+        usage: Default::default(),
     };
     let settings = Settings {
         downloads: root.join("downloads"),
@@ -548,6 +553,7 @@ fn reads_stored_inputs() {
         delay: std::time::Duration::ZERO,
         varies: false,
         daemon: Default::default(),
+        usage: Default::default(),
     };
     let settings = Settings {
         downloads: root.path().join("downloads"),
@@ -826,6 +832,36 @@ fn failures_skip_cache() {
     assert_eq!(first.exit_code, Some(3));
     let second = execute(&runner, &request(&runner, &task(root.path(), "a")));
     assert!(!second.reused);
+}
+
+/// Only a code that the tool itself ended with is a success, not one of the backend or one
+/// after a kill for lack of memory.
+#[test]
+fn accepts_tool_codes() {
+    let codes = |last| (1..=last).collect::<std::collections::BTreeSet<i32>>();
+    let mut wrong = Vec::new();
+    for (recorded, usage, accepted, code, files) in [
+        (0, "", codes(1), Some(0), 1),
+        (0, "exit_code 1\n", codes(1), Some(1), 1),
+        (0, "exit_code 1\noom_kills 0\n", codes(1), Some(1), 1),
+        (0, "exit_code 1\noom_kills 1\n", codes(1), Some(137), 0),
+        (0, "exit_code 1\noom_kills 1\n", codes(255), None, 0),
+        (0, "oom_kills 1\n", codes(255), Some(0), 1),
+        (1, "", codes(1), None, 1),
+        (3, "", codes(1), Some(3), 1),
+    ] {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let runner = runner(root.path(), recorded);
+        *runner.backend().usage.lock().unwrap() = usage;
+        let mut task = task(root.path(), "a");
+        task.success_codes = accepted;
+        let result = execute(&runner, &request(&runner, &task));
+        let found = (result.exit_code, result.files.len());
+        if found != (code, files) {
+            wrong.push((recorded, usage, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]

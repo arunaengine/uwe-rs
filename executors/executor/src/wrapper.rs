@@ -115,12 +115,15 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         "{} > \"$control/{STDOUT}\" 2> \"$control/{STDERR}\"{stdin}",
         arguments.join(" ")
     )));
-    // Backends and servers keep outputs only for 0, so they see 0 for an accepted code.
+    // Backends and servers keep outputs only for 0, so they see 0 for an accepted code, but not
+    // after a stop from outside or for a program that is missing.
     let codes: Vec<String> = spec.success_codes.iter().map(i32::to_string).collect();
     if !codes.is_empty() {
         let codes = codes.join("|");
+        let program = arguments.first().map_or("", String::as_str);
         script.push_str(&format!(
-            "tool=$status\ncase $status in {codes}) status=0 ;; esac\n"
+            "tool=$status\nif [ -z \"${{stopped:-}}\" ] && command -v {program} > /dev/null 2>&1; then\n    \
+             case $status in {codes}) status=0 ;; esac\nfi\n"
         ));
     }
     script.push_str(&format!(

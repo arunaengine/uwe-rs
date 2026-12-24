@@ -82,9 +82,8 @@ fn has_files(ty: &Type) -> bool {
 /// Reads the outputs of a task that ran, as the outputs object of its call.
 pub fn finish(state: &State, outcome: &Outcome, settings: &Settings) -> Result<Value, String> {
     let code = i64::from(outcome.exit_code);
-    if let Some(codes) = &state.codes
-        && !codes.contains(&code)
-    {
+    // A task that did not end by itself has a negative code, which `*` does not mean.
+    if (state.codes.as_ref()).map_or(code < 0, |codes| !codes.contains(&code)) {
         return Err(format!("the command exited with code {code}"));
     }
     let made: BTreeMap<String, OutputFile> = (outcome.files.iter())

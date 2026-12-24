@@ -130,7 +130,7 @@ pub(crate) async fn store_outputs(
     };
     let times = finished.tool_times();
     Ok(TaskResult {
-        exit_code: finished.tool_code(),
+        exit_code: finished.exit_code,
         files,
         stdout: log(finished.stdout()).await?,
         stderr: log(finished.stderr()).await?,

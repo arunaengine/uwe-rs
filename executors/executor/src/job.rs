@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -167,6 +168,15 @@ impl Usage {
         }
         (usage != Usage::default()).then_some(usage)
     }
+
+    /// The same, with a kill for lack of memory that the backend itself saw.
+    pub fn with_kill(root: &std::path::Path, killed: bool) -> Option<Usage> {
+        let mut usage = Usage::of(root)?;
+        if killed {
+            usage.oom_kills = usage.oom_kills.max(Some(1));
+        }
+        Some(usage)
+    }
 }
 
 impl Finished {
@@ -186,16 +196,29 @@ impl Finished {
         Ok(())
     }
 
-    /// The exit code of the tool, also where the wrapper recorded 0 because the task accepts it.
-    pub fn tool_code(&self) -> Option<i32> {
-        if self.exit_code != Some(0) {
-            return self.exit_code;
+    /// Puts back the code of a tool that ended with one of the `accepted` codes, for which the
+    /// wrapper recorded 0. Another end with such a code, like one that the backend reports or one
+    /// after a kill for lack of memory, is no success, so it leaves no code or 137.
+    pub fn restore_code(&mut self, accepted: &BTreeSet<i32>) {
+        if accepted.is_empty() {
+            return;
         }
-        let text = std::fs::read_to_string(self.root.join(CONTROL).join(USAGE)).ok();
-        let accepted = text.as_deref().and_then(|text| {
-            (text.lines()).find_map(|line| line.strip_prefix(ACCEPTED)?.trim().parse().ok())
-        });
-        accepted.or(self.exit_code)
+        if self.exit_code == Some(0) {
+            let text = std::fs::read_to_string(self.root.join(CONTROL).join(USAGE));
+            let Some(code) = (text.unwrap_or_default().lines())
+                .find_map(|line| line.strip_prefix(ACCEPTED)?.trim().parse().ok())
+            else {
+                return;
+            };
+            let kills = self.usage.and_then(|usage| usage.oom_kills);
+            if kills.unwrap_or(0) == 0 {
+                self.exit_code = Some(code);
+                return;
+            }
+            self.exit_code = Some(137);
+            self.files.clear();
+        }
+        self.exit_code = self.exit_code.filter(|code| !accepted.contains(code));
     }
 
     /// When the tool of the task started and ended, as the wrapper wrote it in the control

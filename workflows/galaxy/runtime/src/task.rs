@@ -189,7 +189,7 @@ fn suffixed<'a>(
 
 /// Why an attempt failed, by the exit code rules of the tool, then by its regex rules.
 pub(crate) fn refused(tool: &Tool, outcome: &Outcome) -> Option<String> {
-    if outcome.error.is_some() {
+    if outcome.error.is_some() || outcome.exit_code < 0 {
         return Some(format!("tool {}: the task could not run", tool.id));
     }
     let code = outcome.exit_code;
@@ -387,6 +387,12 @@ mod tests {
                 refused(&tool, &outcome).is_some()
             });
             assert_eq!(found, failed, "{xml}");
+            // The code of a task that did not end by itself.
+            let unknown = Outcome {
+                exit_code: -1,
+                ..Outcome::default()
+            };
+            assert!(refused(&tool, &unknown).is_some(), "{xml}");
         }
     }
 

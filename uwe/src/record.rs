@@ -168,14 +168,14 @@ pub(crate) fn run_arguments(arguments: &Arguments) -> Vec<String> {
         default_image => "-default-image", python_image => "-python-image",
         max_pending => "-max-pending", address => "-address", port => "-port",
         format => "-format", fold => "-fold", platform => "-platform", license => "-license",
-        keep_days => "-keep-days", revision => "-r");
+        keep_days => "-keep-days", revision => "-r", machine_retries => "-machine-retries");
     paths!(config_file => "-uwe-config", inputs => "-inputs", graph => "-graph",
         report => "-report", output_dir => "-output-dir", kubeconfig => "-kubeconfig",
         database => "-database", output => "-output");
     flags!(stub => "-stub", keep_going => "-keep-going", page => "-page",
         no_cache => "-no-cache", no_network => "-no-network", no_right_sizing => "-no-right-sizing",
         no_grouping => "-no-grouping", check => "-check", remove => "-remove",
-        latest => "-latest");
+        latest => "-latest", forceall => "-forceall", strict_provenance => "-strict-provenance");
     if let Some(profiles) = &arguments.profiles {
         words.extend(["-profile".into(), profiles.join(",")]);
     }
@@ -185,8 +185,31 @@ pub(crate) fn run_arguments(arguments: &Arguments) -> Vec<String> {
     for (name, value) in &arguments.params {
         words.push(format!("--{name}={value}"));
     }
-    for target in &arguments.targets {
-        words.extend(["-entry".into(), target.clone()]);
+    for (option, names) in [
+        ("-entry", &arguments.targets),
+        ("-until", &arguments.until),
+        ("-omit-from", &arguments.omit_from),
+        ("-forcerun", &arguments.forcerun),
+        ("-no-cache-steps", &arguments.no_cache_steps),
+    ] {
+        for name in names {
+            words.extend([option.into(), name.clone()]);
+        }
+    }
+    if let Some(triggers) = &arguments.rerun_triggers {
+        words.extend(["-rerun-triggers".into(), triggers.join(",")]);
+    }
+    // A folder of the project, not of the launch folder.
+    if let Some(folder) = &arguments.workdir {
+        words.extend(["-workdir".into(), folder.to_string_lossy().into_owned()]);
+    }
+    // A host may give a part of a minute or no delay, which these options do not take.
+    if let Some(seconds) = arguments.task_seconds {
+        words.extend(["-task-minutes".into(), seconds.div_ceil(60).to_string()]);
+    }
+    if let Some(delay) = arguments.retry_delay_ms {
+        let delay = delay.max(1).to_string();
+        words.extend(["-machine-retry-delay-ms".into(), delay]);
     }
     if let Some(order) = arguments.order {
         let order = match order {
@@ -432,6 +455,8 @@ mod tests {
             max_pending: Some(3),
             order: Some(workflow_graph::Order::Shuffled { seed: 42 }),
             output_dir: Some("/results".into()),
+            // It names a folder of the project, so it stays relative.
+            workdir: Some(".test".into()),
             ..Arguments::default()
         };
         let snakemake = Arguments {
@@ -445,5 +470,60 @@ mod tests {
             let parsed = crate::arguments::parse_recorded(&words).expect("parses");
             assert_eq!(parsed, arguments);
         }
+    }
+
+    /// Every option of the commands that record runs is in the line of a repeat.
+    #[test]
+    fn repeats_every_option() {
+        // They end uwe, set its logging, find what to run, or continue another run.
+        let left = [
+            "-help", "-version", "-v", "-verbose", "-quiet", "-tools", "-preset", "-resume",
+        ];
+        let values = [
+            "/value",
+            "3",
+            "127.0.0.1",
+            "cwl",
+            "dot",
+            "steps",
+            "right",
+            "reversed",
+            "mtime",
+        ];
+        let mut lost = std::collections::BTreeSet::new();
+        for command in ["run", "graph", "check-order", "tool run"] {
+            for option in crate::arguments::options_of(command) {
+                if left.contains(&option) {
+                    continue;
+                }
+                let read = |value: &&str| {
+                    let words = command.split(' ').chain(["/main.nf", option, value]);
+                    let words: Vec<String> = words.map(str::to_owned).collect();
+                    crate::arguments::parse_recorded(&words).ok()
+                };
+                let given = values.iter().find_map(read);
+                let given =
+                    given.unwrap_or_else(|| panic!("`{option}` takes no value of the test"));
+                if crate::arguments::parse_recorded(&run_arguments(&given)) != Ok(given) {
+                    lost.insert(option);
+                }
+            }
+        }
+        assert!(lost.is_empty(), "a repeat loses {lost:?}");
+    }
+
+    /// A host may set times that the options cannot say, and the line must still read.
+    #[test]
+    fn rounds_host_times() {
+        let arguments = Arguments {
+            target: Some("/main.nf".into()),
+            task_seconds: Some(90),
+            retry_delay_ms: Some(0),
+            ..Arguments::default()
+        };
+        let words = run_arguments(&arguments);
+        let parsed = crate::arguments::parse_recorded(&words).expect("parses");
+        assert_eq!(parsed.task_seconds, Some(120));
+        assert_eq!(parsed.retry_delay_ms, Some(1));
     }
 }

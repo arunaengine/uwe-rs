@@ -263,7 +263,12 @@ fn repeats_posix_options() {
         std::fs::write(folder.join("text.txt"), "b\na\n").expect("writes");
         let name = file.rsplit('/').next().expect("a name");
         std::fs::copy(demo.join(file), folder.join(name)).expect("copies the workflow");
-        let options = ["--executor", "simulator", "--no-network"];
+        let options = [
+            "--executor",
+            "simulator",
+            "--no-network",
+            "--task-minutes=5",
+        ];
         let image = ["--default-image=debian:12", "--", parameter];
         let words = [command, &[name], &options, &image].concat();
         let (code, output) = uwe(&folder, &cache, &words);
@@ -285,9 +290,13 @@ fn repeats_posix_options() {
                 break;
             }
             let repeated = database.run(&last).expect("reads").expect("a run");
-            let kept = ["-no-network", "-default-image", "debian:12"]
-                .iter()
-                .all(|word| repeated.arguments.iter().any(|kept| kept == word));
+            let kept = [
+                &["-no-network"][..],
+                &["-default-image", "debian:12"],
+                &["-task-minutes", "5"],
+            ]
+            .iter()
+            .all(|words| (repeated.arguments.windows(words.len())).any(|kept| kept == *words));
             if !kept || repeated.parameters != given.parameters || !repeated.simulated {
                 let found = (&repeated.arguments, &repeated.parameters);
                 wrong.push(format!("{words:?}: {number} repeat: {found:?}"));

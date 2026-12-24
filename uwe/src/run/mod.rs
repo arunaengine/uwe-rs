@@ -432,6 +432,7 @@ fn execute_with(
     let runtime = workflow_graph::runtime().map_err(|error| failure(format!("uwe: {error}")))?;
     let recorded = Arguments {
         resume: arguments.resume.clone(),
+        strict_provenance: strict,
         ..given.clone()
     };
     let (workflow, written) = match &source {
@@ -445,19 +446,6 @@ fn execute_with(
     }
     let invocation = admission.map(|_| {
         let mut words = record::run_arguments(&recorded);
-        for (option, targets) in [
-            ("-until", &arguments.until),
-            ("-omit-from", &arguments.omit_from),
-            ("-forcerun", &arguments.forcerun),
-            ("-no-cache-steps", &arguments.no_cache_steps),
-        ] {
-            for target in targets {
-                words.extend([option.into(), target.clone()]);
-            }
-        }
-        if arguments.forceall {
-            words.push("-forceall".into());
-        }
         // A host turns the network off through the setup; a repeat of the run must too.
         if setup.network.none_by_default && !words.iter().any(|word| word == "-no-network") {
             words.push("-no-network".into());

@@ -2187,6 +2187,10 @@ fn deliver(
                     std::fs::create_dir_all(&folder)
                         .map_err(|error| format!("cannot make {shown}: {error}"))?;
                 }
+                // Listed files take the place of their folder; an empty one takes it itself.
+                if listing.as_array().is_some_and(Vec::is_empty) {
+                    places.insert(folder.clone(), folder.clone());
+                }
                 deliver(&mut listing, &folder, deliveries, places)?;
                 let location = Json::String(folder.to_string_lossy().into_owned());
                 object.insert("location".into(), location);
@@ -2328,6 +2332,9 @@ mod tests {
         let mut value = folder("empty", Json::Array(Vec::new()));
         deliver(&mut value, root.path(), &mut deliveries, &mut places).expect("delivers");
         assert!(root.path().join("empty").is_dir());
+        let mut value = folder("empty", Json::Array(vec![file("/store/b.txt")]));
+        deliver(&mut value, root.path(), &mut deliveries, &mut places).expect("delivers");
+        assert_eq!(value["location"], place("empty-2/empty"));
         std::fs::remove_dir_all(root.path().join("d")).expect("removes the folder");
         places.clear();
         let away = tempfile::tempdir().expect("a folder");

@@ -715,10 +715,10 @@ impl Session {
                 };
                 let mut inputs = entry.input.values.iter().filter_map(Value::as_str);
                 // Without an input only what is known without it counts, and the job is built
-                // once the input is there.
+                // once the input is there. One that cannot be built now runs again in doubt.
                 if needed && inputs.any(gone) {
-                    let signature = built.ok().map(|built| built.signature);
-                    if changed(&crate::task::known(&setting, rule, entry, signature)) {
+                    let known = built.map(|built| crate::task::known(rule, built.signature));
+                    if !known.is_ok_and(|known| !changed(&known)) {
                         self.needrun.insert(*job, true);
                     }
                     continue;

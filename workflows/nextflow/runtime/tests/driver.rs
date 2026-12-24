@@ -602,6 +602,42 @@ workflow {
     );
 }
 
+/// Bash reads `**` beside other text as `*`, so a real task also asks for the files in deeper
+/// folders; a simulated one makes up a file per pattern and keeps the patterns as they are.
+#[test]
+fn asks_nested_outputs() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let patterns = "'**.fq', 'out/**.{gz,bam}', 'out/s**', '**/*.txt', 'out/**', '*.log'";
+    let script = format!(
+        "process MAKE {{\n    output:\n    path([{patterns}])\n    script:\n    'make'\n}}\n\
+         workflow {{\n    MAKE()\n}}\n"
+    );
+    std::fs::write(directory.path().join("main.nf"), script).expect("writes the script");
+    let given = [
+        "**.fq",
+        "out/**.{gz,bam}",
+        "out/s**",
+        "**/*.txt",
+        "out/**",
+        "*.log",
+    ];
+    let added = ["**/*.fq", "out/**/*.{gz,bam}", "out/s*/**/*"];
+    for simulated in [false, true] {
+        let launch = Launch {
+            target: directory.path().to_owned(),
+            simulated,
+            ..Launch::default()
+        };
+        let mut driver = nextflow_runtime::driver(&launch).expect("a driver");
+        let mut outputs = driver.start().expect("a task").remove(0).outputs;
+        outputs.sort();
+        let mut expected = given.to_vec();
+        expected.extend(added.iter().filter(|_| !simulated));
+        expected.sort_unstable();
+        assert_eq!(outputs, expected, "simulated {simulated}");
+    }
+}
+
 /// A process whose outputs decide the next tasks: `splitText` reads one, and `flatten` spreads
 /// the files of a wildcard pattern. A sample sheet of the user decides tasks too, but exactly.
 const PLANNED: &str = r#"

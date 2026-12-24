@@ -383,6 +383,11 @@ impl Nextflow {
                     });
                 }
                 let mut task = task(&request, &self.environment)?;
+                // The simulator makes up a file per pattern, and its `**` crosses folders.
+                if !self.launch.simulated {
+                    let nested: Vec<_> = task.outputs.iter().filter_map(nested_pattern).collect();
+                    task.outputs.splice(0..0, nested);
+                }
                 // The task of an `exec:` section or an agent ran in the driver; it has no command.
                 let driven = request.made.is_some() || request.agent.is_some();
                 if let Some(lab) = self.lab.as_ref().filter(|_| !driven) {
@@ -553,6 +558,10 @@ impl Nextflow {
             // An `exec:` section ran when the task was asked for; its files are its outputs.
             Some(made) if outcome.exit_code == 0 => TaskOutcome {
                 id: request.id,
+                folders: (made.iter())
+                    .filter(|(_, path)| Path::new(&path.path).is_dir())
+                    .map(|(name, _)| name.clone())
+                    .collect(),
                 files: made.clone(),
                 ..TaskOutcome::default()
             },
@@ -1198,6 +1207,25 @@ fn environment(config: &Config) -> BTreeMap<String, String> {
     variables
 }
 
+/// The pattern for the files in deeper folders of a `**` beside other text, `out/**/*.gz` for
+/// `out/**.gz`: Bash reads such a `**` as `*`, while in Nextflow it crosses folders.
+fn nested_pattern(pattern: &String) -> Option<String> {
+    let mut nested = String::new();
+    let mut rest = pattern.as_str();
+    while let Some((before, after)) = rest.split_once("**") {
+        nested.push_str(before);
+        let opens = nested.is_empty() || nested.ends_with('/');
+        nested.push_str(match opens {
+            true if after.is_empty() || after.starts_with('/') => "**",
+            true => "**/*",
+            false => "*/**/*",
+        });
+        rest = after;
+    }
+    nested.push_str(rest);
+    (nested != *pattern).then_some(nested)
+}
+
 /// Whether the script of a task names one of these `bin` scripts as a word of its own. As in
 /// Nextflow, only such a task depends on `bin`, so a change there reruns only those.
 fn names_bin_script(task: &Task, scripts: &[String]) -> bool {
@@ -1457,6 +1485,9 @@ fn task_outcome_as(
             }
         }
         let path = PathValue::parse(&file.location, "/");
+        if file.directory {
+            result.folders.push(file.path.clone());
+        }
         result.files.push((file.path, path));
     }
     for index in 0..request.eval.len() {

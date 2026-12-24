@@ -46,10 +46,13 @@ pub(crate) fn files(
     for part in outputs.iter().flat_map(|output| &output.parts) {
         match part {
             RenderedPart::Value(_) => {}
-            RenderedPart::Path { patterns, .. } => {
+            RenderedPart::Path { patterns, options } => {
                 for pattern in patterns {
                     let options = GlobOptions {
-                        file_type: FileType::Any,
+                        file_type: match crate::process::files_only(pattern, options) {
+                            true => FileType::File,
+                            false => FileType::Any,
+                        },
                         ..GlobOptions::default()
                     };
                     for path in glob::glob(host, &directory.resolve(pattern).uri(), &options)? {

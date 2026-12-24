@@ -377,6 +377,21 @@ fn matches_hidden_files() {
     }
 }
 
+#[test]
+fn matches_nested_files() {
+    let files = &["a.txt", "out/", "out/b/", "out/b/c.txt"];
+    for (output, expected) in [
+        ("path '*'", "a.txt out"),
+        ("path '**'", "a.txt out/b/c.txt"),
+        ("path 'out/**'", "out/b/c.txt"),
+        ("path '**', type: 'any'", "a.txt out out/b out/b/c.txt"),
+        ("path 'out/**', type: 'file'", "out/b/c.txt"),
+        ("all = files('**')", "a.txt out/b/c.txt"),
+    ] {
+        assert_eq!(published(output, files), expected, "{output}");
+    }
+}
+
 const OUTPUTS: &str = r#"
 process MAKE {
     input:

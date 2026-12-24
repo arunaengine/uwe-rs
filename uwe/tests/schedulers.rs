@@ -486,3 +486,43 @@ workflow {
         assert_eq!(names, ["a.txt"], "native {native}");
     }
 }
+
+/// A double star finds files at every depth, and gives no folders unless `type` asks for them.
+#[test]
+fn collects_nested_outputs() {
+    let script = "process MAKE {
+    container 'docker://debian:stable-slim'
+    output:
+    path '**.txt', emit: texts
+    path 'out/s**.gz', emit: parts
+    script: 'mkdir -p out/s1/b; touch top.txt out/a.txt out/s1/x.txt out/s1/b/y.gz out/s.gz'
+}
+process TREE {
+    container 'docker://debian:stable-slim'
+    output:
+    path 'out/**', emit: all
+    path 'out/**', type: 'any', emit: any
+    script: 'mkdir -p out/s1/b; touch out/a.txt out/s1/b/y.gz'
+}
+workflow {
+    MAKE()
+    MAKE.out.texts.view { files -> \"texts \" + files.collect { it.name }.sort().join(' ') }
+    MAKE.out.parts.view { files -> \"parts \" + files.collect { it.name }.sort().join(' ') }
+    TREE()
+    TREE.out.all.view { files -> \"all \" + files.collect { it.name }.sort().join(' ') }
+    TREE.out.any.view { files -> \"any \" + files.collect { it.name }.sort().join(' ') }
+}
+";
+    for native in [false, true] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let output = slurm(folder.path(), script, native);
+        for line in [
+            "texts a.txt top.txt x.txt\n",
+            "parts s.gz y.gz\n",
+            "all a.txt y.gz\n",
+            "any a.txt b s1 y.gz\n",
+        ] {
+            assert!(output.contains(line), "native {native}: {line} in {output}");
+        }
+    }
+}

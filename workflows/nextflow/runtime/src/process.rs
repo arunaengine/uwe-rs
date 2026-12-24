@@ -130,6 +130,8 @@ pub struct TaskOutcome {
     pub failure: Option<Error>,
     /// The output files: their name relative to the task directory, and where they are now.
     pub files: Vec<(String, PathValue)>,
+    /// The names of those output files that are folders.
+    pub folders: Vec<String>,
     pub stdout: String,
     pub env: HashMap<String, String>,
     /// The output of each `eval` command, in the order of the request.
@@ -1017,6 +1019,7 @@ impl Binding {
                     let inputs = option(options, "includeInputs").is_some_and(|v| v.truth());
                     for pattern in patterns {
                         let glob = pattern.contains(['*', '?', '[', '{']);
+                        let only = files_only(pattern, options);
                         let matching = || {
                             (outcome.files.iter())
                                 .filter(|(name, _)| output_matches(pattern, options, name))
@@ -1025,6 +1028,7 @@ impl Binding {
                             .filter(|(name, _)| {
                                 inputs || !glob || !bound.staged.contains(&name.as_str())
                             })
+                            .filter(|(name, _)| !(only && outcome.folders.contains(name)))
                             .collect();
                         // The simulator names outputs after their patterns, so the made-up
                         // output of a step can have the name of the made-up input it read.
@@ -1473,6 +1477,12 @@ fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
     glob_matches(pattern, name) && (hidden || !name.split('/').any(dotted))
 }
 
+/// Whether a glob takes no folders: with `type: 'file'`, and as in Nextflow by default with `**`.
+pub(crate) fn files_only(pattern: &str, options: &Value) -> bool {
+    let kind = option(options, "type").filter(Value::truth);
+    is_glob(pattern) && kind.map_or(pattern.contains("**"), |kind| kind.to_string() == "file")
+}
+
 /// Whether the process runs one task: none of its inputs is a queue channel, and it has no
 /// `each` input.
 pub(crate) fn singleton(process: &Process, queue_inputs: bool) -> bool {
@@ -1511,10 +1521,12 @@ fn typed_files(
     let mut files = Vec::new();
     for pattern in patterns {
         let glob = pattern.contains(['*', '?', '[', '{']);
+        let only = files_only(pattern, options);
         let matching =
             || (outcome.files.iter()).filter(|(name, _)| output_matches(pattern, options, name));
         let mut found: Vec<&(String, PathValue)> = matching()
             .filter(|(name, _)| inputs || !glob || !bound.staged.contains(&name.as_str()))
+            .filter(|(name, _)| !(only && outcome.folders.contains(name)))
             .collect();
         if found.is_empty() && bound.simulated {
             found = matching().collect();

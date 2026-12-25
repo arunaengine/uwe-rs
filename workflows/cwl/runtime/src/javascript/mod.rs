@@ -86,7 +86,7 @@ pub(crate) fn evaluate_literals(
         return Ok(Value::Null);
     }
     crate::javascript::helper::check_frame(&text, crate::javascript::helper::NESTING_LIMIT)
-        .map_err(Failure::Boundary)?;
+        .map_err(|error| Failure::Boundary(format!("the result is too large: {error}")))?;
     Value::parse(&text)
         .map_err(|error| Failure::Language(format!("the result is not JSON: {error}")))
 }
@@ -128,9 +128,10 @@ fn bounded_eval_typed(
                 ));
             }
             if spent >= slices {
-                return Err(Failure::Boundary(
-                    "JavaScript evaluation exceeded its total VM work budget".into(),
-                ));
+                let steps = slices * u64::from(VM_SLICE);
+                return Err(Failure::Boundary(format!(
+                    "JavaScript evaluation exceeded its total VM work budget of {steps} steps"
+                )));
             }
             match evaluation.as_mut().poll(&mut task) {
                 Poll::Ready(result) => {

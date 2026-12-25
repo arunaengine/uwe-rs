@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use content_store::Store;
 use run_database::{Database, Log, RunStart, TaskDetail};
@@ -232,19 +232,32 @@ fn keep_newer(detail: &TaskDetail, store: &Store) -> Result<(), Failure> {
         let place = Path::new(declared);
         let made = (detail.outputs.iter()).find(|output| Path::new(&output.path) == place);
         let digest = made.and_then(|made| made.digest.clone());
+        // What uwe makes itself after a job, like an empty log, has none.
+        if digest.is_none() && detail.row.state == "succeeded" {
+            continue;
+        }
         let digest = digest.unwrap_or_default();
         let tree = made
             .filter(|made| made.directory)
             .and_then(|_| runtime.block_on(store.get_tree(&digest.parse().ok()?)).ok());
-        let files = match tree {
-            Some(tree) => (tree.entries.into_iter())
-                .filter_map(|entry| match entry {
+        let files: Vec<(PathBuf, String)> = match tree {
+            Some(tree) => {
+                let listed = (tree.entries.into_iter()).filter_map(|entry| match entry {
                     TreeEntry::File { path, digest, .. } => {
                         Some((place.join(path), digest.to_string()))
                     }
                     _ => None,
-                })
-                .collect(),
+                });
+                let mut files: Vec<_> = listed.collect();
+                // The job makes its folder anew, without what came later than uwe's own stamp.
+                let mut later = files_below(place);
+                later.retain(|file| {
+                    !file.ends_with(".snakemake_timestamp")
+                        && !files.iter().any(|(listed, _)| listed == file)
+                });
+                files.extend(later.into_iter().map(|file| (file, String::new())));
+                files
+            }
             None => vec![(place.to_owned(), digest)],
         };
         for (file, digest) in files {
@@ -259,6 +272,20 @@ fn keep_newer(detail: &TaskDetail, store: &Store) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// The files and links in a folder and its folders.
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let (mut files, mut folders) = (Vec::new(), vec![folder.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                true => folders.push(entry.path()),
+                false => files.push(entry.path()),
+            }
+        }
+    }
+    files
 }
 
 /// How the replay compares with the task as it ran, and the end of the logs of both. The inputs
@@ -667,8 +694,12 @@ mod tests {
         let store = Store::local(&root.path().join("store")).unwrap();
         let runtime = crate::changes::runtime().unwrap();
         let (result, table) = (workdir.join("result.txt"), workdir.join("tables/a.txt"));
+        // The session makes an empty log after the job, so the record has no digest of it.
+        let log = workdir.join("job.log");
+        std::fs::write(&log, "").unwrap();
         std::fs::write(&result, "first").unwrap();
         std::fs::write(&table, "first").unwrap();
+        std::fs::write(workdir.join("tables/.snakemake_timestamp"), "").unwrap();
         let (file, size) = runtime.block_on(store.put_file(&result)).unwrap();
         let tree = task_model::Tree {
             entries: vec![TreeEntry::File {
@@ -701,6 +732,7 @@ mod tests {
             outputs: vec![
                 shown(&result),
                 format!("{}/", shown(&workdir.join("tables"))),
+                shown(&log),
             ],
             workdir: Some(shown(&workdir)),
             ..Task::default()
@@ -751,8 +783,15 @@ mod tests {
             std::fs::remove_file(newer).unwrap();
             assert_eq!(replayed(&detail), Ok(()), "nothing lies there");
         }
+        let added = workdir.join("tables/deep/b.txt");
+        std::fs::create_dir_all(added.parent().unwrap()).unwrap();
+        std::fs::write(&added, "added").unwrap();
+        let refused = replayed(&detail).expect_err("a later run added a file");
+        assert!(refused.contains(&shown(&added)), "{refused}");
+        std::fs::remove_file(&added).unwrap();
         // A job that failed made nothing, so what lies there now is of another run.
         detail.outputs.clear();
+        detail.row.state = "failed".into();
         std::fs::write(&result, "newer").unwrap();
         assert!(replayed(&detail).is_err());
     }

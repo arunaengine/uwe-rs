@@ -393,6 +393,13 @@ impl Nextflow {
                         request.process
                     )));
                 }
+                if let Some(name) = (names.iter()).find(|name| hosted && request.env.iter().any(|out| **out == ***name)) {
+                    return Err(DriverError::new(format!(
+                        "the process {} gives the secret {name} out as an `env` output, which \
+                         would show its value",
+                        request.process
+                    )));
+                }
                 let mut task = task_for(&request, &self.environment, !hosted)?;
                 // The simulator makes up a file per pattern, and its `**` crosses folders.
                 if !self.launch.simulated {
@@ -1290,23 +1297,27 @@ fn task_for(
     };
     let mut environment = environment.clone();
     let names = crate::task::secrets(&request.directives).map_err(error)?;
-    if !names.is_empty() {
-        environment.insert(
-            crate::task::SECRET_NAMES.into(),
-            serde_json::to_string(&names).unwrap(),
-        );
-    }
     environment.extend(
         request
             .input_environment
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string())),
     );
+    // Only its `secret` directives say which secrets a process gets, no variable from elsewhere.
+    let listed = |mut environment: BTreeMap<String, String>| {
+        environment.remove(crate::task::SECRET_NAMES);
+        if !names.is_empty() {
+            let names = serde_json::to_string(&names).unwrap();
+            environment.insert(crate::task::SECRET_NAMES.into(), names);
+        }
+        environment
+    };
     if request.made.is_some() || request.agent.is_some() {
-        return Ok(exec_task(request, environment, reuse));
+        return Ok(exec_task(request, listed(environment), reuse));
     }
     let mut resources = resources(request).map_err(DriverError::new)?;
     crate::options::apply(&request.directives, &mut resources, &mut environment).map_err(error)?;
+    let environment = listed(environment);
     let mut inputs = vec![Input {
         path: SCRIPT.into(),
         source: String::new(),

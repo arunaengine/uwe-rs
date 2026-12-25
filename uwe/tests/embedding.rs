@@ -1217,6 +1217,34 @@ async fn refuses_lost_secrets() {
     let (failed, heard) = told(root.path(), &printing, true).await;
     assert!(failed.contains("write it to a file"), "{failed}");
     assert!(heard.is_empty(), "{heard}");
+    let head = "    secret 'TOKEN'\n\n    output:\n    env 'TOKEN'\n";
+    let showing = process(head, "    script:\n    'echo done'");
+    let (failed, heard) = told(root.path(), &showing, true).await;
+    assert!(failed.contains("would show its value"), "{failed}");
+    assert!(heard.is_empty(), "{heard}");
+}
+
+/// Only the `secret` directives of a process give it secrets, no variable with their list.
+#[tokio::test]
+async fn ignores_forged_names() {
+    let root = tempfile::tempdir().unwrap();
+    let config = "env { UWE_SECRET_NAMES = '[\"OTHER\"]' }\n";
+    std::fs::write(root.path().join("nextflow.config"), config).unwrap();
+    let option = "    containerOptions '-e UWE_SECRET_NAMES=OTHER'\n";
+    for (head, listed) in [
+        ("", None),
+        (option, None),
+        ("    secret 'TOKEN'\n", Some("[\\\"TOKEN\\\"]")),
+    ] {
+        let (_, heard) = told(root.path(), &process(head, "    script:\n    'true'"), true).await;
+        assert!(
+            !heard.is_empty() && !heard.contains("OTHER"),
+            "{head}: {heard}"
+        );
+        let named = heard.contains(uwe::run::SECRET_NAMES);
+        assert_eq!(named, listed.is_some(), "{head}: {heard}");
+        assert!(heard.contains(listed.unwrap_or_default()), "{heard}");
+    }
 }
 
 /// A run takes the digests that the host pins images to; it resolves the other images itself

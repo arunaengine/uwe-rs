@@ -1409,7 +1409,9 @@ fn attach(
             (items.iter_mut()).try_for_each(|item| attach(item, &array.items, outcome, defs))
         }
         (value, Some(Type::Optional(inner))) => attach(value, inner, outcome, defs),
-        (Json::Object(file), Some(r#type @ (Type::File(_) | Type::Union(_)))) => {
+        (Json::Object(file), Some(r#type @ (Type::File(_) | Type::Union(_))))
+            if file.get("class").and_then(Json::as_str) == Some("File") =>
+        {
             let wanted = secondaries(r#type, defs);
             let location = file.get("location").and_then(Json::as_str);
             let made = (outcome.files.iter()).find(|item| Some(item.location.as_str()) == location);
@@ -3051,5 +3053,45 @@ mod tests {
         let attached = bam["secondary_files"].as_array().unwrap();
         assert_eq!(attached.len(), 1, "{attached:?}");
         assert_eq!(attached[0]["basename"], "out.bam.bai");
+    }
+
+    #[test]
+    fn skips_directory_secondaries() {
+        let defs: Vec<TypeDef> = serde_json::from_value(json!([
+            {
+                "name": "IndexedBam",
+                "type": {"file": {"secondary_files": [{"pattern": ".bai", "required": true}]}}
+            }
+        ]))
+        .unwrap();
+        let union_type: Type = serde_json::from_value(json!({
+            "union": [{"named": "IndexedBam"}, "directory"]
+        }))
+        .unwrap();
+        let made = |path: &str, directory: bool| OutputFile {
+            path: path.into(),
+            location: format!("/out/{path}"),
+            directory,
+            size: None,
+            digest: None,
+        };
+        let outcome = Outcome {
+            files: vec![
+                made("out.bam", false),
+                made("out.bam.bai", false),
+                made("outdir", true),
+            ],
+            ..Outcome::default()
+        };
+        let mut file = json!({"class": "File", "location": "/out/out.bam", "basename": "out.bam"});
+        attach(&mut file, &union_type, &outcome, &defs).unwrap();
+        let attached = file["secondary_files"].as_array().unwrap();
+        assert_eq!(attached.len(), 1, "{attached:?}");
+        assert_eq!(attached[0]["basename"], "out.bam.bai");
+
+        let mut folder =
+            json!({"class": "Directory", "location": "/out/outdir", "basename": "outdir"});
+        attach(&mut folder, &union_type, &outcome, &defs).unwrap();
+        assert!(folder.get("secondary_files").is_none(), "{folder}");
     }
 }

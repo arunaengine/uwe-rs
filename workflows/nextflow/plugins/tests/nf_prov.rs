@@ -384,8 +384,8 @@ fn hides_credentials() {
     }
 }
 
-/// A file that a credential param names stays out of the crate, also inside a staged folder,
-/// and the crate names no file that it does not hold.
+/// The loaded config and a file that a credential param names stay out of the crate, also inside
+/// a staged folder, and the crate names no file that it does not hold.
 #[test]
 fn copies_no_keys() {
     let directory = tempfile::tempdir().expect("a temporary directory");
@@ -402,19 +402,23 @@ fn copies_no_keys() {
     let schema = r#"{"properties": {"own_key": {"type": "string", "format": "file-path"}}}"#;
     std::fs::write(folder.join("nextflow_schema.json"), schema).expect("writes");
     let results = folder.join("results");
+    let launch = std::env::current_dir().expect("the launch folder");
     let config = format!(
-        "plugins {{ id 'nf-prov@1.8.0' }}\nparams.own_key = '{}'\n\
-         params.login.private_key = '{}'\n\
+        "plugins {{ id 'nf-prov@1.8.0' }}\naws.secretKey = 'made-up-three'\n\
+         params.own_key = '{}{}'\nparams.login.private_key = 'file://{}'\n\
          prov.formats.wrroc.file = '{}/ro-crate-metadata.json'\n",
+        "../".repeat(launch.components().count()),
         folder.join("own.pem").display(),
         data.join("id.pem").display(),
         results.display(),
     );
-    std::fs::write(folder.join("nextflow.config"), &config).expect("writes");
+    std::fs::write(data.join("site.config"), &config).expect("writes");
+    std::os::unix::fs::symlink("data/site.config", folder.join("nextflow.config")).expect("links");
     let (execution, _) = common::run(folder, "sad_marconi");
     assert!(execution.error.is_none(), "{:?}", execution.error);
     assert!(results.join("data/a.txt").is_file());
     assert!(!results.join("data/id.pem").exists());
+    assert!(!results.join("data/site.config").exists());
     let text = std::fs::read_to_string(results.join("ro-crate-metadata.json")).expect("the crate");
     let metadata: Value = serde_json::from_str(&text).expect("JSON");
     for entity in metadata["@graph"].as_array().expect("entities") {

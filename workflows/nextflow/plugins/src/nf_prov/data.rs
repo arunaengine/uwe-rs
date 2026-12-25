@@ -56,10 +56,12 @@ impl Builder<'_> {
                 ),
             ]));
             let globbed = path.is_some_and(nextflow_evaluator::interpreter::glob::is_glob);
-            let file = path.filter(|_| matches!(kind, Some("File" | "Dataset")) && !globbed);
+            let file = path.filter(|path| {
+                matches!(kind, Some("File" | "Dataset")) && !globbed && !self.private(path)
+            });
             if let Some(path) = file {
                 let local = path.starts_with('/');
-                if local && Path::new(path).is_file() && !self.private(path) {
+                if local && Path::new(path).is_file() {
                     let relative = format!("{name}/{}", file_name(path));
                     self.copy(Path::new(path), &relative)?;
                     self.ids.insert(path.to_owned(), relative.clone());

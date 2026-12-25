@@ -266,7 +266,10 @@ impl Provenance {
             .map(|(target, source)| (shown_path(target), shown_path(source)))
             .collect();
         let mut params = redacted(&start.params);
-        let mut private = HashSet::new();
+        // The crate has the resolved config without credentials, and no file that it is from.
+        let mut private: HashSet<_> = (start.config_files.iter())
+            .filter_map(|file| Path::new(file).canonicalize().ok())
+            .collect();
         for (name, value) in start.params.as_object().into_iter().flatten() {
             let files = private_files(value, secret(name), Path::new(&start.launch_dir));
             // The path of a private key is no credential, but its file is one.
@@ -279,6 +282,7 @@ impl Provenance {
             config: redacted(&start.config),
             params,
             command_line: shown_command(&start.command_line),
+            repository: start.repository.as_deref().map(shown_path),
             ..Start::clone(start)
         };
         let run = Run {
@@ -325,10 +329,16 @@ fn private_files(value: &serde_json::Value, named: bool, folder: &Path) -> Vec<P
             .flat_map(|item| private_files(item, named, folder))
             .collect(),
         Json::String(path) if named && !path.is_empty() => {
-            folder.join(path).canonicalize().into_iter().collect()
+            local_file(path, folder).into_iter().collect()
         }
         _ => Vec::new(),
     }
+}
+
+/// The full path of a local file as a param names it, also as a `file://` address.
+fn local_file(path: &str, folder: &Path) -> Option<PathBuf> {
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    folder.join(path).canonicalize().ok()
 }
 
 /// A path or address without the credentials that an address may hold.
@@ -339,10 +349,16 @@ fn shown_path(path: &str) -> String {
     }
 }
 
-/// The tasks with their files as [`shown_path`] shows them.
+/// The tasks with their files, and the tags in their names, as [`shown_path`] shows them.
 fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
     let mut tasks = tasks.to_vec();
     for task in &mut tasks {
+        let text = |key: &str| task.record.get(key).and_then(|value| value.as_str());
+        if let (Some(name), Some(tag)) = (text("name"), text("tag").filter(|tag| !tag.is_empty())) {
+            let shown: Vec<String> = tag.split(' ').map(shown_path).collect();
+            let name = name.replace(tag, &shown.join(" "));
+            task.record.insert("name".into(), name.into());
+        }
         for file in task.inputs.iter_mut().chain(&mut task.outputs) {
             show_file(file);
         }
@@ -353,8 +369,10 @@ fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
 /// Shows a file by [`shown_path`], also its name when that is the end of its address.
 fn show_file(file: &mut File) {
     let shown = shown_path(&file.path);
-    if shown != file.path && file.path.ends_with(&file.name) {
-        file.name = file_name(&shown).to_owned();
+    let last = file_name(&file.name);
+    if shown != file.path && file.path.ends_with(last) {
+        let folder = &file.name[..file.name.len() - last.len()];
+        file.name = format!("{folder}{}", file_name(&shown));
     }
     file.path = shown;
 }
@@ -543,8 +561,11 @@ mod tests {
             path: path.into(),
             digest: None,
         };
+        let record = serde_json::json!({
+            "name": "GET (a https://host/a.fq?token=made-up)", "tag": "a https://host/a.fq?token=made-up",
+        });
         let task = Task {
-            record: Default::default(),
+            record: record.as_object().cloned().unwrap(),
             process_id: None,
             hash: String::new(),
             executor: String::new(),
@@ -556,6 +577,7 @@ mod tests {
             stderr: String::new(),
         };
         let [shown] = shown_tasks(&[task]).try_into().unwrap();
+        assert_eq!(shown.record["name"], "GET (a https://host/a.fq)");
         let paths: Vec<_> = (shown.inputs.iter().chain(&shown.outputs))
             .map(|file| file.path.as_str())
             .collect();
@@ -575,6 +597,11 @@ mod tests {
                 "get?id=1",
             ),
             ("https://host/get?id=2&sv=3&sig=u/p", "p", "get?id=2&sv=3"),
+            (
+                "https://host/get?id=3&sig=up",
+                "in/get?id=3&sig=up",
+                "in/get?id=3",
+            ),
             ("https://me:up@host/a?part=1#up", "b.fq", "b.fq"),
             ("/data/a?key=1", "a?key=1", "a?key=1"),
         ] {

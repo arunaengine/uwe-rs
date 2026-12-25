@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::wrroc::{Builder, reference};
-use super::{file_name, media_type, save};
+use super::{file_name, local_file, media_type, save};
 use crate::report_format::Json;
 
 const READMES: [&str; 7] = [
@@ -119,9 +119,10 @@ impl Builder<'_> {
         copy_tree(source, &target, &self.folder, &self.run.private)
     }
 
-    /// Whether a credential param names the file, so that the crate does not hold it.
+    /// Whether the crate leaves out a file, or shows no address of it, as it is a credential.
     pub(super) fn private(&self, path: &str) -> bool {
-        (Path::new(path).canonicalize()).is_ok_and(|path| self.run.private.contains(&path))
+        let file = local_file(path, Path::new(&self.run.start.launch_dir));
+        path == "[secret]" || file.is_some_and(|file| self.run.private.contains(&file))
     }
 }
 

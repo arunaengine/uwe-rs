@@ -180,9 +180,8 @@ fn leaks(url: &str) -> bool {
 /// Whether a `name=value` pair of an address holds a credential, like the signature `sig` of
 /// an address of Azure.
 pub(crate) fn credential(pair: &str) -> bool {
-    let name = pair.split('=').next().unwrap_or_default();
-    let names = ["pwd", "sig", "signature", "code"];
-    secret(name) || names.iter().any(|known| name.eq_ignore_ascii_case(known))
+    let name = pair.split('=').next().unwrap_or_default().to_lowercase();
+    secret(&name) || name.contains("signature") || ["pwd", "sig", "code"].contains(&name.as_str())
 }
 
 /// Whether two addresses share scheme, host and port.
@@ -214,6 +213,7 @@ mod tests {
             "work": ["s3://user:pw@bucket/run", "https://example.org/a?page=2"],
             "bricks": "jdbc:databricks://host/default;AuthMech=3;PWD=token",
             "store": "https://lab.blob.core.windows.net/data?sv=2024-11-04&sig=made-up",
+            "signed": "https://host/a?id=1&X-Amz-Credential=me&X-Amz-Signature=made-up",
         });
         let hidden = redacted(&config);
         assert_eq!(
@@ -225,6 +225,7 @@ mod tests {
         assert_eq!(hidden["bricks"], "jdbc:databricks://host/default");
         let store = "https://lab.blob.core.windows.net/data?sv=2024-11-04";
         assert_eq!(hidden["store"], store);
+        assert_eq!(hidden["signed"], "https://host/a?id=1");
     }
 
     #[test]

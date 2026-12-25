@@ -3,16 +3,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use nextflow_evaluator::split::Format;
+use nextflow_evaluator::value::Value;
 use serde_json::json;
 
-use crate::export::{Callback, Criteria, Kind, Order, callback, value};
+use crate::export::{Callback, Criteria, Kind, Order, SplitOutput, callback, value};
 use crate::files::CollectFile;
 use crate::keyed::{Combine, Cross, GroupTuple, Join};
 use crate::operator::{
     Buffer, Closing, Collate, Each, Factory, Gather, Gathering, Invoke, Opening, Single, Sort,
 };
 use crate::route::{Merge, Route};
-use crate::split::{Split, Subscribe};
+use crate::split::{Split, SplitFiles, Subscribe};
 
 pub fn factory(node: &Factory) -> Result<Kind, String> {
     if let Some(failure) = &node.failure {
@@ -213,6 +214,17 @@ pub fn split(node: &Split) -> Result<Kind, String> {
         [first, second] if fastq && first != second => Some(json!({"at": [first, second]})),
         _ => return Err("a split of several elements that are no FASTQ pair".into()),
     };
+    let files = node.files.as_ref().map(|files| {
+        let (directory, name) = match files {
+            SplitFiles::Implicit(_, name) => (None, name),
+            SplitFiles::Named(directory, name) => (Some(directory.uri()), name),
+        };
+        SplitOutput {
+            directory,
+            name: name.clone(),
+            compress: node.compress,
+        }
+    });
     Ok(Kind::Split {
         splitter: node.splitter.clone(),
         elem: node.elems.first().copied().filter(|_| pair.is_none()),
@@ -220,7 +232,7 @@ pub fn split(node: &Split) -> Result<Kind, String> {
         each: callback(&node.each)?,
         decompress: node.decompress,
         count: node.total.is_some(),
-        files: node.files.is_some(),
+        files,
     })
 }
 

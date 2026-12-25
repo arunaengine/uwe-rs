@@ -433,6 +433,16 @@ fn json_records(text: &str, path: &str) -> Result<Vec<Value>, Exception> {
     }
 }
 
+/// Compresses chunk bytes with gzip for `compress: true` splitters.
+pub fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
+
 /// The first node, in document order, whose path is `wanted`: `key` below the root, `a.key`
 /// below an object and `a[0]` below an array.
 fn json_node(node: &Value, current: &str, wanted: &str) -> Option<Value> {

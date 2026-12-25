@@ -394,13 +394,29 @@ pub(crate) fn piece(
             files,
         } => {
             let mut payload = json!({"format": format(&splitter.format)?});
+            let mut effects = vec![json!("read_files")];
+            let chunk_files = files.as_ref().map(|files| {
+                effects.push(json!("write_files"));
+                let mut map = serde_json::Map::new();
+                if let Some(directory) = &files.directory {
+                    map.insert("directory".into(), json!(directory));
+                    effects.push(json!({"publish": directory}));
+                }
+                if let Some(name) = &files.name {
+                    map.insert("name".into(), json!(name));
+                }
+                if files.compress {
+                    map.insert("compress".into(), json!(true));
+                }
+                Json::Object(map)
+            });
             let fields = [
                 ("size", splitter.by.map(|size| json!(size))),
                 ("limit", splitter.limit.map(|limit| json!(limit))),
                 ("elem", elem.map(|elem| json!(elem))),
                 ("pair", pair.clone()),
                 ("decompress", (!decompress).then_some(json!("never"))),
-                ("files", files.then_some(json!({}))),
+                ("files", chunk_files),
                 ("body", each.as_ref().map(&mut body)),
             ];
             for (field, value) in fields {
@@ -408,10 +424,6 @@ pub(crate) fn piece(
                     payload[field] = value;
                 }
             }
-            let effects = match files {
-                true => json!(["read_files", "write_files"]),
-                false => json!(["read_files"]),
-            };
             let mut piece = match count {
                 true => chain(
                     path,
@@ -420,7 +432,7 @@ pub(crate) fn piece(
                 ),
                 false => streams("split", payload),
             };
-            piece.ops[0]["effects"] = effects;
+            piece.ops[0]["effects"] = Json::Array(effects);
             piece
         }
         Kind::Subscribe {

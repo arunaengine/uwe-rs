@@ -233,7 +233,7 @@ pub enum Kind {
         each: Option<Callback>,
         decompress: bool,
         count: bool,
-        files: bool,
+        files: Option<SplitOutput>,
     },
     Subscribe {
         next: Option<Callback>,
@@ -273,6 +273,14 @@ pub enum Kind {
     },
     /// A node that does not compile into wir, with the reason.
     Opaque(String),
+}
+
+/// Output settings for a file-writing split operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitOutput {
+    pub directory: Option<String>,
+    pub name: Option<String>,
+    pub compress: bool,
 }
 
 impl Callback {

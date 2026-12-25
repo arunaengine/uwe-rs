@@ -563,3 +563,44 @@ fn verifies_shared_topics() {
     let verified = wir::verify(&compiled.document);
     assert!(verified.is_ok(), "{verified:?}");
 }
+
+#[test]
+fn preserves_split_options() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    let reads = folder.join("reads.fq");
+    let out = folder.join("chunks");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(&reads, "@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nJJJJ\n").unwrap();
+    let script = format!(
+        "workflow {{\n    channel.fromPath('{}')\n        .splitFastq(by: 1, file: file('{}'), compress: true)\n        .view()\n}}\n",
+        reads.display(),
+        out.display(),
+    );
+    let compiled = compile_config(&script, "");
+    assert!(compiled.full(), "compiled: {:?}", compiled.kept);
+    let document = json(&compiled);
+    let main = graph(&document, "main");
+    let split = main["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["kind"].get("split").is_some())
+        .expect("split op");
+    let files = &split["kind"]["split"]["files"];
+    assert_eq!(
+        files["directory"].as_str(),
+        Some(out.to_string_lossy().as_ref()),
+        "preserves target folder: {split}"
+    );
+    assert_eq!(
+        files["compress"].as_bool(),
+        Some(true),
+        "preserves compress flag: {split}"
+    );
+    let effects = split["effects"].as_array().unwrap();
+    assert!(
+        effects.contains(&json!({"publish": out.to_string_lossy()})),
+        "publishes chosen folder: {effects:?}"
+    );
+}

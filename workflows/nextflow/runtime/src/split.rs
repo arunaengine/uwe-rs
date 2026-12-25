@@ -25,6 +25,8 @@ pub(crate) struct Split {
     pub each: Option<Rc<Closure>>,
     /// Where `file: true` writes the chunks, which are then emitted as files.
     pub files: Option<SplitFiles>,
+    /// Whether chunk files are gzip-compressed (`compress: true`).
+    pub compress: bool,
     /// Whether `.gz` files are decompressed first, which `decompress: false` turns off.
     pub decompress: bool,
     pub count: usize,
@@ -54,7 +56,9 @@ struct Part {
 }
 
 pub(crate) enum SplitFiles {
-    Implicit(PathValue),
+    /// A folder of the run, and the name that the option gives.
+    Implicit(PathValue, Option<String>),
+    /// The folder that the option names, and the name of the files in it.
     Named(PathValue, Option<String>),
 }
 
@@ -174,12 +178,13 @@ impl Split {
                 };
                 let chunk = match (&self.files, &chunk) {
                     (Some(files), Value::String(text)) => {
-                        let path = match files {
-                            SplitFiles::Implicit(directory) => directory.resolve(&format!(
-                                "{}.{}.{}{mate}",
-                                part.base, self.count, pending.index
-                            )),
-                            SplitFiles::Named(directory, named) => {
+                        let (directory, mut name) = match files {
+                            SplitFiles::Implicit(directory, None) => (
+                                directory,
+                                format!("{}.{}.{}{mate}", part.base, self.count, pending.index),
+                            ),
+                            SplitFiles::Implicit(directory, named)
+                            | SplitFiles::Named(directory, named) => {
                                 let named = named.as_deref().unwrap_or(&part.source);
                                 let name = match named.rsplit_once('.') {
                                     Some((base, extension)) if !base.is_empty() => {
@@ -187,10 +192,19 @@ impl Split {
                                     }
                                     _ => format!("{named}.{}{mate}", self.count),
                                 };
-                                directory.resolve(&name)
+                                (directory, name)
                             }
                         };
-                        context.interpreter.host().write(&path, text.as_bytes())?;
+                        if self.compress && !name.ends_with(".gz") {
+                            name.push_str(".gz");
+                        }
+                        let path = directory.resolve(&name);
+                        let bytes = match self.compress {
+                            true => nextflow_evaluator::split::gzip(text.as_bytes())
+                                .map_err(|error| failed(&error.to_string()))?,
+                            false => text.as_bytes().to_vec(),
+                        };
+                        context.interpreter.host().write(&path, &bytes)?;
                         Value::Path(Rc::new(path))
                     }
                     _ => chunk,

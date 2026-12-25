@@ -1444,7 +1444,7 @@ impl Builder<'_> {
                         };
                         Some(SplitFiles::Named(directory, name))
                     }
-                    Some(Value::String(name) | Value::GString(name)) => Some(SplitFiles::Named(
+                    Some(Value::String(name) | Value::GString(name)) => Some(SplitFiles::Implicit(
                         self.base
                             .operator_directory()?
                             .resolve(&format!("split/{}", output.0)),
@@ -1454,6 +1454,7 @@ impl Builder<'_> {
                         self.base
                             .operator_directory()?
                             .resolve(&format!("split/{}", output.0)),
+                        None,
                     )),
                     None => None,
                 };
@@ -1468,6 +1469,7 @@ impl Builder<'_> {
                         _ => None,
                     },
                     files,
+                    compress: option(&options, "compress").is_some_and(|value| value.truth()),
                     decompress: option(&options, "decompress").is_none_or(|value| value.truth()),
                     count: 0,
                     total: counting.then_some(0),

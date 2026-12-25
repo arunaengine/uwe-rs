@@ -352,12 +352,20 @@ fn starved_attempts_fail() {
 
 #[test]
 fn cancels_retry_backoff() {
+    /// Cancels the run when an attempt ends, so that the cancel meets the wait for the next.
+    struct Stops(CancellationToken, Retries);
+
+    impl Observer for Stops {
+        fn event(&mut self, event: Event<'_>) {
+            let ended = matches!(event, Event::Finished { .. });
+            self.1.event(event);
+            if ended {
+                self.0.cancel();
+            }
+        }
+    }
+
     let token = CancellationToken::new();
-    let stop = token.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        stop.cancel();
-    });
     let mut driver = Tasks {
         first: vec![task(1, &[])],
         ..Default::default()
@@ -366,16 +374,16 @@ fn cancels_retry_backoff() {
         machine_failures: HashMap::from([((1, 1), ())]),
         ..Default::default()
     };
-    let mut retries = Retries::default();
+    let mut stops = Stops(token.clone(), Retries::default());
     let started = std::time::Instant::now();
     let execution = Engine::new(&mut executor)
-        .observer(&mut retries)
+        .observer(&mut stops)
         .cancel(token)
         .retry_delay(Duration::from_secs(60))
         .run("backoff", &mut driver);
     assert!(matches!(execution.error, Some(ExecuteError::Cancelled)));
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(retries.0, [(TaskId(1), 1, true)]);
+    assert_eq!(stops.1.0, [(TaskId(1), 1, true)]);
 }
 
 #[test]

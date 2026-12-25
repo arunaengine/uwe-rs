@@ -655,3 +655,47 @@ fn resumes_edited_pipelines() {
     let other = run(&second, &["-resume", "--word", "b"]);
     assert_eq!(other, [step("ONE", true), step("TWO", false)]);
 }
+
+/// A resume runs what the user gives now, by its content: the values of a params file, the
+/// profiles, and a config with the file it includes. A value of the time changes nothing.
+#[test]
+fn resumes_given_values() {
+    let which = |value: &str| format!("params.which = '{value}'\n");
+    let values = |value: &str| format!("{{\"which\": \"{value}\"}}");
+    let config = "params.stamp = new Date().getTime()\nincludeConfig 'more.config'\nprofiles {\n    one { params.which = 'one' }\n    two { params.which = 'two' }\n}\n";
+    let script = "process SHOW {\n    input:\n    val which\n    val stamp\n    output:\n    stdout\n    script:\n    \"echo ${which} ${stamp}\"\n}\n\nworkflow {\n    SHOW(params.which, params.stamp)\n}\n";
+    // A build that deletes a file keeps the pipeline one native op.
+    let native = script.replace("    SHOW(p", "    file('old.txt').delete()\n    SHOW(p");
+    let mut wrong = Vec::new();
+    for (kind, script) in [("compiled", script), ("native", &native)] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        let write = |name: &str, text: &str| {
+            std::fs::write(root.join(name), text).expect("writes a file");
+        };
+        write("main.nf", script);
+        write("nextflow.config", config);
+        write("more.config", &which("more"));
+        let given = |file: &'static str| ["-params-file", file];
+        for (name, text, options, expected, reused) in [
+            ("a.json", values("a"), &given("a.json")[..], "a", false),
+            ("b.json", values("a"), &given("b.json"), "a", true),
+            ("b.json", values("b"), &given("b.json"), "b", false),
+            ("b.json", values("b"), &["-profile", "one"], "one", false),
+            ("b.json", values("b"), &["-profile", "one"], "one", true),
+            ("b.json", values("b"), &["-profile", "two"], "two", false),
+            ("more.config", which("more"), &[], "more", false),
+            ("more.config", which("less"), &[], "less", false),
+            ("more.config", which("less"), &[], "less", true),
+        ] {
+            write(name, &text);
+            let (words, taken) = last_task(root, &[&["main.nf", "-resume"], options].concat());
+            if !words.contains(&format!("echo {expected} ")) || taken != reused {
+                wrong.push(format!(
+                    "{kind}, {expected}, {options:?}: {words:?}, reused: {taken}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

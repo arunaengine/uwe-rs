@@ -641,6 +641,7 @@ impl Nextflow {
             launch: launch_folder(self.settings.host.as_ref())
                 .to_string_lossy()
                 .into_owned(),
+            reads: crate::export::config_reads(&options.config),
             ..crate::export::Network::default()
         })
     }

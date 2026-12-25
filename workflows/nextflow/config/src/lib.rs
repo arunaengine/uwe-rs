@@ -8,9 +8,10 @@ mod flat;
 mod process;
 pub mod tree;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use nextflow_evaluator::interpreter::{Error, Host};
 use nextflow_evaluator::value::Value;
@@ -37,6 +38,8 @@ pub struct Options {
 pub struct Config {
     /// Nested maps; `params`, `process`, `env` and `executor` always exist.
     pub tree: Value,
+    /// The text of each file that was read, also of the included ones.
+    pub files: BTreeMap<PathBuf, Rc<str>>,
 }
 
 impl Default for Config {
@@ -46,7 +49,10 @@ impl Default for Config {
         for scope in ["env", "executor", "params", "process"] {
             tree::assign(&tree, &[scope.into()], tree::map()).expect("the top level is a map");
         }
-        Config { tree }
+        Config {
+            tree,
+            files: BTreeMap::new(),
+        }
     }
 }
 
@@ -163,7 +169,10 @@ pub fn load(
             config_maps(value);
         }
     }
-    Ok(Config { tree: merged })
+    Ok(Config {
+        tree: merged,
+        files: evaluator.sources,
+    })
 }
 
 fn unknown_profile(name: &str, declared: &BTreeSet<String>) -> String {

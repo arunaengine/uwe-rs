@@ -403,13 +403,26 @@ fn resumed(
     // Only a Nextflow pipeline may compile into another document for the same request, as with
     // the time. Any other new document is what this run asks for, like the memory it may use.
     let given = crate::arguments::parse_recorded(&earlier.arguments).unwrap_or_default();
+    // What the user gave counts by its content, as an embedded run writes its values into a
+    // new file each time.
+    let recorded = crate::runs::open(arguments)?.sources(&earlier.id);
+    let recorded = recorded.map_err(|error| failure(format!("uwe: {error}")))?;
+    let named = (recorded.into_iter())
+        .filter(|source| source.kind == run_database::SourceKind::Named)
+        .map(|source| source.digest);
+    let named_now = (arguments.configs.iter().chain(&arguments.inputs)).map(|path| {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        task_model::Digest::sha256(&bytes).to_string()
+    });
     // The source `run` pins values that may hold the time; every other one is a file.
     let files = |document: &wir::Document| -> Vec<_> {
         let files = document.sources.iter().filter(|source| source.id != "run");
         files.cloned().collect()
     };
     let same = given.targets == arguments.targets
+        && given.profiles == arguments.profiles
         && earlier.parameters == arguments.params
+        && named.eq(named_now)
         && files(&document) == files(new);
     if language != Language::Nextflow || !same {
         return Ok((compiled, Some(earlier.id)));

@@ -20,7 +20,7 @@ use nextflow_evaluator::value::Value;
 
 use crate::catalogue::{Kind, Plugin, State};
 use crate::observer::{End, Event, File, Observer, Start, Task};
-use crate::service::{redacted, secret};
+use crate::service::{credential, harmless, redacted, secret};
 
 pub(crate) const PLUGIN: Plugin = Plugin {
     scopes: &["prov"],
@@ -349,13 +349,23 @@ fn shown_path(path: &str) -> String {
     }
 }
 
-/// The tasks with their files, and the tags in their names, as [`shown_path`] shows them.
+/// A word of a tag without credentials. It may be the name of a file staged from an address,
+/// which keeps the query of the address.
+fn shown_word(word: &str) -> String {
+    let query = word.split_once('?').map_or("", |(_, query)| query);
+    match query.split('&').any(credential) {
+        true => harmless(word),
+        false => shown_path(word),
+    }
+}
+
+/// The tasks with their files, and the tags in their names, without credentials.
 fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
     let mut tasks = tasks.to_vec();
     for task in &mut tasks {
         let text = |key: &str| task.record.get(key).and_then(|value| value.as_str());
         if let (Some(name), Some(tag)) = (text("name"), text("tag").filter(|tag| !tag.is_empty())) {
-            let shown: Vec<String> = tag.split(' ').map(shown_path).collect();
+            let shown: Vec<String> = tag.split(' ').map(shown_word).collect();
             let name = name.replace(tag, &shown.join(" "));
             task.record.insert("name".into(), name.into());
         }
@@ -562,7 +572,8 @@ mod tests {
             digest: None,
         };
         let record = serde_json::json!({
-            "name": "GET (a https://host/a.fq?token=made-up)", "tag": "a https://host/a.fq?token=made-up",
+            "name": "GET (b.fq?id=1&sig=made-up https://host/a.fq?token=made-up)",
+            "tag": "b.fq?id=1&sig=made-up https://host/a.fq?token=made-up",
         });
         let task = Task {
             record: record.as_object().cloned().unwrap(),
@@ -577,7 +588,7 @@ mod tests {
             stderr: String::new(),
         };
         let [shown] = shown_tasks(&[task]).try_into().unwrap();
-        assert_eq!(shown.record["name"], "GET (a https://host/a.fq)");
+        assert_eq!(shown.record["name"], "GET (b.fq?id=1 https://host/a.fq)");
         let paths: Vec<_> = (shown.inputs.iter().chain(&shown.outputs))
             .map(|file| file.path.as_str())
             .collect();

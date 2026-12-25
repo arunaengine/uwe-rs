@@ -150,7 +150,7 @@ pub(crate) fn redacted(config: &serde_json::Value) -> serde_json::Value {
 
 /// An address without the credentials that [`leaks`] finds. The rest of its query stays, so
 /// that different files keep different addresses.
-fn harmless(url: &str) -> String {
+pub(crate) fn harmless(url: &str) -> String {
     let (address, query) = match url.split_once('?') {
         Some(parts) if !url.contains(';') => parts,
         _ => return safe_url(url.split(';').next().unwrap_or_default()),

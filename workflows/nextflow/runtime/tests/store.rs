@@ -129,6 +129,7 @@ fn ended(root: &std::path::Path, body: &str, made: &[&str], simulated: bool) -> 
     let mut output = Output::default();
     let (mut run, requests) = Run::start(&module, &options, &mut output).unwrap();
     let mut outcome = TaskOutcome::default();
+    std::fs::create_dir_all(root.join("work")).unwrap();
     for name in made {
         let path = root.join("work").join(name);
         match name.strip_suffix('/') {
@@ -170,6 +171,28 @@ fn keeps_stored_neighbours() {
         "new"
     );
     assert!(!store.join("in.txt").exists(), "an input is no output");
+}
+
+/// A name that links to a shared file gets a file of its own.
+#[test]
+fn keeps_linked_files() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    let shared = root.path().join("shared.txt");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(&shared, "shared").unwrap();
+    std::os::unix::fs::symlink(&shared, store.join("index.txt")).unwrap();
+    let body = format!(
+        "storeDir '{}'\n input:\n path text\n output:\n path 'index.txt'\n path 'data.txt'",
+        store.display()
+    );
+    let made = ["index.txt", "data.txt"];
+    assert_eq!(ended(root.path(), &body, &made, false), "index.txt\n");
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "shared");
+    for name in made {
+        let stored = std::fs::read_to_string(store.join(name)).unwrap();
+        assert_eq!(stored, "new", "{name}");
+    }
 }
 
 #[test]

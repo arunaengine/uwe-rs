@@ -209,10 +209,12 @@ fn restore(
     if let Some(copy) = repeated.inputs.as_ref().and_then(|path| named.get(path)) {
         let text = std::fs::read_to_string(copy).unwrap_or_default();
         let old = repeated.inputs.as_ref().and_then(|path| path.parent());
-        if let (Ok(value), Some(old), Some(new)) =
+        if let (Ok(mut value), Some(old), Some(new)) =
             (cwl_runtime::Value::parse(&text), old, copy.parent())
         {
-            link_data(&value, old, new).map_err(|error| Failure::setup(error.to_string()))?;
+            link_data(&value, old, new)
+                .and_then(|()| name_folders(&mut value, old, copy))
+                .map_err(|error| Failure::setup(error.to_string()))?;
         }
     }
     repeated.inputs = repeated.inputs.as_ref().map(moved);
@@ -243,6 +245,40 @@ fn link_data(value: &cwl_runtime::Value, old: &Path, new: &Path) -> std::io::Res
         Value::List(items) => items.iter().try_for_each(|item| link_data(item, old, new)),
         Value::Map(fields) => (fields.values()).try_for_each(|item| link_data(item, old, new)),
         _ => Ok(()),
+    }
+}
+
+/// Names the folders around an inputs file, like `.`, by their old places in its restored `copy`,
+/// as a link in the new folder cannot stand for the folder itself.
+fn name_folders(value: &mut cwl_runtime::Value, old: &Path, copy: &Path) -> std::io::Result<()> {
+    use cwl_runtime::{Value, files};
+    let base = format!("{}/", cwl_parser::iri::file_url(old));
+    let own = cwl_parser::iri::file_path(&files::resolve_uri(&base, "."));
+    let mut named = false;
+    files::visit_files(value, &mut |object| {
+        let key = match object.contains_key("location") {
+            true => "location",
+            false => "path",
+        };
+        let Some(text) = object.get(key).and_then(Value::as_str) else {
+            return;
+        };
+        let uri = files::resolve_uri(&base, text);
+        let around = cwl_parser::iri::file_path(&uri)
+            .is_some_and(|folder| own.as_ref().is_some_and(|own| own.starts_with(folder)));
+        if around {
+            // A location is a URI, a path is none.
+            let place = match key {
+                "location" => uri,
+                _ => old.join(text).to_string_lossy().into_owned(),
+            };
+            object.insert(key.into(), Value::String(place));
+            named = true;
+        }
+    });
+    match named {
+        true => std::fs::write(copy, value.to_json()),
+        false => Ok(()),
     }
 }
 
@@ -466,9 +502,9 @@ mod tests {
     #[test]
     fn repeats_relative_inputs() {
         let wdl = "version 1.1\ntask show {\n  input {\n    File reads\n    File more\n    String text\n  }\n  command <<< cat ~{reads} ~{more} >>>\n}\n";
-        let cwl = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: cat\ninputs:\n  reads: File\n  more: File\n  text: string\noutputs: []\n";
+        let cwl = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: cat\ninputs:\n  reads: File\n  more: File\n  text: string\n  here: Directory\n  above: Directory\n  own: Directory\noutputs: []\n";
         let named = r#"{"reads": "reads.txt", "more": "../data/more.txt", "text": "reads.txt"}"#;
-        let job = "reads: {class: File, path: reads.txt}\nmore: {class: File, location: ../data/more.txt}\ntext: reads.txt\n";
+        let job = "reads: {class: File, path: reads.txt}\nmore: {class: File, location: ../data/more.txt}\ntext: reads.txt\nhere: {class: Directory, location: .}\nabove: {class: Directory, path: ../}\nown: {class: Directory, location: ../inputs}\n";
         let mut wrong = Vec::new();
         for (language, name, workflow, inputs) in [
             (Language::Wdl, "show.wdl", wdl, named),
@@ -481,6 +517,7 @@ mod tests {
                     (name, workflow),
                     ("inputs/run.yaml", inputs),
                     ("inputs/reads.txt", "reads"),
+                    ("inputs/beside.txt", "beside"),
                     ("data/more.txt", "more"),
                 ] {
                     let path = study.join(path);
@@ -562,7 +599,16 @@ mod tests {
                     std::fs::read_to_string(place).unwrap_or_default()
                 };
                 let found = (read("reads"), read("more"), values["text"].clone());
-                if found != ("reads".into(), "more".into(), "reads.txt".into()) {
+                // The folders around the inputs file are the old ones, however it names them.
+                let inside = |input: &str, name: &str| {
+                    let folder = values[input].as_str().unwrap_or_default();
+                    std::fs::read_to_string(Path::new(folder).join(name)).unwrap_or_default()
+                };
+                let folders = language != Language::Cwl
+                    || inside("here", "beside.txt") == "beside"
+                        && inside("own", "beside.txt") == "beside"
+                        && inside("above", "inputs/beside.txt") == "beside";
+                if found != ("reads".into(), "more".into(), "reads.txt".into()) || !folders {
                     wrong.push(format!("{name}, changed: {changed}, {values}"));
                 }
             }

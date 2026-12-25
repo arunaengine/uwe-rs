@@ -148,8 +148,7 @@ impl Settings {
             Provider::Ollama => (model.or(default("llama3")), None),
             Provider::Local => (
                 model.or(default("LLaMA_CPP")),
-                (variable("LLM_API_KEY").or_else(|| variable("OPENAI_API_KEY")))
-                    .or(default("ignored")),
+                variable("LLM_API_KEY").or(default("ignored")),
             ),
         };
         let docs =
@@ -550,5 +549,16 @@ mod tests {
             read("https://api.openai.com/v1/").key.as_deref(),
             Some("sk-env")
         );
+    }
+
+    #[test]
+    fn local_drops_openai() {
+        let variable = |name: &str| (name == "OPENAI_API_KEY").then(|| "made-up".to_owned());
+        for endpoint in [None, Some("http://127.0.0.1:9/v1".to_owned())] {
+            let param = |name: &str| endpoint.clone().filter(|_| name == "llm_endpoint");
+            let settings = Settings::read(&param, &variable, Path::new("."));
+            assert_eq!(settings.provider, Provider::Local);
+            assert_eq!(settings.key.as_deref(), Some("ignored"), "{endpoint:?}");
+        }
     }
 }

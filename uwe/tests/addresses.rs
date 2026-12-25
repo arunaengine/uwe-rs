@@ -75,13 +75,13 @@ fn names_wdl_inputs() {
     assert_eq!(
         places,
         [
-            ("inputs/0/my reads.fastq", READS),
-            ("inputs/0/my reads.fastq.idx", index)
+            (".wdl/inputs/0/my reads.fastq", READS),
+            (".wdl/inputs/0/my reads.fastq.idx", index)
         ]
     );
     let words = task["command"].to_string();
     assert!(
-        words.contains("'my reads' 'my reads.fastq' '/@uwe@/inputs/0/my reads.fastq'"),
+        words.contains("'my reads' 'my reads.fastq' '/@uwe@/.wdl/inputs/0/my reads.fastq'"),
         "{words}"
     );
 }

@@ -272,8 +272,8 @@ fn names_address_files() {
     assert_eq!(
         staged,
         [
-            ("inputs/0/my reads.fastq", reads),
-            ("inputs/0/my reads.fastq.idx", index)
+            (".wdl/inputs/0/my reads.fastq", reads),
+            (".wdl/inputs/0/my reads.fastq.idx", index)
         ]
     );
     let exported = driver.exported().expect("the outputs");

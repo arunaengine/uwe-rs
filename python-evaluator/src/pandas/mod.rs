@@ -139,7 +139,13 @@ pub fn nan() -> Value {
 
 /// Whether two labels or values are the same, missing values alike.
 pub fn same_label(a: &Value, b: &Value) -> bool {
-    key_equal(a, b) || (is_missing(a) && is_missing(b))
+    match (a.plain(), b.plain()) {
+        (Value::Tuple(left), Value::Tuple(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right.iter()).all(|(x, y)| same_label(x, y))
+        }
+        _ => key_equal(a, b) || (is_missing(a) && is_missing(b)),
+    }
 }
 
 /// A keyword argument that is a flag, like `drop=True`, or its default.

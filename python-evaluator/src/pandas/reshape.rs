@@ -520,4 +520,24 @@ mod tests {
             "[2, 3] [0, 1] [3]\n[True, False, False] [True, True, False]\n"
         );
     }
+
+    #[test]
+    fn deduplicates_missing_values() {
+        let host = Rc::new(LocalHost::new(std::env::temp_dir()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import pandas as pd\n\
+                 one = pd.DataFrame({'k': [1, None, None]})\n\
+                 print(one.drop_duplicates(subset='k', keep=False).index.tolist())\n\
+                 print(one.drop_duplicates(subset='k', keep='first').index.tolist())\n\
+                 two = pd.DataFrame({'a': [1, 1, 2], 'b': [None, None, 3.0]})\n\
+                 print(two.drop_duplicates(keep='first').index.tolist(), two.drop_duplicates(keep=False).index.tolist())\n\
+                 mixed = pd.DataFrame({'a': [1, 1], 'b': [None, float('nan')]})\n\
+                 print(mixed.drop_duplicates(keep='first').index.tolist())\n",
+            )
+            .expect("evaluates");
+        assert_eq!(*host.output.borrow(), "[0]\n[0, 1]\n[0, 2] [2]\n[0]\n");
+    }
 }

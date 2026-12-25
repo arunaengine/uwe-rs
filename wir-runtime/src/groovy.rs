@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::rc::Rc;
 
-use nextflow_evaluator::interpreter::{Host, Interpreter};
+use nextflow_evaluator::interpreter::{Error, Host, Interpreter, file_error};
 use nextflow_evaluator::lower::lower_module;
 use nextflow_evaluator::lowered::Module;
 use nextflow_evaluator::number::Number;
@@ -104,6 +104,26 @@ struct Quiet;
 
 impl Host for Quiet {
     fn print(&mut self, _text: &str) {}
+}
+
+/// Reads files through the run's files provider for pure value rules like `sort: 'deep'`.
+struct ProviderHost<'a>(Option<&'a dyn workflow_graph::Files>);
+
+impl Host for ProviderHost<'_> {
+    fn print(&mut self, _text: &str) {}
+
+    fn download(&mut self, path: &PathValue) -> Result<std::path::PathBuf, Error> {
+        let uri = path.uri();
+        let Some(provider) = self.0 else {
+            return Err(Error::Unsupported {
+                message: format!("reading remote files like {uri}"),
+                span: Default::default(),
+            });
+        };
+        provider
+            .local(&uri)
+            .map_err(|error| file_error(path, &error))
+    }
 }
 
 /// Prints through the print sink of the run, for an expression with the `log` effect.
@@ -210,8 +230,14 @@ pub fn compare(left: &Json, right: &Json, base: &Path) -> Ordering {
 
 /// The CacheHelper hash that Nextflow sorts by, of the file contents when `deep`, as an order
 /// key: big-endian bytes whose order is that of the signed hash.
-pub fn hash_key(value: &Json, deep: bool, base: &Path) -> Result<Vec<u8>, String> {
-    let key = nextflow_runtime::hash_key(&to_value(value, base), &mut Quiet, deep);
+pub fn hash_key(
+    value: &Json,
+    deep: bool,
+    base: &Path,
+    provider: Option<&dyn workflow_graph::Files>,
+) -> Result<Vec<u8>, String> {
+    let mut host = ProviderHost(provider);
+    let key = nextflow_runtime::hash_key(&to_value(value, base), &mut host, deep);
     let key = key.map_err(|error| error.to_string())?;
     Ok(((key as u64) ^ (1 << 63)).to_be_bytes().to_vec())
 }
@@ -438,8 +464,8 @@ mod tests {
         );
         assert_eq!(add(&json!("a"), &json!("b"), base).unwrap(), json!("ab"));
         let keys = [
-            hash_key(&json!("x"), false, base),
-            hash_key(&json!("x"), false, base),
+            hash_key(&json!("x"), false, base, None),
+            hash_key(&json!("x"), false, base, None),
         ];
         assert_eq!(keys[0], keys[1], "the hash of a value is stable");
     }

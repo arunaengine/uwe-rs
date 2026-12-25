@@ -136,7 +136,9 @@ pub fn sort_hash(
     deep: bool,
 ) -> Result<Vec<u8>, String> {
     match (rules, deep) {
-        (ValueRules::Groovy, _) => crate::groovy::hash_key(value, deep, context.base),
+        (ValueRules::Groovy, _) => {
+            crate::groovy::hash_key(value, deep, context.base, context.provider)
+        }
         (_, true) => deep_hash(value, context).ok_or_else(|| "cannot read a file to sort".into()),
         (_, false) => Ok(hash(value)),
     }
@@ -192,5 +194,45 @@ mod tests {
             hash(&json!({"b": 2, "a": 1}))
         );
         assert_ne!(hash(&json!([1, 2])), hash(&json!([2, 1])));
+    }
+
+    #[test]
+    fn hashes_remote_files() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        struct MapFiles(String, PathBuf);
+        impl workflow_graph::Files for MapFiles {
+            fn local(&self, location: &str) -> std::io::Result<PathBuf> {
+                if location == self.0 {
+                    Ok(self.1.clone())
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, location))
+                }
+            }
+            fn deliver(&self, _: &workflow_graph::Delivery) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let local = folder.path().join("a.txt");
+        std::fs::write(&local, b"hello").unwrap();
+        let remote = "s3://bucket/runs/r1/a.txt";
+        let fixture = crate::mixing::tests::Fixture {
+            provider: Some(Arc::new(MapFiles(remote.into(), local.clone()))),
+            ..Default::default()
+        };
+        let context = fixture.context();
+        let remote_file = json!({"class": "File", "location": remote, "basename": "a.txt"});
+        let local_file = json!({
+            "class": "File",
+            "location": local.to_string_lossy(),
+            "basename": "a.txt"
+        });
+        let remote_key = sort_hash(ValueRules::Groovy, &context, &remote_file, true)
+            .expect("deep hash reads remote file through context.provider");
+        let local_key = sort_hash(ValueRules::Groovy, &context, &local_file, true).unwrap();
+        assert_eq!(remote_key, local_key);
     }
 }

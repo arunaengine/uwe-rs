@@ -917,8 +917,11 @@ impl Session {
                 planner.jobs[*job].input_files().into_iter().chain(read)
             })
             .chain(self.kept.iter().cloned())
-            // A target that names a rule asks for its files.
-            .chain((roots.iter()).flat_map(|root| planner.jobs[*root].output_files()))
+            // A target that names a rule asks for its files, or for what its checkpoints named.
+            .chain((roots.iter()).flat_map(|root| {
+                let read = planner.jobs[*root].checkpoints.iter().cloned();
+                planner.jobs[*root].output_files().into_iter().chain(read)
+            }))
             .filter(|file| marked(file) && !made(file))
             .collect();
         if !unmade.is_empty() {

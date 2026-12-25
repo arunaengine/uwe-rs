@@ -1666,17 +1666,19 @@ fn stops_later_output() {
     let settings = "rerun-incomplete: true\nallowed-rules: [all, agg]\n";
     let pick = PICK.replace("output[0]", "output[1]");
     let pick = pick.replace(r#""choice.txt""#, r#""first.txt", "choice.txt""#);
-    let snakefile = format!("rule all:\n    input: \"agg.txt\"\n{pick}");
-    let folder = half_aligned("incomplete", settings);
-    let work = folder.path().join("work");
-    aged(&work, "first.txt", "whole", 1);
-    aged(&work, "choice.txt", "raw.txt", 1);
-    let started = shared_driver(folder.path(), &snakefile).start();
-    assert_eq!(steps(&started.unwrap()), ["agg"], "a whole file");
-    std::fs::write(work.join(".snakemake/incomplete/Y2hvaWNlLnR4dA=="), "{}").unwrap();
-    let started = shared_driver(folder.path(), &snakefile).start();
-    let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
-    assert!(message.ends_with("\nchoice.txt"), "{message}");
+    // A target without outputs has nothing to run, though it asks for what the checkpoint names.
+    for (asked, runs) in [("\"agg.txt\"", &["agg"][..]), ("chosen", &[])] {
+        let snakefile = format!("{pick}rule all:\n    input: {asked}\n");
+        let folder = half_aligned("incomplete", settings);
+        let work = folder.path().join("work");
+        aged(&work, "first.txt", "whole", 1);
+        aged(&work, "choice.txt", "raw.txt", 1);
+        let start = || targeted_driver(folder.path(), &snakefile, &["all"]).start();
+        assert_eq!(steps(&start().unwrap()), runs, "a whole file");
+        std::fs::write(work.join(".snakemake/incomplete/Y2hvaWNlLnR4dA=="), "{}").unwrap();
+        let message = start().map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+        assert!(message.ends_with("\nchoice.txt"), "{asked}: {message}");
+    }
 }
 
 /// A target that names an excluded rule asks for its incomplete file, too.

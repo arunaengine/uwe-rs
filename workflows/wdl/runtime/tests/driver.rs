@@ -392,6 +392,21 @@ fn confines_local_reads() {
 }
 
 #[test]
+fn simulates_return_codes() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let target = folder.path().join("one.wdl");
+    let text = "version 1.1\ntask t {\n  command <<< false >>>\n  output { Int one = 1 }\n  \
+                runtime { returnCodes: 1 }\n}\nworkflow w { call t }\n";
+    std::fs::write(&target, text).expect("writes the workflow");
+    let launch = Launch {
+        target,
+        ..Launch::default()
+    };
+    let simulated = simulate(launch, Order::default());
+    assert!(simulated.is_ok(), "{:?}", simulated.err());
+}
+
+#[test]
 fn rejects_unknown_codes() {
     use workflow_graph::{Attempt, Executor, Outcome, Running};
     struct Exits(i32);

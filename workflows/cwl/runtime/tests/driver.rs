@@ -102,6 +102,20 @@ fn classifies_exit_codes() {
 }
 
 #[test]
+fn simulates_exit_codes() {
+    for codes in [
+        "successCodes: [1]",
+        "successCodes: [1]\npermanentFailCodes: [0]",
+    ] {
+        let tool = format!(
+            "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: \"false\"\n{codes}\n\
+             inputs: []\noutputs: []\n"
+        );
+        assert_eq!(run(&[("main.cwl", &tool)]), Ok(1), "{codes}");
+    }
+}
+
+#[test]
 fn preserves_json_formats() {
     let make = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: make\ninputs: []\n\
         outputs:\n  made: {type: File, format: 'http://example.com/movies'}\n";

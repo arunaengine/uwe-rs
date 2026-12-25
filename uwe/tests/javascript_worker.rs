@@ -190,10 +190,11 @@ fn time_limit_kills() {
     let root = tempfile::tempdir().unwrap();
     let program = worker(root.path());
     let mut evaluator = evaluator(&program, Duration::from_millis(500));
-    // The engine checks no limit inside the match of a regular expression.
+    // The engine checks no limit inside the match of a regular expression or an `eval`.
     for body in [
         "while (true) {}",
         "return /(a+)+$/.test('a'.repeat(60) + '!');",
+        "return eval('while (true) {}');",
     ] {
         let error = evaluate(&evaluator, body).unwrap_err();
         assert!(error.contains("longer than its limit of 500ms"), "{error}");
@@ -241,6 +242,77 @@ fn refuses_oversized_values() {
         let error = evaluate(&evaluator, &body).unwrap_err();
         assert!(error.contains(limit), "{limit}: {error}");
         assert_eq!(evaluate(&evaluator, "return 2;"), Ok(Value::Integer(2)));
+    }
+}
+
+#[test]
+fn survives_hostile_scripts() {
+    let root = tempfile::tempdir().unwrap();
+    let evaluator = evaluator(&worker(root.path()), Duration::from_secs(20));
+    let (memory, stack) = ("limit of 256 MiB of memory", "limit of 8 MiB of stack");
+    for (body, reason) in [
+        // The engine allocates each of these in one call.
+        ("return 'a'.repeat(200000000);", memory),
+        ("return 1n << 2147483647n;", memory),
+        ("var a = []; a.length = 4294967295; return a;", memory),
+        ("return new Uint8Array(300 << 20).length;", "RangeError"),
+        // The engine recurses here, not the script.
+        (
+            "var p = {}; for (var i = 0; i < 20000; i++) p = new Proxy(p, {}); return p.x;",
+            stack,
+        ),
+        (
+            "function next() { return {toJSON: () => ({a: next()})}; } return next();",
+            stack,
+        ),
+        (
+            "function next() { return next(); } return next();",
+            "recursive",
+        ),
+        // These grow only on their way into the reply.
+        ("return '\\u2028'.repeat(5 << 20);", "exceeded 16 MiB"),
+        (
+            "throw Error('x'.repeat(1024).repeat(17 << 10));",
+            "exceeded 16 MiB",
+        ),
+        ("var a = {}; a.a = a; return a;", "cyclic"),
+        (
+            "return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+            "cannot be suspended",
+        ),
+        (
+            "Object.prototype.leak = 1; JSON.stringify = null; return 1;",
+            "TypeError",
+        ),
+    ] {
+        let error = evaluate(&evaluator, body).expect_err(body);
+        assert!(error.contains(reason), "{body}: {error}");
+        assert_eq!(evaluate(&evaluator, "return 2;"), Ok(Value::Integer(2)));
+    }
+    // Nothing of the script before is left, and nothing of the machine is there.
+    for (body, value) in [
+        (
+            "return typeof {}.leak + typeof JSON.stringify;",
+            "undefinedfunction",
+        ),
+        (
+            "return [typeof require, typeof process, typeof fetch, typeof setTimeout].join();",
+            "undefined,undefined,undefined,undefined",
+        ),
+        (
+            "Promise.resolve().then(function f() { return Promise.resolve().then(f); }); return 'x';",
+            "x",
+        ),
+        (
+            "return 'a\\nb\\u2028\\0undefined';",
+            "a\nb\u{2028}\0undefined",
+        ),
+    ] {
+        assert_eq!(
+            evaluate(&evaluator, body),
+            Ok(Value::string(value)),
+            "{body}"
+        );
     }
 }
 

@@ -522,3 +522,14 @@ fn unions_extra_dependencies() {
         ["alpha", "beta"]
     );
 }
+
+#[test]
+fn accepts_older_wheels() {
+    let index = Index::new();
+    index.add("alpha-1-py38-none-any.whl", "Name: alpha\nVersion: 1\n");
+    index.add("alpha-2-py313-none-any.whl", "Name: alpha\nVersion: 2\n");
+    assert_eq!(
+        index.resolve(&["alpha"]).unwrap().pypi.unwrap().packages[0].version,
+        "1"
+    );
+}

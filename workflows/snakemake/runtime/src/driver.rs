@@ -1161,6 +1161,8 @@ impl Session {
         };
         let mut options = cwl_runtime::Options {
             on_machine: self.embedded.on_machine,
+            // The standard output belongs to the run, as for a CWL block of a wir document.
+            print: false,
             ..Default::default()
         };
         if let Some(image) = self.state.borrow().default_image.clone() {

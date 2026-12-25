@@ -37,16 +37,23 @@ fn serve() -> String {
 
 #[test]
 fn finds_web_secondaries() {
-    finds_index("a.bam");
+    finds_index("a.bam", false);
+}
+
+/// A CWL job file lists them as `secondaryFiles`.
+#[test]
+fn takes_listed_secondaries() {
+    finds_index("a.bam", true);
 }
 
 #[test]
 fn finds_versioned_secondaries() {
-    finds_index("a.bam?version=v7");
+    finds_index("a.bam?version=v7", false);
 }
 
-/// Passes the file `name` of the server through a graph, which finds its index.
-fn finds_index(name: &str) {
+/// Passes the file `name` of the server through a graph, which finds its index, or gets it
+/// `listed`.
+fn finds_index(name: &str, listed: bool) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let secondary = json!([{"pattern": ".bai"}, {"pattern": ".csi", "required": false}]);
@@ -63,7 +70,12 @@ fn finds_index(name: &str) {
         "entry": "main"
     });
     std::fs::write(root.join("pass.wir.json"), document.to_string()).unwrap();
-    let inputs = json!({"reads": {"class": "File", "location": format!("{}/{name}", serve())}});
+    let server = serve();
+    let file = |name: &str| json!({"class": "File", "location": format!("{server}/{name}")});
+    let mut inputs = json!({"reads": file(name)});
+    if listed {
+        inputs["reads"]["secondaryFiles"] = json!([file("a.bam.bai")]);
+    }
     std::fs::write(root.join("inputs.json"), inputs.to_string()).unwrap();
     let launch = Launch {
         target: root.join("pass.wir.json"),

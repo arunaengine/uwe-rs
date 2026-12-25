@@ -190,9 +190,9 @@ pub fn container_wrapper(spec: &TaskSpec, position: usize, folders: &Folders<'_>
         script.push_str(COLLECT);
         script.push_str(&format!(
             "if [ \"$status\" -eq 0 ]; then\n    \
-             : > \"$control/{MANIFEST}\" || manifest_failed 'cannot write the output manifest'\n\
+             true > \"$control/{MANIFEST}\" || manifest_failed 'cannot write the output manifest'\n\
              else\n    \
-             : > \"$control/{MANIFEST}\" 2> /dev/null || :\n\
+             true > \"$control/{MANIFEST}\" 2> /dev/null || :\n\
              fi\n"
         ));
         if as_image {
@@ -499,7 +499,7 @@ mod tests {
         // The main container waits for b before it collects, not for c, which comes after it.
         assert!(main.contains("waited \"$control\"/'containers/b/exit' || :"));
         assert!(!main.contains("containers/c/exit"), "{main}");
-        assert!(main.contains(": > \"$control/manifest\""), "{main}");
+        assert!(main.contains("true > \"$control/manifest\""), "{main}");
         let members = [(
             "/c/containers/main/wrapper.sh".to_owned(),
             "/c/exit".to_owned(),

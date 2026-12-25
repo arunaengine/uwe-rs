@@ -140,11 +140,12 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         ));
     }
     script.push_str(COLLECT);
+    // A shell ends at once when it cannot open the target of a special builtin like `:`.
     script.push_str(&format!(
         "if [ \"$status\" -eq 0 ]; then\n    \
-         : > \"$control/{MANIFEST}\" || manifest_failed 'cannot write the output manifest'\n\
+         true > \"$control/{MANIFEST}\" || manifest_failed 'cannot write the output manifest'\n\
          else\n    \
-         : > \"$control/{MANIFEST}\" 2> /dev/null || :\n\
+         true > \"$control/{MANIFEST}\" 2> /dev/null || :\n\
          fi\n"
     ));
     if as_image {
@@ -570,6 +571,48 @@ mod tests {
             "full manifest must fail: status={:?} exit={recorded:?}",
             output.status.code()
         );
+    }
+
+    // The shell must live on when it cannot open the manifest, else the code of the tool is lost.
+    #[test]
+    fn keeps_failed_code() {
+        for (tool, recorded) in [("exit 0", "74"), ("exit 7", "7")] {
+            let spec = task_model::TaskSpec {
+                output_manifest: None,
+                format: task_model::FORMAT,
+                namespace: String::new(),
+                image: None,
+                arguments: ["sh", "-c", tool].map(String::from).to_vec(),
+                workdir: None,
+                environment: Default::default(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                stdin: None,
+                containers: Vec::new(),
+                replaces_entrypoint: false,
+                run_as: None,
+                success_codes: Default::default(),
+            };
+            let root = tempfile::tempdir().expect("a temporary directory");
+            let at = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+            let (work, control, home) = (at("work"), at("control"), at("home"));
+            std::fs::create_dir_all(root.path().join("control").join(super::MANIFEST)).unwrap();
+            let folders = super::Folders {
+                work: &work,
+                control: &control,
+                home: &home,
+                outbox: "",
+                owner: "",
+            };
+            let script = root.path().join("wrapper.sh");
+            std::fs::write(&script, super::wrapper(&spec, &folders)).unwrap();
+            let output = std::process::Command::new("sh").arg(&script).output();
+            let output = output.expect("runs the wrapper");
+            let code = std::fs::read_to_string(root.path().join("control").join(super::EXIT));
+            assert_eq!(code.expect("a code").trim(), recorded, "{tool}");
+            let own = if recorded == "7" { 0 } else { 74 };
+            assert_eq!(output.status.code(), Some(own), "{tool}: {output:?}");
+        }
     }
 
     #[test]

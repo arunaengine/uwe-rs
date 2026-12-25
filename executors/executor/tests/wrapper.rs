@@ -268,9 +268,9 @@ fn reads_standard_input() {
 
 #[test]
 fn manifest_errors() {
-    let text = "file a.txt\nfile a.txt\nfile 12 b.txt\ndirectory d e\n";
+    let text = "file a.txt\nfile a.txt\nfile a.txt\r\nfile 12 b.txt\ndirectory d e\n";
     let files = parse(text).expect("parses");
-    assert_eq!(paths(&files), ["a.txt", "12 b.txt", "d e"]);
+    assert_eq!(paths(&files), ["a.txt", "a.txt\r", "12 b.txt", "d e"]);
     let error = parse("a.txt\n").unwrap_err();
     assert_eq!(
         error.to_string(),

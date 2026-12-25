@@ -431,7 +431,7 @@ pub struct ManifestError {
 /// its first match.
 pub fn parse(text: &str) -> Result<Vec<Collected>, ManifestError> {
     let mut files: Vec<Collected> = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+    for (index, line) in text.split_terminator('\n').enumerate() {
         let parsed = match line.split_once(' ') {
             Some(("file", path)) => Some((false, path)),
             Some(("directory", path)) => Some((true, path)),

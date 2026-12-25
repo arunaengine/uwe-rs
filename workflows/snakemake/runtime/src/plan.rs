@@ -31,7 +31,7 @@ pub struct Job {
     pub assumed: bool,
     /// The input files of this job that were assumed to exist.
     pub missing: Vec<String>,
-    /// The first outputs of the checkpoints that the input functions consulted.
+    /// The outputs of the checkpoints that the input functions consulted.
     pub checkpoints: Vec<String>,
 }
 
@@ -602,7 +602,8 @@ impl Planner {
             let (input, incomplete) = expanded.map_err(Failure::Error)?;
             let checkpoints = crate::objects::take_consulted();
             let mut newly_ready = false;
-            for (file, name) in &checkpoints {
+            for (files, name) in &checkpoints {
+                let file = &files[0];
                 let rule = self.rules.iter().position(|rule| rule.name == *name);
                 let producer = match rule {
                     Some(rule) => match self.wildcards_for(rule, file, Some(wildcards)) {
@@ -648,7 +649,10 @@ impl Planner {
                 break (
                     input,
                     incomplete,
-                    checkpoints.into_iter().map(|(file, _)| file).collect(),
+                    checkpoints
+                        .into_iter()
+                        .flat_map(|(files, _)| files)
+                        .collect(),
                 );
             }
         };

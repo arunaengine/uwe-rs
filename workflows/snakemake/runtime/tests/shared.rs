@@ -1032,10 +1032,19 @@ fn writes_outside_outputs() {
 
 /// A launch of `snakefile` in the working directory of `folder`, whose jobs share it.
 fn shared_driver(folder: &Path, snakefile: &str) -> Box<dyn workflow_graph::Driver> {
+    targeted_driver(folder, snakefile, &[])
+}
+
+fn targeted_driver(
+    folder: &Path,
+    snakefile: &str,
+    targets: &[&str],
+) -> Box<dyn workflow_graph::Driver> {
     let work = folder.join("work");
     std::fs::write(work.join("Snakefile"), snakefile).unwrap();
     let launch = Launch {
         target: work,
+        targets: targets.iter().map(|target| target.to_string()).collect(),
         scratch: folder.join("scratch"),
         ..Launch::default()
     };
@@ -1649,6 +1658,40 @@ fn stops_unmade_checkpoint() {
     let started = shared_driver(folder.path(), &snakefile).start();
     let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
     assert!(message.ends_with("\nchoice.txt"), "{message}");
+}
+
+/// The same for an output of the checkpoint that is not its first one.
+#[test]
+fn stops_later_output() {
+    let settings = "rerun-incomplete: true\nallowed-rules: [all, agg]\n";
+    let pick = PICK.replace("output[0]", "output[1]");
+    let pick = pick.replace(r#""choice.txt""#, r#""first.txt", "choice.txt""#);
+    let snakefile = format!("rule all:\n    input: \"agg.txt\"\n{pick}");
+    let folder = half_aligned("incomplete", settings);
+    let work = folder.path().join("work");
+    aged(&work, "first.txt", "whole", 1);
+    aged(&work, "choice.txt", "raw.txt", 1);
+    let started = shared_driver(folder.path(), &snakefile).start();
+    assert_eq!(steps(&started.unwrap()), ["agg"], "a whole file");
+    std::fs::write(work.join(".snakemake/incomplete/Y2hvaWNlLnR4dA=="), "{}").unwrap();
+    let started = shared_driver(folder.path(), &snakefile).start();
+    let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+    assert!(message.ends_with("\nchoice.txt"), "{message}");
+}
+
+/// A target that names an excluded rule asks for its incomplete file, too.
+#[test]
+fn stops_unmade_target() {
+    let align =
+        "rule align:\n    input: \"raw.txt\"\n    output: \"aligned.txt\"\n    shell: \"unused\"\n";
+    let snakefile = format!("{align}{PICK}");
+    for marks in ["incomplete", "uwe-incomplete"] {
+        let settings = "rerun-incomplete: true\nallowed-rules: [pick, agg]\n";
+        let folder = half_aligned(marks, settings);
+        let started = targeted_driver(folder.path(), &snakefile, &["align"]).start();
+        let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+        assert!(message.ends_with("\naligned.txt"), "{marks}: {message}");
+    }
 }
 
 /// A machine retry that cannot clean the folder leaves the file from before the job, which the

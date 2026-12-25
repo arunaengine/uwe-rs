@@ -917,6 +917,8 @@ impl Session {
                 planner.jobs[*job].input_files().into_iter().chain(read)
             })
             .chain(self.kept.iter().cloned())
+            // A target that names a rule asks for its files.
+            .chain((roots.iter()).flat_map(|root| planner.jobs[*root].output_files()))
             .filter(|file| marked(file) && !made(file))
             .collect();
         if !unmade.is_empty() {

@@ -463,8 +463,8 @@ impl Native for CheckpointsObject {
 }
 
 thread_local! {
-    /// The first output of each checkpoint that `get` consulted, since the last `take`.
-    static CONSULTED: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// The outputs of each checkpoint that `get` consulted, since the last `take`.
+    static CONSULTED: RefCell<Vec<(Vec<String>, String)>> = const { RefCell::new(Vec::new()) };
     static CHECKPOINTS_READY: RefCell<Option<Rc<RefCell<HashSet<String>>>>> = const { RefCell::new(None) };
 }
 
@@ -474,7 +474,7 @@ pub fn set_checkpoint_ready(ready: Option<&Rc<RefCell<HashSet<String>>>>) {
 
 /// The outputs and rules of the checkpoints that input functions asked for since the last call;
 /// the jobs of those functions run after the checkpoints.
-pub fn take_consulted() -> Vec<(String, String)> {
+pub fn take_consulted() -> Vec<(Vec<String>, String)> {
     CONSULTED.with(|consulted| std::mem::take(&mut *consulted.borrow_mut()))
 }
 
@@ -576,9 +576,10 @@ fn checkpoint_get(
             let mut consulted = consulted.borrow_mut();
             if !consulted
                 .iter()
-                .any(|(file, rule)| file == first && rule == rule_name)
+                .any(|(files, rule)| files[0] == first && rule == rule_name)
             {
-                consulted.push((first.to_owned(), rule_name.to_owned()));
+                let files = outputs.iter().filter_map(Value::as_str);
+                consulted.push((files.map(str::to_owned).collect(), rule_name.to_owned()));
             }
         });
         CHECKPOINTS_READY.with(|allowed| {

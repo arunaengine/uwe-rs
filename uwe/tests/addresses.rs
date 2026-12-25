@@ -85,3 +85,19 @@ fn names_wdl_inputs() {
         "{words}"
     );
 }
+
+/// Nextflow keeps the escapes of a web address in the name of its file.
+#[test]
+fn names_nextflow_inputs() {
+    let pipeline = "process SHOW {\n    input:\n    path reads\n    script:\n    \
+                    \"echo ${reads.baseName} $reads\"\n}\n\
+                    workflow {\n    SHOW(channel.fromPath(params.reads))\n}\n";
+    let pipeline = [pipeline, &pipeline.replace("channel.fromPath", "file")];
+    for pipeline in pipeline {
+        let task = first_task(("main.nf", pipeline), &json!({}), &["--reads", READS]);
+        assert_eq!(staged(&task), [("my%20reads.fastq", READS)], "{pipeline}");
+        let script = task["script"].as_str().unwrap_or_default();
+        let command = "echo my%20reads my%20reads.fastq";
+        assert!(script.trim_end().ends_with(command), "{script}");
+    }
+}

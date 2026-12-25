@@ -681,6 +681,26 @@ fn resolves_text_inputs() {
     );
 }
 
+#[test]
+fn stages_web_names() {
+    let process = "process P {\n    input:\n    path x\n    output:\n    val x\n    script:\n    \
+                   \"cat $x\"\n}\n";
+    let web = "https://host/data/a.txt?download=1&from=b/c";
+    for files in [
+        format!("'{web}'"),
+        format!("file('{web}')"),
+        format!("channel.fromPath('{web}')"),
+        "channel.fromPath('aruna://bucket/a.txt?version=v7')".into(),
+    ] {
+        let source = format!("{process}workflow {{\n    P({files}).view()\n}}");
+        let (tasks, printed) = run(&source, &Options::default()).expect("runs");
+        assert_eq!(tasks[0].staged[0].1, "a.txt", "{files}");
+        assert_eq!(printed, "a.txt\n", "{files}");
+        let address = tasks[0].staged[0].0.uri();
+        assert!(files.contains(&address), "{files} is read at {address}");
+    }
+}
+
 /// The legacy `file` qualifier writes each value that is not a path into a file `input.N`, as
 /// with Nextflow 26.04.6 and the legacy parser.
 #[test]

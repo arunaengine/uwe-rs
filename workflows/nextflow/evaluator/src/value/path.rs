@@ -95,15 +95,19 @@ impl PathValue {
     pub fn name(&self) -> &str {
         match &self.staged {
             Some(staged) => staged,
-            None => self.path.rsplit('/').next().unwrap_or(""),
+            None => self.without_query().rsplit('/').next().unwrap_or(""),
         }
     }
 
     /// The last part of the name, like `a.fq` of the task input `input1/a.fq`, which the base
     /// name, simple name and extension come from.
     fn last_part(&self) -> &str {
-        let path = self.staged.as_deref().unwrap_or(&self.path);
-        path.rsplit('/').next().unwrap_or("")
+        self.name().rsplit('/').next().unwrap_or("")
+    }
+
+    /// The path up to the query of its address, which `path` holds for the address to be whole.
+    fn without_query(&self) -> &str {
+        &self.path[..query_start(self.scheme(), &self.path).unwrap_or(self.path.len())]
     }
 
     /// The name without its last extension: `sample.fastq.gz` gives `sample.fastq`.
@@ -132,7 +136,7 @@ impl PathValue {
         if self.path == "/" || self.staged.is_some() {
             return None;
         }
-        let end = self.path.rfind('/').unwrap_or(0);
+        let end = self.without_query().rfind('/').unwrap_or(0);
         let parent = if end == 0 { "/" } else { &self.path[..end] };
         Some(PathValue {
             prefix: self.prefix.clone(),
@@ -169,11 +173,25 @@ impl PathValue {
     pub fn with_suffix(&self, suffix: &str) -> PathValue {
         PathValue {
             prefix: self.prefix.clone(),
-            path: format!("{}{suffix}", self.path),
+            path: format!("{}{suffix}", self.without_query()),
             staged: None,
             relative: None,
         }
     }
+}
+
+/// Where the query of an address starts in its path. `?` is also a wildcard, like that of
+/// `s3://bucket/a?.fq`, so other than on the web a query starts with a name and `=`.
+pub(crate) fn query_start(scheme: &str, path: &str) -> Option<usize> {
+    let (before, query) = path.split_once('?')?;
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+    let query = match scheme {
+        "file" => false,
+        "http" | "https" | "ftp" => true,
+        _ => (query.split_once('='))
+            .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(plain)),
+    };
+    query.then_some(before.len())
 }
 
 /// Removes `.`, `..`, repeated slashes and a trailing slash from an absolute path.

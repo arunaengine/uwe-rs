@@ -71,7 +71,9 @@ pub(crate) fn files(
                     for path in listed(kind)? {
                         let name = named(&path);
                         let known = stored.files.iter().any(|(known, _)| known == &name);
-                        let ready = !name.split('/').any(|part| part.starts_with(STORING));
+                        let ready = !name.split('/').any(|part| part.starts_with(STORING))
+                            // A link to nothing is no stored file.
+                            && (path.prefix.is_some() || std::path::Path::new(&path.path).exists());
                         if !known && ready && output_matches(pattern, options, &name) {
                             stored.files.push((name, path));
                         }

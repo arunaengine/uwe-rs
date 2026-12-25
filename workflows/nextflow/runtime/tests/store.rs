@@ -42,6 +42,7 @@ fn stores_completed_outputs() {
     let store = root.path().join("stored");
     std::fs::create_dir(&store).unwrap();
     std::fs::write(store.join("optional.txt"), "optional").unwrap();
+    std::os::unix::fs::symlink(root.path().join("gone"), store.join("out.txt")).unwrap();
     let source = format!(
         "process P {{\n storeDir '{}'\n output:\n path 'out.txt'\n path 'optional.txt', optional: true\n script:\n 'true'\n}}\nworkflow {{ P(); P.out[0].view {{ it.text }} }}",
         store.display()

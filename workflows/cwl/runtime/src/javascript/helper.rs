@@ -13,6 +13,7 @@ use executor::CancellationToken;
 use executor::process::{ContainerProcess, ContainerSpec, ProcessLimits};
 use serde::Deserialize;
 
+use crate::javascript::local::LocalProcess;
 use crate::javascript::thread::HelperProcess;
 use crate::value::Value;
 
@@ -21,8 +22,13 @@ pub(crate) const NESTING_LIMIT: usize = 64;
 const TIME_LIMIT: Duration = Duration::from_secs(20);
 const BOUNDARY: &str = "CWL JavaScript execution failure: ";
 
+enum Process {
+    Container(HelperProcess),
+    Local(LocalProcess),
+}
+
 struct Helper {
-    process: HelperProcess,
+    process: Process,
     cancel: CancellationToken,
 }
 
@@ -38,6 +44,11 @@ pub struct JavaScriptSettings {
     /// The static Linux binary of uwe that the helper image is made from; `None` uses
     /// `UWE_CWL_JS_BINARY`, else the running binary.
     pub binary: Option<std::path::PathBuf>,
+    /// The program that runs the JavaScript on this machine when it gets `WORKER_ARGUMENT`;
+    /// `None` uses the helper container.
+    pub worker: Option<std::path::PathBuf>,
+    /// The time limit of one evaluation, with the start of its helper.
+    pub limit: Duration,
     helper: Arc<Mutex<Option<Helper>>>,
     /// Whether the helper runs the image of the running binary, made when it is missing,
     /// instead of `image`.
@@ -52,6 +63,8 @@ impl Default for JavaScriptSettings {
             cancel: CancellationToken::new(),
             journals: None,
             binary: None,
+            worker: None,
+            limit: TIME_LIMIT,
             helper: Arc::default(),
             own: false,
         }
@@ -66,6 +79,7 @@ impl fmt::Debug for JavaScriptSettings {
             .field("image", &self.image)
             .field("own", &self.own)
             .field("binary", &self.binary)
+            .field("worker", &self.worker)
             .finish()
     }
 }
@@ -76,6 +90,7 @@ impl PartialEq for JavaScriptSettings {
             && self.image == other.image
             && self.own == other.own
             && self.binary == other.binary
+            && self.worker == other.worker
     }
 }
 
@@ -267,9 +282,13 @@ pub(crate) fn check_frame(text: &str, depth_limit: usize) -> Result<(), String> 
 }
 
 impl JavaScriptSettings {
-    pub(crate) fn bind_cancel(&mut self, cancel: CancellationToken) {
+    /// Makes these the settings of a part of the run that ends with `cancel`. Its parts share
+    /// one local worker, since each takes memory and processes of this machine.
+    pub fn bind_cancel(&mut self, cancel: CancellationToken) {
+        if self.worker.is_none() || self.cancel != cancel {
+            self.helper = Arc::default();
+        }
         self.cancel = cancel;
-        self.helper = Arc::default();
     }
 
     pub fn new(engine: String, cancel: CancellationToken) -> Self {
@@ -297,7 +316,7 @@ impl JavaScriptSettings {
         body: &str,
     ) -> Result<Value, Failure> {
         // The first build of the image may take longer than an evaluation may.
-        let image = match self.own {
+        let image = match self.own && self.worker.is_none() {
             true => {
                 let binary = self.binary.as_deref();
                 crate::javascript::image::own_image(&self.engine, binary, &self.cancel)
@@ -305,7 +324,7 @@ impl JavaScriptSettings {
             }
             false => self.image.clone(),
         };
-        let deadline = Instant::now() + TIME_LIMIT;
+        let deadline = Instant::now() + self.limit;
         crate::javascript::thread::run(|| {
             self.evaluate_blocking(&image, library, variables, body, deadline)
         })?
@@ -358,6 +377,10 @@ impl JavaScriptSettings {
                 Err(error) => return Err(Failure::Boundary(error.to_string())),
             }
         };
+        // A helper that was stopped with the part that started it serves no other part.
+        if (helper.as_ref()).is_some_and(|helper| helper.cancel.is_cancelled()) {
+            helper.take();
+        }
         let cancel = helper
             .as_ref()
             .map(|helper| helper.cancel.clone())
@@ -367,6 +390,18 @@ impl JavaScriptSettings {
             deadline.saturating_duration_since(Instant::now()),
             move || timed.cancel(),
         );
+        if let (None, Some(program)) = (&*helper, &self.worker) {
+            let process = LocalProcess::start(program, cancel.clone()).map_err(|error| {
+                let program = program.display();
+                Failure::Boundary(format!(
+                    "cannot start the JavaScript worker {program}: {error}"
+                ))
+            })?;
+            *helper = Some(Helper {
+                process: Process::Local(process),
+                cancel: cancel.clone(),
+            });
+        }
         if helper.is_none() {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let spec = ContainerSpec {
@@ -394,20 +429,26 @@ impl JavaScriptSettings {
             )
             .map_err(|error| Failure::Boundary(error.to_string()))?;
             *helper = Some(Helper {
-                process: HelperProcess::new(process),
+                process: Process::Container(HelperProcess::new(process)),
                 cancel,
             });
         }
-        let reply = helper
-            .as_mut()
-            .expect("helper was started")
-            .process
-            .exchange_with_timeout(&request, deadline.saturating_duration_since(Instant::now()));
+        let reply = match &mut helper.as_mut().expect("helper was started").process {
+            Process::Container(process) => process
+                .exchange_with_timeout(&request, deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| error.to_string()),
+            Process::Local(process) => (process.exchange(&request, self.limit)).map_err(|error| {
+                match self.cancel.is_cancelled() {
+                    true => "evaluation cancelled".into(),
+                    false => error,
+                }
+            }),
+        };
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 helper.take();
-                return Err(Failure::Boundary(error.to_string()));
+                return Err(Failure::Boundary(error));
             }
         };
         if self.cancel.is_cancelled() || Instant::now() >= deadline {
@@ -440,6 +481,10 @@ impl JavaScriptSettings {
             return Err(Failure::Language(error));
         }
         if let Some(Value::String(error)) = reply.shift_remove("boundary") {
+            // A local worker can end after this answer, so the next evaluation starts another.
+            if self.worker.is_some() {
+                helper.take();
+            }
             return Err(Failure::Boundary(error));
         }
         Err(Failure::Boundary("invalid worker reply".into()))
@@ -453,6 +498,14 @@ mod tests;
 /// Runs Boa inside the bounded helper container. Called by the hidden binary dispatch.
 pub fn javascript_worker_main() -> Result<(), String> {
     crate::javascript::budget::prove_worker_budget()?;
+    serve(crate::javascript::evaluate_literals)
+}
+
+/// Runs a function body after the library and the variables, like `evaluate_literals`.
+type Evaluate = fn(&[String], &[(&str, &str)], &str) -> Result<Value, Failure>;
+
+/// Answers each request line on the standard input until that closes.
+pub(crate) fn serve(evaluate: Evaluate) -> Result<(), String> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {
@@ -499,7 +552,7 @@ pub fn javascript_worker_main() -> Result<(), String> {
             })
             .collect::<Result<Vec<_>, &str>>()?;
         let body = request["body"].as_str().ok_or("invalid worker body")?;
-        let result = crate::javascript::evaluate_literals(&library, &variables, body);
+        let result = evaluate(&library, &variables, body);
         let mut reply = Capped {
             bytes: Vec::new(),
             cancel: CancellationToken::new(),

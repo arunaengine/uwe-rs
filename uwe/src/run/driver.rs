@@ -185,6 +185,11 @@ pub(crate) fn driver(
                     })
                 },
             };
+            // Snakemake blocks share the local JavaScript worker of the CWL blocks.
+            if settings.cwl.javascript.worker.is_some() {
+                let shared = settings.cwl.javascript.clone();
+                settings.snakemake.settings.javascript_worker = Some(shared);
+            }
             wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
             wir_runtime::nextflow::register(&mut settings.adapters, settings.nextflow.clone());
             let downloads = setup.cache_directory().join("downloads");
@@ -310,6 +315,7 @@ fn cwl_options(
                 cwl_runtime::JavaScriptSettings::from_binary(engine, cancel.clone());
             javascript.journals = Some(setup.journal_folder());
             javascript.binary = arguments.javascript_binary.clone();
+            javascript.worker = arguments.javascript_worker.clone();
             javascript
         },
         local_engine: (arguments.executor.as_deref().unwrap_or("local") == "local")
@@ -403,6 +409,8 @@ pub(crate) fn snakemake(
         }),
         storage: setup.storage.clone(),
         cancel: cancel.clone(),
+        javascript_worker: (arguments.javascript_worker.is_some())
+            .then(|| cwl_options(arguments, setup, cancel).javascript),
         git: Some(snakemake_git(setup)),
         environment: Some(arguments.secrets.environment()),
         roots: isolation.clone().map(|isolation| {

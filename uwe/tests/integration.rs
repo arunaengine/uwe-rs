@@ -59,6 +59,8 @@ mod insight;
 mod isolation;
 #[path = "jarvice.rs"]
 mod jarvice;
+#[path = "javascript_worker.rs"]
+mod javascript_worker;
 #[path = "lowering.rs"]
 mod lowering;
 #[path = "machine.rs"]

@@ -7,8 +7,15 @@ use uwe::cli::{self, Failure, HELP};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.as_slice() == ["__cwl-js-worker"] {
-        return match cwl_runtime::javascript_worker_main() {
+    // Anyone may start the local worker: it takes no path, and it limits itself before it
+    // evaluates the JavaScript on its standard input, which reaches no file and no network.
+    let local = arguments.as_slice() == [uwe::run::WORKER_ARGUMENT];
+    if local || arguments.as_slice() == ["__cwl-js-worker"] {
+        let served = match local {
+            true => uwe::run::local_worker_main(),
+            false => cwl_runtime::javascript_worker_main(),
+        };
+        return match served {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("{message}");

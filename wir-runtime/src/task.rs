@@ -421,7 +421,9 @@ pub fn capture(
         true => &[0],
         false => &spec.success_codes,
     };
-    if outcome.error.is_some() || !codes.contains(&outcome.exit_code) {
+    // A simulated command always ends with 0, also when the task does not accept that.
+    let pretended = simulated && outcome.exit_code == 0;
+    if outcome.error.is_some() || !(pretended || codes.contains(&outcome.exit_code)) {
         return Err(format!(
             "the command ended with exit code {}",
             outcome.exit_code
@@ -2376,6 +2378,27 @@ mod tests {
         };
         let (values, _) = capture(&spec, &ports, ended, &[]).unwrap();
         values["text"]["format"].clone()
+    }
+
+    #[test]
+    fn simulated_exits_pass() {
+        let spec = wir::Task {
+            success_codes: vec![3],
+            ..wir::Task::default()
+        };
+        let (outcome, settings) = (Outcome::default(), JavaScriptSettings::default());
+        for simulated in [true, false] {
+            let ended = Ended {
+                outcome: &outcome,
+                files: None,
+                bound: &Map::new(),
+                inputs: &[],
+                simulated,
+                settings: &settings,
+                access: &Access::default(),
+            };
+            assert_eq!(capture(&spec, &[], ended, &[]).is_ok(), simulated);
+        }
     }
 
     #[test]

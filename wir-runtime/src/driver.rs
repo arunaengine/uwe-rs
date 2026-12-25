@@ -1905,6 +1905,10 @@ impl Driver for WirDriver {
     }
 
     fn use_cancel(&mut self, cancel: CancellationToken) {
+        // The CWL blocks share the local worker of the settings that have their token.
+        if self.settings.cwl.javascript.worker.is_some() {
+            self.settings.cwl.javascript.bind_cancel(cancel.clone());
+        }
         self.cancel = Some(cancel);
     }
 

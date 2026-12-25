@@ -78,6 +78,26 @@ fn drops_console_output() {
 }
 
 #[test]
+fn imports_no_files() {
+    let folder = tempfile::tempdir_in(".").expect("folder");
+    let module = folder.path().join("module.js");
+    std::fs::write(&module, "export default 1;").expect("module");
+    let name = folder.path().file_name().expect("name").to_string_lossy();
+    let import = format!("import('./{name}/module.js')");
+    let value = run(&[], &format!("{import}; return inputs.n;")).expect("runs");
+    assert_eq!(value, Value::Integer(3));
+    // An evaluation runs no jobs, so this one does, to show that no file would load.
+    let mut context = context().expect("context");
+    let code =
+        format!("var seen; {import}.then(() => {{seen = 'loaded'}}, e => {{seen = '' + e}})");
+    context.eval(Source::from_bytes(&code)).expect("evaluates");
+    context.run_jobs().expect("jobs");
+    let seen = context.eval(Source::from_bytes("seen")).expect("result");
+    let seen = seen.as_string().expect("text").to_std_string_escaped();
+    assert!(seen.contains("module resolution is disabled"), "{seen}");
+}
+
+#[test]
 fn bounds_total_work() {
     let mut context = Context::default();
     context.runtime_limits_mut().set_loop_iteration_limit(100);

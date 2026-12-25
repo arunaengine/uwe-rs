@@ -619,7 +619,7 @@ fn paths(value: Json, base: &Path) -> Vec<Dataset> {
                 true => location,
                 false => base.join(&location).to_string_lossy().into_owned(),
             };
-            let name = location.rsplit('/').next().unwrap_or_default().to_owned();
+            let name = workflow_graph::files::basename(&location);
             let ext = name.split_once('.').map_or("data", |(_, ending)| ending);
             Dataset {
                 ext: ext.to_ascii_lowercase(),

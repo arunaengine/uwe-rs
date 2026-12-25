@@ -345,3 +345,33 @@ fn keeps_project_config() {
     assert_eq!(kept, config);
     assert!(execution.error.is_none(), "{:?}", execution.error);
 }
+
+#[test]
+fn hides_credentials() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let folder = directory.path();
+    common::copy(
+        &common::fixtures("nf_prov"),
+        folder,
+        &["main.nf", "input.txt"],
+    );
+    let results = folder.join("results");
+    let config = format!(
+        "plugins {{ id 'nf-prov@1.8.0' }}\n\
+         params.input = '{}'\nparams.greeting = 'hello'\nparams.count = 2\n\
+         params.api_token = 'made-up-one'\naws.secretKey = 'made-up-two'\n\
+         sql.db.default.url = 'jdbc:postgresql://db/app?password=made-up-three'\n\
+         prov.formats.wrroc.file = '{1}/ro-crate-metadata.json'\n\
+         prov.formats.bco.file = '{1}/bco.json'\n",
+        folder.join("input.txt").display(),
+        results.display(),
+    );
+    std::fs::write(folder.join("nextflow.config"), &config).expect("writes");
+    let (execution, _) = common::run(folder, "sad_marconi");
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    for name in ["nextflow.config", "ro-crate-metadata.json", "bco.json"] {
+        let text = std::fs::read_to_string(results.join(name)).expect(name);
+        assert!(!text.contains("made-up"), "{name}: {text}");
+        assert!(text.contains("hello"), "{name}: {text}");
+    }
+}

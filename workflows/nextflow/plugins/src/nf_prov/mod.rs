@@ -20,6 +20,7 @@ use nextflow_evaluator::value::Value;
 
 use crate::catalogue::{Kind, Plugin, State};
 use crate::observer::{End, Event, Observer, Start, Task};
+use crate::service::{redacted, secret};
 
 pub(crate) const PLUGIN: Plugin = Plugin {
     scopes: &["prov"],
@@ -250,8 +251,15 @@ impl Provenance {
             }
             outputs.push((output.name.clone(), files));
         }
+        // Reports are made to be shared, so they show none of the credentials of the run.
+        let shown = Start {
+            config: redacted(&start.config),
+            params: redacted(&start.params),
+            command_line: shown_command(&start.command_line),
+            ..Start::clone(start)
+        };
         let run = Run {
-            start,
+            start: &shown,
             end,
             tasks: &self.tasks,
             published: &self.published,
@@ -280,6 +288,26 @@ impl Provenance {
             }
         }
     }
+}
+
+/// A command line without the values of its credential options, as in `--api_key [secret]`,
+/// and without the credentials of its addresses. A value may go on after a space.
+fn shown_command(line: &str) -> String {
+    let mut hides = false;
+    let words = line.split(' ').map(|word| {
+        let (name, value) = word.split_once('=').unwrap_or((word, ""));
+        if word.starts_with('-') {
+            hides = secret(name);
+        } else if hides {
+            return "[secret]".to_owned();
+        }
+        match redacted(&word.into()) {
+            _ if hides && !value.is_empty() => format!("{name}=[secret]"),
+            serde_json::Value::String(text) => text,
+            _ => word.to_owned(),
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// A finished run as the reports see it.
@@ -437,6 +465,15 @@ fn save(file: &Path, text: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::observer::Process;
+
+    #[test]
+    fn hides_command_values() {
+        let line = "uwe run main.nf --api_key made up --greeting hello -with-token=made-up \
+                    --input https://me:made-up@host/a.txt?x=1 --count 2";
+        let shown = "uwe run main.nf --api_key [secret] [secret] --greeting hello \
+                     -with-token=[secret] --input https://host/a.txt --count 2";
+        assert_eq!(shown_command(line), shown);
+    }
 
     #[test]
     fn numbers_steps() {

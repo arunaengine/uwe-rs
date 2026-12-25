@@ -307,6 +307,29 @@ fn repeats_posix_options() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// Relative paths start in the folder that a run started in, so its repeat needs that folder.
+#[test]
+fn needs_launch_folder() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let (launch, cache) = (root.path().join("launch"), root.path().join("cache"));
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../demo/wdl/hello.wdl");
+    let workflow = root.path().join("hello.wdl").to_string_lossy().into_owned();
+    std::fs::copy(demo, &workflow).expect("copies the workflow");
+    std::fs::create_dir(&launch).expect("makes the folder");
+    let words = ["run", "-executor", "simulator", &workflow];
+    let (code, output) = uwe(&launch, &cache, &words);
+    assert_eq!(code, 0, "{output}");
+    let run = latest(&cache);
+    let (code, output) = uwe(root.path(), &cache, &["repeat", &run]);
+    assert_eq!(code, 0, "{output}");
+    std::fs::remove_dir_all(&launch).expect("removes the folder");
+    let last = latest(&cache);
+    let (code, output) = uwe(root.path(), &cache, &["repeat", &run]);
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains(&*launch.to_string_lossy()), "{output}");
+    assert_eq!(latest(&cache), last, "no run started");
+}
+
 /// `uwe changes` shows a replay of one task, which `uwe repeat` cannot run as a workflow.
 #[test]
 fn shows_replay_changes() {

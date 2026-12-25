@@ -39,6 +39,16 @@ pub fn command(arguments: &Arguments) -> Result<(), Failure> {
         )));
     }
     changes::repeatable(&run)?;
+    // Relative paths that the workflow names start where the run started, as they did then.
+    if let Some(launch) = run.launch.as_deref()
+        && !Path::new(launch).is_dir()
+    {
+        return Err(failure(format!(
+            "uwe: run {} started in {launch}, which is gone, and its relative paths start there; \
+             make the folder again to repeat the run",
+            run.id
+        )));
+    }
     let setup = Setup::load(arguments)?;
     let registry = setup.registry.enter().map_err(Failure::setup)?;
     let changes = changes::found(&database, run.clone(), &setup.storage, &changes::registry)?;
@@ -55,12 +65,7 @@ pub fn command(arguments: &Arguments) -> Result<(), Failure> {
         images: images(&database, &run)?,
         files: remote_files(&database, &run, store.as_ref(), &folder)?,
     };
-    // Relative paths that the workflow names start where the run started, as they did then.
-    if let Some(launch) = run
-        .launch
-        .as_deref()
-        .filter(|launch| Path::new(launch).is_dir())
-    {
+    if let Some(launch) = &run.launch {
         std::env::set_current_dir(launch)
             .map_err(|error| Failure::setup(format!("uwe: cannot work in {launch}: {error}")))?;
     }

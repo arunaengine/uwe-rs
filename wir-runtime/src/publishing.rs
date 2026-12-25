@@ -125,7 +125,10 @@ impl Publication {
     ) -> Json {
         let mut location = path.to_string_lossy().into_owned();
         if let Some(outside) = outside {
-            let target = format!("{outside}/{name}");
+            let target = match storage::address::scheme(outside) {
+                Some(_) => format!("{outside}/{}", storage::address::encode(name)),
+                None => format!("{outside}/{name}"),
+            };
             self.0.push(Delivery {
                 location: location.clone(),
                 target: target.clone(),

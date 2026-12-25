@@ -270,7 +270,7 @@ impl Store {
                 .ok()?
                 .to_str()
                 .map(str::to_owned),
-            (None, Some(base)) => url.strip_prefix(&format!("{base}/")).map(str::to_owned),
+            (None, Some(base)) => url.strip_prefix(&format!("{base}/")).map(decode_path),
             (None, None) => Some(url.to_owned()),
         };
         inside.filter(|location| !location.is_empty())
@@ -386,6 +386,29 @@ fn decode_time<'de, D: serde::Deserializer<'de>>(
             .ok_or_else(|| serde::de::Error::custom("object time is out of range"))
         })
         .transpose()
+}
+
+fn decode_path(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 #[cfg(test)]

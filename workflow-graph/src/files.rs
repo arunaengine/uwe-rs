@@ -119,12 +119,17 @@ pub fn segment(name: &str) -> io::Result<&str> {
 /// The place below `root` that `names` lead to, each a [`segment`]. In a local `root`, it is
 /// refused when a folder on the way exists as a link that leads outside `root`.
 pub fn place(root: &Path, names: &[&str]) -> io::Result<PathBuf> {
+    let remote = root.to_string_lossy().contains("://");
     let mut place = root.to_owned();
     for name in names {
-        place.push(segment(name)?);
+        let part = segment(name)?;
+        match remote {
+            true => place.push(encode_segment(part)),
+            false => place.push(part),
+        }
     }
     // An address of a storage provider has no local links.
-    if root.to_string_lossy().contains("://") {
+    if remote {
         return Ok(place);
     }
     let parent = place.parent().unwrap_or(root);
@@ -135,6 +140,20 @@ pub fn place(root: &Path, names: &[&str]) -> io::Result<PathBuf> {
             format!("{} leads outside {}", place.display(), root.display()),
         )),
     }
+}
+
+/// Percent-encodes one address segment, keeping RFC 3986 unreserved characters.
+fn encode_segment(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// Makes each link to a folder of a stored task on the way to `target` a folder of links to its

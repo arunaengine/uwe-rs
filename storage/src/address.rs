@@ -185,6 +185,20 @@ pub fn raw_github(address: &str) -> Option<String> {
         .then(|| format!("https://raw.githubusercontent.com/{owner}/{repository}/{file}"))
 }
 
+/// Percent-encodes one address path segment, keeping RFC 3986 unreserved characters.
+pub fn encode(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 /// Decodes the `%XX` escapes of a part of an address; other text stays as it is.
 pub fn decode(text: &str) -> String {
     let bytes = text.as_bytes();

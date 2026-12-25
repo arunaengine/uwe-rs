@@ -84,7 +84,11 @@ impl StorageFiles {
                     "storage listed an invalid entry name",
                 ));
             }
-            let inside = format!("{}/{}", location.trim_end_matches('/'), entry.name);
+            let inside = format!(
+                "{}/{}",
+                location.trim_end_matches('/'),
+                address::encode(&entry.name)
+            );
             let local = folder.join(&entry.name);
             match entry.directory {
                 true => self.download_directory(&inside, &local)?,
@@ -115,7 +119,11 @@ impl StorageFiles {
         for entry in std::fs::read_dir(local)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let inside = format!("{}/{name}", target.trim_end_matches('/'));
+            let inside = format!(
+                "{}/{}",
+                target.trim_end_matches('/'),
+                address::encode(&name)
+            );
             self.upload(&entry.path(), &inside, overwrite)?;
         }
         Ok(())
@@ -504,5 +512,47 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         assert!(!root.path().join("results/folder").exists());
+    }
+
+    #[test]
+    fn encodes_remote_names() {
+        let root = tempfile::tempdir().unwrap();
+        let files = StorageFiles::new(&folders(root.path()), root.path().join("downloads"));
+        let source = root.path().join("made");
+        std::fs::create_dir_all(&source).unwrap();
+        let entries = [
+            ("a b.txt", "space"),
+            ("a%20b.txt", "percent"),
+            ("a?b.txt", "query"),
+            ("a#b.txt", "hash"),
+            ("100%.txt", "plain-percent"),
+        ];
+        for (name, text) in entries {
+            std::fs::write(source.join(name), text).unwrap();
+        }
+        let delivery = Delivery {
+            location: source.to_string_lossy().into_owned(),
+            target: "s3://results/dir".into(),
+            mode: DeliveryMode::Copy,
+            overwrite: true,
+        };
+        files.deliver(&delivery).expect("delivers special names");
+        for (name, text) in entries {
+            let stored = root.path().join("results/dir").join(name);
+            assert_eq!(
+                std::fs::read_to_string(&stored).unwrap_or_else(|e| panic!("{name}: {e}")),
+                text,
+                "stored {name}"
+            );
+        }
+        let fetched = files.local("s3://results/dir").expect("copies back");
+        for (name, text) in entries {
+            assert_eq!(
+                std::fs::read_to_string(fetched.join(name))
+                    .unwrap_or_else(|e| panic!("{name}: {e}")),
+                text,
+                "fetched {name}"
+            );
+        }
     }
 }

@@ -188,7 +188,18 @@ fn restore(
         .unwrap_or(Path::new(""));
     repeated.target = Some(workflow.join(inside));
     let moved = |path: &PathBuf| named.get(path).cloned().unwrap_or_else(|| path.clone());
-    repeated.configs = repeated.configs.iter().map(moved).collect();
+    // A config of the workflow is the restored one there, beside the files that it includes.
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let root = real(Path::new(workflow_folder));
+    let restored = |path: &PathBuf| {
+        let place = real(path.parent()?).join(path.file_name()?);
+        let copy = workflow.join(place.strip_prefix(&root).ok()?);
+        copy.is_file().then_some(copy)
+    };
+    let configs = repeated.configs.iter();
+    repeated.configs = configs
+        .map(|path| restored(path).unwrap_or_else(|| moved(path)))
+        .collect();
     if let Some(copy) = repeated.inputs.as_ref().and_then(|path| named.get(path)) {
         let text = std::fs::read_to_string(copy).unwrap_or_default();
         let old = repeated.inputs.as_ref().and_then(|path| path.parent());
@@ -548,6 +559,84 @@ mod tests {
                 if found != ("reads".into(), "more".into(), "reads.txt".into()) {
                     wrong.push(format!("{name}, changed: {changed}, {values}"));
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A named config of the workflow includes the files that the run had beside it.
+    #[test]
+    fn repeats_included_configs() {
+        let mut wrong = Vec::new();
+        for changed in [&["params.config"][..], &["params.config", "custom.config"]] {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            for (name, text) in [
+                (
+                    "main.nf",
+                    "workflow { println \"which ${params.which}\" }\n",
+                ),
+                ("custom.config", "includeConfig 'params.config'\n"),
+                ("params.config", "params.which = 'then'\n"),
+            ] {
+                std::fs::write(project.join(name), text).unwrap();
+            }
+            let target = project.join("main.nf");
+            let mut repeated = Arguments {
+                configs: vec![project.join("custom.config")],
+                database: Some(root.path().join("runs.sqlite")),
+                cache_folder: Some(root.path().join("cache")),
+                ..Arguments::default()
+            };
+            let runtime = runtime().unwrap();
+            let store = Store::local(&root.path().join("store")).unwrap();
+            let sources = runtime.block_on(crate::sources::collect(&target, &repeated));
+            let kept = runtime.block_on(crate::sources::keep(&store, &sources));
+            kept.unwrap();
+            let start = RunStart {
+                id: "original".into(),
+                resumes: None,
+                workflow: target.to_string_lossy().into_owned(),
+                language: Language::Nextflow,
+                revision: None,
+                arguments: vec!["run".into()],
+                parameters: Vec::new(),
+                executor: "local".into(),
+                simulated: false,
+                store: Some(root.path().join("store").to_string_lossy().into_owned()),
+                program: None,
+                launch: None,
+                workflow_folder: Some(sources.folder.to_string_lossy().into_owned()),
+                repeats: None,
+            };
+            let path = root.path().join("runs.sqlite");
+            let mut recorder = Database::open(&path).unwrap().record(&start).unwrap();
+            recorder.sources(&sources.files);
+            recorder.close().unwrap();
+            let database = Database::open(&path).unwrap();
+            let run = database.run("original").unwrap().unwrap();
+            for name in changed {
+                std::fs::write(project.join(name), "params.which = 'now'\n").unwrap();
+            }
+            let restored = root.path().join("restored");
+            restore(&database, &run, Some(&store), &restored, &mut repeated)
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            let _scope = crate::run::support::CacheScope::new(false);
+            crate::use_cache_folder(root.path().join("cache"));
+            let mut setup = Setup::default();
+            setup.use_folders(&repeated);
+            let target = repeated.target.clone().unwrap();
+            let compiled =
+                crate::lower::document(&target, Language::Nextflow, &repeated, &setup, "repeat");
+            let text = match compiled {
+                Ok(compiled) => std::fs::read_to_string(&compiled.path).unwrap(),
+                Err(error) => error.message,
+            };
+            if !text.contains("which then") {
+                let shown = text.lines().find(|line| line.contains("which "));
+                let shown = shown.unwrap_or(&text);
+                wrong.push(format!("{changed:?}: {:?}: {shown}", repeated.configs));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

@@ -186,7 +186,7 @@ pub fn lower(
             {
                 continue;
             }
-            let item = port_type(port.kind, port.cardinality, true);
+            let item = port_type(port.kind, port.cardinality, port.required);
             // The check decides per input, also for a list or a pair per sample.
             let r#type = match verdict.over.contains(&port.name) {
                 true => {
@@ -1074,6 +1074,73 @@ mod tests {
             serde_json::to_value(&record).expect("JSON"),
             json!({"record": [{"name": "mode", "type": "string"}, {"name": "count", "type": "int"},
                 {"name": "keep", "type": {"array": {"items": "float"}}}]})
+        );
+    }
+
+    #[test]
+    fn lowers_optional_wdl() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let root = folder.path();
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&tools).expect("tools dir");
+        let wdl = "\
+version 1.1
+task produce {
+  command <<< touch out.txt >>>
+  output { File? maybe = \"out.txt\" }
+}
+task consume_opt {
+  input { File? f }
+  command <<< true >>>
+}
+task consume_req {
+  input { File f }
+  command <<< true >>>
+}
+";
+        std::fs::write(tools.join("opt.wdl"), wdl).expect("writes wdl");
+        let optional_flow = "\
+uwe_version: \"1\"
+name: opt_to_opt
+tools:
+  - tools
+steps:
+  produce:
+    tool: produce
+  consume:
+    tool: consume_opt
+    in:
+      f: produce/maybe
+";
+        let required_flow = "\
+uwe_version: \"1\"
+name: opt_to_req
+tools:
+  - tools
+steps:
+  produce:
+    tool: produce
+  consume:
+    tool: consume_req
+    in:
+      f: produce/maybe
+";
+        std::fs::write(root.join("opt.uwe.yaml"), optional_flow).expect("writes opt workflow");
+        std::fs::write(root.join("req.uwe.yaml"), required_flow).expect("writes req workflow");
+        let mut library = ToolLibrary::new();
+        assert_eq!(library.scan(&tools), 3, "{:?}", library.skipped());
+        let workflow =
+            super::super::composed::load(&root.join("opt.uwe.yaml"), &mut library).expect("loads");
+        let lowered = lower(&workflow, &library, (root, &root.join("generated")))
+            .expect("optional WDL output feeds optional WDL input");
+        wir::verify(&lowered.document).expect("verified wir");
+        let workflow =
+            super::super::composed::load(&root.join("req.uwe.yaml"), &mut library).expect("loads");
+        let error = lower(&workflow, &library, (root, &root.join("generated")))
+            .expect_err("optional WDL output does not feed required WDL input");
+        assert!(
+            matches!(error, LoweringError::Invalid(ref problems) if problems.iter().any(|p| p.contains("consume") && p.contains("input f"))),
+            "{error:?}"
         );
     }
 }

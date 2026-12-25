@@ -188,9 +188,9 @@ pub fn build(
     for capture in &spec.captures {
         // A pattern of a Directory output ends with `/`, so executors know what to make.
         let port = op.outputs.iter().find(|port| port.name == capture.output);
-        let folders = port.is_some_and(|port| directories(&port.r#type));
+        let folders = port.is_some_and(|port| directories(&port.r#type, defs));
         let extra = port
-            .map(|port| secondaries(&port.r#type))
+            .map(|port| secondaries(&port.r#type, defs))
             .unwrap_or_default();
         // A stream file has its secondary files beside it too.
         let read = match &capture.from {
@@ -1353,13 +1353,46 @@ fn patterns(rule: &CaptureRule, bound: &Map<String, Json>, workdir: &str) -> Vec
 
 /// The secondary files that the File type of an output asks for, also inside an optional, an
 /// array or a union.
-fn secondaries(r#type: &Type) -> Vec<wir::SecondaryFile> {
-    match r#type {
-        Type::File(file) => file.secondary_files.clone(),
-        Type::Optional(inner) => secondaries(inner),
-        Type::Array(array) => secondaries(&array.items),
-        Type::Union(members) => members.iter().flat_map(secondaries).take(1).collect(),
+fn secondaries(r#type: &Type, defs: &[TypeDef]) -> Vec<wir::SecondaryFile> {
+    match resolve(r#type, defs) {
+        Some(Type::File(file)) => file.secondary_files.clone(),
+        Some(Type::Optional(inner)) => secondaries(inner, defs),
+        Some(Type::Array(array)) => secondaries(&array.items, defs),
+        Some(Type::Union(members)) => {
+            let branches: Vec<Vec<wir::SecondaryFile>> = members
+                .iter()
+                .filter(|member| has_file(member, defs))
+                .map(|member| secondaries(member, defs))
+                .collect();
+            let mut found: Vec<wir::SecondaryFile> = Vec::new();
+            for item in branches.iter().flatten() {
+                if !found.iter().any(|known| known.pattern == item.pattern) {
+                    // A union value matches one file branch, so require only patterns every branch requires.
+                    let required = branches.iter().all(|branch| {
+                        branch
+                            .iter()
+                            .any(|other| other.pattern == item.pattern && other.required)
+                    });
+                    found.push(wir::SecondaryFile {
+                        pattern: item.pattern.clone(),
+                        required,
+                    });
+                }
+            }
+            found
+        }
         _ => Vec::new(),
+    }
+}
+
+/// Whether a type can hold a File, resolving named aliases.
+fn has_file(r#type: &Type, defs: &[TypeDef]) -> bool {
+    match resolve(r#type, defs) {
+        Some(Type::File(_)) => true,
+        Some(Type::Optional(inner)) => has_file(inner, defs),
+        Some(Type::Array(array)) => has_file(&array.items, defs),
+        Some(Type::Union(members)) => members.iter().any(|member| has_file(member, defs)),
+        _ => false,
     }
 }
 
@@ -1376,8 +1409,10 @@ fn attach(
             (items.iter_mut()).try_for_each(|item| attach(item, &array.items, outcome, defs))
         }
         (value, Some(Type::Optional(inner))) => attach(value, inner, outcome, defs),
-        (Json::Object(file), Some(r#type @ (Type::File(_) | Type::Union(_)))) => {
-            let wanted = secondaries(r#type);
+        (Json::Object(file), Some(r#type @ (Type::File(_) | Type::Union(_))))
+            if file.get("class").and_then(Json::as_str) == Some("File") =>
+        {
+            let wanted = secondaries(r#type, defs);
             let location = file.get("location").and_then(Json::as_str);
             let made = (outcome.files.iter()).find(|item| Some(item.location.as_str()) == location);
             let Some(primary) = made.filter(|_| !wanted.is_empty()) else {
@@ -1402,11 +1437,11 @@ fn attach(
 }
 
 /// Whether a type is a Directory, also inside an optional or an array.
-fn directories(r#type: &Type) -> bool {
-    match r#type {
-        Type::Directory => true,
-        Type::Optional(inner) => directories(inner),
-        Type::Array(array) => directories(&array.items),
+fn directories(r#type: &Type, defs: &[TypeDef]) -> bool {
+    match resolve(r#type, defs) {
+        Some(Type::Directory) => true,
+        Some(Type::Optional(inner)) => directories(inner, defs),
+        Some(Type::Array(array)) => directories(&array.items, defs),
         _ => false,
     }
 }
@@ -2872,5 +2907,191 @@ mod tests {
             !flat_script.contains("mkdir -p"),
             "flat stream should not emit mkdir: {flat_script}"
         );
+    }
+
+    #[test]
+    fn keeps_union_secondaries() {
+        let settings = JavaScriptSettings::default();
+        let defs: Vec<TypeDef> = serde_json::from_value(json!([
+            {
+                "name": "IndexedBam",
+                "type": {"file": {"secondary_files": [{"pattern": ".bai"}]}}
+            },
+            {
+                "name": "OutDir",
+                "type": "directory"
+            }
+        ]))
+        .unwrap();
+        let union_type: Type = serde_json::from_value(json!({
+            "union": [
+                {"file": {"format": "edam:format_2572", "secondary_files": [
+                    {"pattern": ".bai"},
+                    {"pattern": ".csi"}
+                ]}},
+                {"file": {"format": "edam:format_3462", "secondary_files": [
+                    {"pattern": ".bai"},
+                    {"pattern": ".csi"}
+                ]}}
+            ]
+        }))
+        .unwrap();
+        let capture_rule = |output: &str, glob: &str| wir::Capture {
+            output: output.to_owned(),
+            from: CaptureRule::Glob(glob.to_owned()),
+            load_contents: false,
+            optional: false,
+            arity: None,
+            listing: None,
+            code: None,
+            format: None,
+        };
+        let spec = wir::Task {
+            command: vec![Argument::Text("true".into())],
+            captures: vec![
+                capture_rule("multi", "out.bam"),
+                capture_rule("named_file", "named.bam"),
+                capture_rule("named_dir", "outdir"),
+            ],
+            ..wir::Task::default()
+        };
+        let op = Op {
+            path: "step".into(),
+            kind: wir::Kind::Task(spec.clone()),
+            inputs: Vec::new(),
+            outputs: vec![
+                Port {
+                    name: "multi".into(),
+                    r#type: union_type.clone(),
+                    flow: Default::default(),
+                    default: None,
+                },
+                Port {
+                    name: "named_file".into(),
+                    r#type: Type::Named("IndexedBam".into()),
+                    flow: Default::default(),
+                    default: None,
+                },
+                Port {
+                    name: "named_dir".into(),
+                    r#type: Type::Named("OutDir".into()),
+                    flow: Default::default(),
+                    default: None,
+                },
+            ],
+            after: Vec::new(),
+            depends: None,
+            handles: Vec::new(),
+            effects: Vec::new(),
+            attributes: Default::default(),
+            origin: None,
+            values: Default::default(),
+        };
+        let built = build(
+            TaskId(1),
+            ("step", "step"),
+            (&op, &spec, &defs),
+            (&Map::new(), &HashSet::new()),
+            (&settings, false),
+            None,
+        )
+        .unwrap();
+        assert!(
+            built.outputs.contains(&"out.bam.bai".to_owned()),
+            "{:?}",
+            built.outputs
+        );
+        assert!(
+            built.outputs.contains(&"out.bam.csi".to_owned()),
+            "{:?}",
+            built.outputs
+        );
+        assert!(
+            built.outputs.contains(&"named.bam.bai".to_owned()),
+            "{:?}",
+            built.outputs
+        );
+        assert!(
+            built.outputs.contains(&"outdir/".to_owned()),
+            "{:?}",
+            built.outputs
+        );
+        let made = |path: &str| OutputFile {
+            path: path.into(),
+            location: format!("/out/{path}"),
+            directory: false,
+            size: None,
+            digest: None,
+        };
+        let outcome = Outcome {
+            files: vec![made("out.bam"), made("out.bam.bai"), made("out.bam.csi")],
+            ..Outcome::default()
+        };
+        let mut value = json!({"class": "File", "location": "/out/out.bam", "basename": "out.bam"});
+        attach(&mut value, &union_type, &outcome, &defs).unwrap();
+        let attached = value["secondary_files"].as_array().unwrap();
+        assert_eq!(attached.len(), 2, "{attached:?}");
+        assert_eq!(attached[1]["basename"], "out.bam.csi");
+
+        let bam_cram: Type = serde_json::from_value(json!({
+            "union": [
+                {"file": {"format": "edam:format_2572", "secondary_files": [
+                    {"pattern": ".bai", "required": true}
+                ]}},
+                {"file": {"format": "edam:format_3462", "secondary_files": [
+                    {"pattern": ".crai", "required": true}
+                ]}}
+            ]
+        }))
+        .unwrap();
+        let bam_only = Outcome {
+            files: vec![made("out.bam"), made("out.bam.bai")],
+            ..Outcome::default()
+        };
+        let mut bam = json!({"class": "File", "location": "/out/out.bam", "basename": "out.bam"});
+        attach(&mut bam, &bam_cram, &bam_only, &defs).unwrap();
+        let attached = bam["secondary_files"].as_array().unwrap();
+        assert_eq!(attached.len(), 1, "{attached:?}");
+        assert_eq!(attached[0]["basename"], "out.bam.bai");
+    }
+
+    #[test]
+    fn skips_directory_secondaries() {
+        let defs: Vec<TypeDef> = serde_json::from_value(json!([
+            {
+                "name": "IndexedBam",
+                "type": {"file": {"secondary_files": [{"pattern": ".bai", "required": true}]}}
+            }
+        ]))
+        .unwrap();
+        let union_type: Type = serde_json::from_value(json!({
+            "union": [{"named": "IndexedBam"}, "directory"]
+        }))
+        .unwrap();
+        let made = |path: &str, directory: bool| OutputFile {
+            path: path.into(),
+            location: format!("/out/{path}"),
+            directory,
+            size: None,
+            digest: None,
+        };
+        let outcome = Outcome {
+            files: vec![
+                made("out.bam", false),
+                made("out.bam.bai", false),
+                made("outdir", true),
+            ],
+            ..Outcome::default()
+        };
+        let mut file = json!({"class": "File", "location": "/out/out.bam", "basename": "out.bam"});
+        attach(&mut file, &union_type, &outcome, &defs).unwrap();
+        let attached = file["secondary_files"].as_array().unwrap();
+        assert_eq!(attached.len(), 1, "{attached:?}");
+        assert_eq!(attached[0]["basename"], "out.bam.bai");
+
+        let mut folder =
+            json!({"class": "Directory", "location": "/out/outdir", "basename": "outdir"});
+        attach(&mut folder, &union_type, &outcome, &defs).unwrap();
+        assert!(folder.get("secondary_files").is_none(), "{folder}");
     }
 }

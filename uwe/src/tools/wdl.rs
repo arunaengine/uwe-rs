@@ -83,11 +83,16 @@ fn definition(document: &wir::Document, name: &str, source: tool_definition::Sou
     }
     let outputs = (results.iter())
         .map(|port| {
+            let optional = port.r#type.is_optional(defs);
             let (kind, cardinality, formats) = file_port(&port.r#type, defs).unwrap_or((
                 PortKind::Value(value_type(&port.r#type, defs)),
                 Cardinality::One,
                 Vec::new(),
             ));
+            let schema = match kind {
+                PortKind::Value(_) => value_schema(&port.r#type, defs),
+                _ => Json::Null,
+            };
             OutputPort {
                 name: port.name.clone(),
                 title: None,
@@ -97,8 +102,8 @@ fn definition(document: &wir::Document, name: &str, source: tool_definition::Sou
                 format: OutputFormat::Terms(formats),
                 guarantees: Vec::new(),
                 created_when: None,
-                optional: false,
-                schema: Json::Null,
+                optional,
+                schema,
                 capture: None,
             }
         })
@@ -218,5 +223,41 @@ mod tests {
     fn finds_task_names() {
         let text = "version 1.1\ntask count_lines {\n  input { File f }\n}\n  task greet{\n}\n";
         assert_eq!(task_names(text), ["count_lines", "greet"]);
+    }
+
+    #[test]
+    fn preserves_output_schema() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("inspect.wdl");
+        std::fs::write(&file, "").unwrap();
+        let source = super::super::source(SourceKind::Wdl, &file).unwrap();
+        let document: wir::Document = serde_json::from_value(json!({
+            "wir_version": wir::VERSION,
+            "graphs": [{
+                "name": "main",
+                "outputs": [
+                    {"name": "maybe", "type": {"optional": {"file": {}}}},
+                    {"name": "lines", "type": {"array": {"items": "string"}}}
+                ]
+            }],
+            "entry": "main"
+        }))
+        .unwrap();
+        let extracted = definition(&document, "inspect", source);
+        let maybe = extracted
+            .outputs
+            .iter()
+            .find(|o| o.name == "maybe")
+            .unwrap();
+        let lines = extracted
+            .outputs
+            .iter()
+            .find(|o| o.name == "lines")
+            .unwrap();
+        assert!(maybe.optional);
+        assert_eq!(
+            lines.schema,
+            json!({"type": "array", "items": {"type": "string"}})
+        );
     }
 }

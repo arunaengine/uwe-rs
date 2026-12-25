@@ -1852,8 +1852,7 @@ pub fn contextlib() -> Vec<(&'static str, Value)> {
 
 pub fn fnmatch() -> Vec<(&'static str, Value)> {
     fn matches(name: &str, pattern: &str) -> Result<bool, Error> {
-        let regex = fancy_regex::Regex::new(&super::os::glob_regex(pattern))
-            .map_err(|error| Error::value_error(error.to_string()))?;
+        let regex = super::os::glob_matcher(pattern)?;
         Ok(regex.is_match(name).unwrap_or(false))
     }
     vec![

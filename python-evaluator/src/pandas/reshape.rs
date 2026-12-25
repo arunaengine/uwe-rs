@@ -246,11 +246,12 @@ pub fn fillna(
     Ok(data)
 }
 
-/// The rows that repeat an earlier row in the given columns.
+/// The rows that repeat another row in the given columns.
 fn repeated_rows(
     interpreter: &mut Interpreter,
     data: &FrameData,
     subset: Option<Value>,
+    keep: Option<&Value>,
 ) -> Result<Vec<Value>, Error> {
     let columns = match subset {
         Some(subset) if !subset.is_none() => column_positions(interpreter, data, &subset)?,
@@ -261,12 +262,16 @@ fn repeated_rows(
             Value::tuple(
                 columns
                     .iter()
-                    .map(|column| data.data[*column][row].clone())
+                    .map(|column| match &data.data[*column][row] {
+                        // Missing values are alike here, also `None` and NaN.
+                        value if is_missing(value) => Value::None,
+                        value => value.clone(),
+                    })
                     .collect(),
             )
         })
         .collect();
-    Ok(super::duplicated(&keys))
+    super::duplicated_with(&keys, keep)
 }
 
 pub fn drop_duplicates(
@@ -275,13 +280,17 @@ pub fn drop_duplicates(
     args: &mut Args,
 ) -> Result<FrameData, Error> {
     let subset = args.take(0, "subset");
-    args.take_keyword("keep");
-    args.take_keyword("ignore_index");
-    let repeated = repeated_rows(interpreter, &data, subset)?;
+    let keep_mode = args.take(1, "keep");
+    let ignore_index = flag(interpreter, args, "ignore_index", false)?;
+    let repeated = repeated_rows(interpreter, &data, subset, keep_mode.as_ref())?;
     let keep: Vec<usize> = (0..data.rows())
         .filter(|row| matches!(repeated[*row], Value::Bool(false)))
         .collect();
-    Ok(data.take_rows(&keep))
+    let result = data.take_rows(&keep);
+    if ignore_index {
+        *result.index.borrow_mut() = Labels::range(keep.len());
+    }
+    Ok(result)
 }
 
 pub fn duplicated(
@@ -290,7 +299,8 @@ pub fn duplicated(
     mut args: Args,
 ) -> Result<Value, Error> {
     let subset = args.take(0, "subset");
-    let repeated = repeated_rows(interpreter, &data, subset)?;
+    let keep_mode = args.take(1, "keep");
+    let repeated = repeated_rows(interpreter, &data, subset, keep_mode.as_ref())?;
     Ok(Series::value(repeated, data.index(), Value::None))
 }
 
@@ -486,4 +496,54 @@ pub fn wide_to_long(interpreter: &mut Interpreter, mut args: Args) -> Result<Val
         columns,
         Labels::from_levels(index_levels, names),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::{Interpreter, LocalHost};
+
+    #[test]
+    fn honors_duplicate_options() {
+        let host = Rc::new(LocalHost::new(std::env::temp_dir()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import pandas as pd\n\
+                 df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]}, index=[10, 20, 30])\n\
+                 last = df.drop_duplicates(subset='k', keep='last', ignore_index=True)\n\
+                 none = df.drop_duplicates(subset='k', keep=False)\n\
+                 print(last['v'].tolist(), last.index.tolist(), none['v'].tolist())\n\
+                 print(df.duplicated(subset='k', keep='last').tolist(), df['k'].duplicated(keep=False).tolist())\n",
+            )
+            .expect("evaluates");
+        assert_eq!(
+            *host.output.borrow(),
+            "[2, 3] [0, 1] [3]\n[True, False, False] [True, True, False]\n"
+        );
+    }
+
+    #[test]
+    fn deduplicates_missing_values() {
+        let host = Rc::new(LocalHost::new(std::env::temp_dir()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import pandas as pd\n\
+                 one = pd.DataFrame({'k': [1, None, None]})\n\
+                 print(one.drop_duplicates(subset='k', keep=False).index.tolist())\n\
+                 print(one.drop_duplicates(subset='k', keep='first').index.tolist())\n\
+                 two = pd.DataFrame({'a': [1, 1, 2], 'b': [None, None, 3.0]})\n\
+                 print(two.drop_duplicates(keep='first').index.tolist(), two.drop_duplicates(keep=False).index.tolist())\n\
+                 mixed = pd.DataFrame({'a': [1, 1], 'b': [None, float('nan')]})\n\
+                 print(mixed.drop_duplicates(keep='first').index.tolist())\n\
+                 held = pd.DataFrame({'k': [('S', None), ('S', float('nan'))]})\n\
+                 print(len(held.groupby('k', sort=False)))\n",
+            )
+            .expect("evaluates");
+        assert_eq!(*host.output.borrow(), "[0]\n[0, 1]\n[0, 2] [2]\n[0]\n2\n");
+    }
 }

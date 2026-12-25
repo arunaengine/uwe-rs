@@ -1620,3 +1620,94 @@ rule read:
     end(driver.as_mut(), &mut tasks, "read", "read");
     assert_eq!(steps(&tasks), ["make"]);
 }
+
+#[test]
+fn cleans_machine_retry() {
+    use std::io::Write;
+    use std::time::Duration;
+    use workflow_graph::ExecuteError;
+
+    struct FlakyHost {
+        store: PathBuf,
+        seen: u32,
+    }
+
+    impl Executor for FlakyHost {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let task = &attempt.task;
+            if task.step != "append" {
+                return Running::ended(Ok(Outcome {
+                    id: task.id,
+                    exit_code: 0,
+                    ..Outcome::default()
+                }));
+            }
+            self.seen += 1;
+            let work = PathBuf::from(task.workdir.clone().unwrap_or_default());
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(work.join("out.txt"))
+                .expect("opens output");
+            writeln!(out, "line").expect("writes output");
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(work.join("run.log"))
+                .expect("opens log");
+            writeln!(log, "log").expect("writes log");
+            if self.seen == 1 {
+                return Running::ended(Err(ExecuteError::Machine {
+                    task: task.name.clone(),
+                    message: "lost machine".into(),
+                }));
+            }
+            let mut files = Vec::new();
+            for output in &task.outputs {
+                let path = Path::new(output.trim_end_matches('/'));
+                let location = self.store.join(format!("{}-{}", task.id, files.len()));
+                std::fs::copy(path, &location).expect("copies output");
+                files.push(OutputFile {
+                    path: output.clone(),
+                    location: location.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                });
+            }
+            Running::ended(Ok(Outcome {
+                id: task.id,
+                exit_code: 0,
+                files,
+                ..Outcome::default()
+            }))
+        }
+    }
+
+    let snakefile = r#"
+rule all:
+    input: "out.txt"
+rule append:
+    output: "out.txt"
+    log: "run.log"
+    shell: "echo line >> {output}"
+"#;
+    let folder = folder();
+    let work = folder.path().join("work");
+    let store = folder.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let mut driver = shared_driver(folder.path(), snakefile);
+    let mut host = FlakyHost { store, seen: 0 };
+    Engine::new(&mut host)
+        .retry_delay(Duration::ZERO)
+        .run("Snakefile", driver.as_mut())
+        .into_result()
+        .expect("retries and succeeds");
+    assert_eq!(host.seen, 2);
+    assert_eq!(
+        std::fs::read_to_string(work.join("out.txt")).unwrap(),
+        "line\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("run.log")).unwrap(),
+        "log\n"
+    );
+}

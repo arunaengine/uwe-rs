@@ -277,6 +277,10 @@ impl TaskAdapter for Jobs {
         self.driver.take_acceptance(task, attempt)
     }
 
+    fn prepare_retry(&mut self, task: TaskId) -> Result<(), DriverError> {
+        self.driver.prepare_retry(task)
+    }
+
     /// The files to deliver; a simulated run delivers none, and so acknowledges none.
     fn deliveries(&mut self) -> Vec<Delivery> {
         let deliveries = self.driver.deliveries();

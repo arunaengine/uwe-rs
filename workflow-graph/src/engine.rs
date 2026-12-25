@@ -341,6 +341,7 @@ impl<'a> Engine<'a> {
                     .is_some_and(|(&(time, _), _)| time <= Instant::now())
             {
                 let (_, task) = retries.pop_first().unwrap();
+                driver.prepare_retry(task.id)?;
                 self.start(task, driver, pending, attempts)?;
             }
             while !draining

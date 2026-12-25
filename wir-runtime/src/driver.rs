@@ -1721,6 +1721,14 @@ impl Driver for WirDriver {
         }
     }
 
+    fn prepare_retry(&mut self, task: TaskId) -> Result<(), DriverError> {
+        self.dialects.prepare_retry(task)?;
+        if let Ok(index) = self.owner(task) {
+            self.children[index].1.prepare_retry(task)?;
+        }
+        Ok(())
+    }
+
     fn take_acceptance(&mut self, task: TaskId, attempt: u32) -> bool {
         let accepted = if self.tasks.contains_key(&task) {
             self.accepted.remove(&(task, attempt))

@@ -91,6 +91,11 @@ pub trait Driver {
     /// executor gives at once does not start the task, and a cancelled attempt never starts.
     fn started(&mut self, _task: TaskId, _attempt: u32) {}
 
+    /// Prepares a task before the engine starts it again after a machine or memory failure.
+    fn prepare_retry(&mut self, _task: TaskId) -> Result<(), DriverError> {
+        Ok(())
+    }
+
     /// The next time the state machine needs to advance without a task outcome.
     fn wake_at(&self) -> Option<std::time::Instant> {
         None

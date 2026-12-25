@@ -1897,6 +1897,24 @@ impl Session {
         }
     }
 
+    /// Cleans the shared folder of a task before a machine retry starts it again.
+    fn prepare_retry(&mut self, id: TaskId) -> Result<(), DriverError> {
+        let Some(planner) = self.planner.as_ref().filter(|_| self.shared) else {
+            return Ok(());
+        };
+        let jobs: Vec<usize> = match self.groups.get(&id) {
+            Some(members) => members.iter().map(|(job, _)| *job).collect(),
+            None => self.jobs_of_tasks.get(&id).copied().into_iter().collect(),
+        };
+        for job in jobs {
+            let entry = &planner.jobs[job];
+            let shadow = planner.rules[entry.rule].shadow.as_deref();
+            crate::shared::reset(&self.workdir, entry, shadow, self.placed.get(&id))
+                .map_err(|error| DriverError::new(format!("cannot reset retry: {error}")))?;
+        }
+        Ok(())
+    }
+
     /// Removes the outputs of failed jobs in the shared directory, as Snakemake does since
     /// they might be corrupted.
     fn remove_failed(&self, jobs: &[usize]) -> Result<(), DriverError> {
@@ -3122,6 +3140,10 @@ impl Driver for SnakemakeDriver {
         self.ask(Request::Complete(Box::new(outcome)))
     }
 
+    fn prepare_retry(&mut self, task: TaskId) -> Result<(), DriverError> {
+        self.ask(Request::PrepareRetry(task)).map(|_| ())
+    }
+
     fn take_acceptance(&mut self, task: TaskId, attempt: u32) -> bool {
         let mut acceptance = self
             .acceptance
@@ -3512,6 +3534,7 @@ pub fn spawn_driver(
                     }
                     Request::Start => session.start(),
                     Request::Complete(outcome) => session.complete(*outcome),
+                    Request::PrepareRetry(task) => session.prepare_retry(task).map(|()| Vec::new()),
                     request @ (Request::Jobs(_)
                     | Request::Prepare(_)
                     | Request::Take(_)

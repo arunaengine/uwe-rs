@@ -89,6 +89,34 @@ pub fn prepare(
     Ok(())
 }
 
+/// Cleans the outputs, logs and shadow folders of a job before a machine retry starts again.
+pub fn reset(
+    workdir: &Path,
+    job: &Job,
+    shadow: Option<&str>,
+    placed: Option<&Placed>,
+) -> std::io::Result<()> {
+    restore_updates(workdir, job)?;
+    remove_outputs(workdir, job, true)?;
+    back_up(workdir, job)?;
+    let logs = texts(&job.log.values);
+    let benchmark = job.benchmark.as_ref().and_then(Value::as_str);
+    let mut files = texts(&job.output.values);
+    files.extend(logs.iter().cloned().chain(benchmark.map(str::to_owned)));
+    for file in files {
+        if let Some(parent) = workdir.join(file).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if let (Some(mode), Some(placed)) = (shadow, placed) {
+        for entry in &placed.shadows {
+            remove(&entry.folder)?;
+            populate(workdir, &entry.folder, mode, job)?;
+        }
+    }
+    Ok(())
+}
+
 /// Makes a task run in the working directory itself: it sees the directory in place, gets
 /// only the inputs from elsewhere, and collects its outputs where the job writes them.
 pub fn place(

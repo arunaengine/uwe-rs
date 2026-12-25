@@ -223,6 +223,38 @@ fn builds_task_graph() {
     assert!(document.is_file());
 }
 
+/// Nextflow refuses files of one name in one task, as one would replace the other.
+#[test]
+fn refuses_name_collisions() {
+    let run = |files: &str, simulated: bool| {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let script = format!(
+            "process P {{\n    input:\n    path reads\n    script:\n    'true'\n}}\n\
+             workflow {{\n    P([{files}])\n}}\n"
+        );
+        std::fs::write(directory.path().join("main.nf"), script).expect("writes the script");
+        let launch = Launch {
+            target: directory.path().to_owned(),
+            simulated,
+            ..Launch::default()
+        };
+        let mut driver = nextflow_runtime::driver(&launch).expect("a driver");
+        let mut executor = Simulator::new(directory.path().join("simulator"));
+        let result = execute("main.nf", driver.as_mut(), &mut executor).into_result();
+        result.map(drop).map_err(|error| error.to_string())
+    };
+    let versions = "file('https://host/a.txt?version=1'), file('https://host/a.txt?version=2')";
+    for files in ["file('/one/a.txt'), file('/two/a.txt')", versions] {
+        let error = run(files, false).expect_err("one replaces the other");
+        assert!(
+            error.contains("Process `P` input file name collision") && error.contains("a.txt"),
+            "{error}"
+        );
+        assert_eq!(run(files, true), Ok(()), "made-up files may share names");
+    }
+    assert_eq!(run("file('/one/a.txt'), file('/one/a.txt')", false), Ok(()));
+}
+
 #[cfg(unix)]
 #[test]
 fn bin_helpers_run() {

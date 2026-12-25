@@ -345,3 +345,88 @@ fn keeps_project_config() {
     assert_eq!(kept, config);
     assert!(execution.error.is_none(), "{:?}", execution.error);
 }
+
+#[test]
+fn hides_credentials() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let folder = directory.path();
+    common::copy(
+        &common::fixtures("nf_prov"),
+        folder,
+        &["main.nf", "input.txt"],
+    );
+    std::fs::write(folder.join("id.pem"), "made-up-key").expect("writes");
+    let results = folder.join("results");
+    let config = format!(
+        "plugins {{ id 'nf-prov@1.8.0' }}\n\
+         params.input = '{}'\nparams.greeting = 'hello'\nparams.count = 2\n\
+         params.api_token = 'made-up-one'\naws.secretKey = 'made-up-two'\n\
+         params.private_key = 'id.pem'\nservice.api_keys.first = 'made-up-four'\n\
+         params.reads = 'https://host/a.fq?X-Amz-Security-Token=made-up-five'\n\
+         sql.db.default.url = 'jdbc:postgresql://db/app?password=made-up-three'\n\
+         prov.formats.wrroc.file = '{1}/ro-crate-metadata.json'\n\
+         prov.formats.bco.file = '{1}/bco.json'\n",
+        folder.join("input.txt").display(),
+        results.display(),
+    );
+    std::fs::write(folder.join("nextflow.config"), &config).expect("writes");
+    let (execution, _) = common::run(folder, "sad_marconi");
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    for name in ["nextflow.config", "ro-crate-metadata.json", "bco.json"] {
+        let text = std::fs::read_to_string(results.join(name)).expect(name);
+        assert!(!text.contains("made-up"), "{name}: {text}");
+        assert!(text.contains("hello"), "{name}: {text}");
+    }
+    let copies = std::fs::read_dir(&results).expect("the crate").flatten();
+    for copy in copies.flat_map(|entry| std::fs::read_dir(entry.path()).into_iter().flatten()) {
+        let text = std::fs::read_to_string(copy.expect("a file").path()).unwrap_or_default();
+        assert!(!text.contains("made-up"), "{text}");
+    }
+}
+
+/// The loaded config and a file that a credential param names stay out of the crate, also inside
+/// a staged folder, and the crate names no file that it does not hold.
+#[test]
+fn copies_no_keys() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let folder = directory.path();
+    let data = folder.join("data");
+    std::fs::create_dir(&data).expect("makes the folder");
+    std::fs::write(data.join("a.txt"), "hello").expect("writes");
+    std::fs::write(data.join("id.pem"), "made-up-one").expect("writes");
+    std::fs::write(folder.join("own.pem"), "made-up-two").expect("writes");
+    let script = "process LIST {\n input:\n path data\n path key\n output:\n path 'n.txt'\n \
+                  script:\n 'ls > n.txt'\n}\n\
+                  workflow { LIST(file(\"${projectDir}/data\"), file(params.own_key)) }\n";
+    std::fs::write(folder.join("main.nf"), script).expect("writes");
+    let schema = r#"{"properties": {"own_key": {"type": "string", "format": "file-path"}}}"#;
+    std::fs::write(folder.join("nextflow_schema.json"), schema).expect("writes");
+    let results = folder.join("results");
+    let launch = std::env::current_dir().expect("the launch folder");
+    let config = format!(
+        "plugins {{ id 'nf-prov@1.8.0' }}\naws.secretKey = 'made-up-three'\n\
+         params.own_key = '{}{}'\nparams.login.private_key = 'file://{}'\n\
+         prov.formats.wrroc.file = '{}/ro-crate-metadata.json'\n",
+        "../".repeat(launch.components().count()),
+        folder.join("own.pem").display(),
+        data.join("id.pem").display(),
+        results.display(),
+    );
+    std::fs::write(data.join("site.config"), &config).expect("writes");
+    std::os::unix::fs::symlink("data/site.config", folder.join("nextflow.config")).expect("links");
+    let (execution, _) = common::run(folder, "sad_marconi");
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    assert!(results.join("data/a.txt").is_file());
+    assert!(!results.join("data/id.pem").exists());
+    assert!(!results.join("data/site.config").exists());
+    let text = std::fs::read_to_string(results.join("ro-crate-metadata.json")).expect("the crate");
+    let metadata: Value = serde_json::from_str(&text).expect("JSON");
+    for entity in metadata["@graph"].as_array().expect("entities") {
+        let id = entity["@id"].as_str().unwrap_or_default();
+        let file = entity["@type"] == "File" && !id.contains(':') && !id.starts_with('#');
+        assert!(
+            !file || results.join(id).is_file(),
+            "{id} is not in the crate"
+        );
+    }
+}

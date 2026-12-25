@@ -56,7 +56,9 @@ impl Builder<'_> {
                 ),
             ]));
             let globbed = path.is_some_and(nextflow_evaluator::interpreter::glob::is_glob);
-            let file = path.filter(|_| matches!(kind, Some("File" | "Dataset")) && !globbed);
+            let file = path.filter(|path| {
+                matches!(kind, Some("File" | "Dataset")) && !globbed && !self.private(path)
+            });
             if let Some(path) = file {
                 let local = path.starts_with('/');
                 if local && Path::new(path).is_file() {
@@ -123,7 +125,7 @@ impl Builder<'_> {
             let id = match self.ids.get(path) {
                 Some(id) => id.clone(),
                 None => match path.strip_prefix(&project) {
-                    Some(relative) if start.repository.is_none() => {
+                    Some(relative) if start.repository.is_none() && !self.private(path) => {
                         if self.copy(Path::new(path), relative).is_err() {
                             tracing::debug!(path, "an input was not copied into the crate");
                         }

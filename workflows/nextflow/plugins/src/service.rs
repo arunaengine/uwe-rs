@@ -125,24 +125,41 @@ pub(crate) fn secret(name: &str) -> bool {
     words.iter().any(|word| name.contains(word))
 }
 
-/// A config as JSON with the values of credential settings replaced by `[secret]`.
+/// A config as JSON with the values of credential settings replaced by `[secret]`, also those
+/// of a scope like `api_keys`.
 pub(crate) fn redacted(config: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value as Json;
     match config {
         Json::Object(map) => Json::Object(
             (map.iter())
                 .map(|(key, value)| match value {
-                    Json::Object(_) => (key.clone(), redacted(value)),
-                    _ if secret(key) => (key.clone(), Json::String("[secret]".into())),
-                    _ => (key.clone(), redacted(value)),
+                    _ if !secret(key) => (key.clone(), redacted(value)),
+                    Json::Object(scope) => {
+                        let hidden = scope.keys().map(|name| (name.clone(), "[secret]".into()));
+                        (key.clone(), Json::Object(hidden.collect()))
+                    }
+                    _ => (key.clone(), Json::String("[secret]".into())),
                 })
                 .collect(),
         ),
         Json::Array(items) => Json::Array(items.iter().map(redacted).collect()),
-        Json::String(text) if leaks(text) => {
-            Json::String(safe_url(text.split(';').next().unwrap_or_default()))
-        }
+        Json::String(text) if leaks(text) => Json::String(harmless(text)),
         other => other.clone(),
+    }
+}
+
+/// An address without the credentials that [`leaks`] finds. The rest of its query stays, so
+/// that different files keep different addresses.
+pub(crate) fn harmless(url: &str) -> String {
+    let (address, query) = match url.split_once('?') {
+        Some(parts) if !url.contains(';') => parts,
+        _ => return safe_url(url.split(';').next().unwrap_or_default()),
+    };
+    let query = query.split('#').next().unwrap_or_default();
+    let pairs: Vec<&str> = query.split('&').filter(|pair| !credential(pair)).collect();
+    match pairs.is_empty() {
+        true => safe_url(address),
+        false => format!("{}?{}", safe_url(address), pairs.join("&")),
     }
 }
 
@@ -154,14 +171,17 @@ fn leaks(url: &str) -> bool {
     };
     let authority = rest.split(['/', '?', '#', ';']).next().unwrap_or_default();
     let query = rest.split_once('?').map_or("", |(_, query)| query);
-    let named = |pair: &str| {
-        let name = pair.split('=').next().unwrap_or_default();
-        secret(name) || name.eq_ignore_ascii_case("pwd")
-    };
     let properties = rest.split(';').skip(1);
     authority.contains('@')
-        || query.split(['&', ';']).any(named)
-        || properties.into_iter().any(named)
+        || query.split(['&', ';']).any(credential)
+        || properties.into_iter().any(credential)
+}
+
+/// Whether a `name=value` pair of an address holds a credential, like the signature `sig` of
+/// an address of Azure.
+pub(crate) fn credential(pair: &str) -> bool {
+    let name = pair.split('=').next().unwrap_or_default().to_lowercase();
+    secret(&name) || name.contains("signature") || ["pwd", "sig", "code"].contains(&name.as_str())
 }
 
 /// Whether two addresses share scheme, host and port.
@@ -192,6 +212,8 @@ mod tests {
             "sql": {"db": {"default": {"url": "jdbc:postgresql://db/app?password=secret"}}},
             "work": ["s3://user:pw@bucket/run", "https://example.org/a?page=2"],
             "bricks": "jdbc:databricks://host/default;AuthMech=3;PWD=token",
+            "store": "https://lab.blob.core.windows.net/data?sv=2024-11-04&sig=made-up",
+            "signed": "https://host/a?id=1&X-Amz-Credential=me&X-Amz-Signature=made-up",
         });
         let hidden = redacted(&config);
         assert_eq!(
@@ -201,6 +223,9 @@ mod tests {
         assert_eq!(hidden["work"][0], "s3://bucket/run");
         assert_eq!(hidden["work"][1], "https://example.org/a?page=2");
         assert_eq!(hidden["bricks"], "jdbc:databricks://host/default");
+        let store = "https://lab.blob.core.windows.net/data?sv=2024-11-04";
+        assert_eq!(hidden["store"], store);
+        assert_eq!(hidden["signed"], "https://host/a?id=1");
     }
 
     #[test]

@@ -96,12 +96,18 @@ pub fn reset(
     shadow: Option<&str>,
     placed: Option<&Placed>,
 ) -> std::io::Result<()> {
-    restore_updates(workdir, job)?;
+    // The backups stay until the job ends, as a failure here also gives the outputs back.
+    for output in updated(job) {
+        if std::fs::symlink_metadata(backup_path(workdir, output)).is_err() {
+            remove(&workdir.join(output.trim_end_matches('/')))?;
+        }
+    }
     remove_outputs(workdir, job, true)?;
     back_up(workdir, job)?;
     let logs = texts(&job.log.values);
     let benchmark = job.benchmark.as_ref().and_then(Value::as_str);
-    let mut files = texts(&job.output.values);
+    let outputs = texts(&job.output.values);
+    let mut files = outputs.clone();
     files.extend(logs.iter().cloned().chain(benchmark.map(str::to_owned)));
     for file in files {
         if let Some(parent) = workdir.join(file).parent() {
@@ -109,8 +115,11 @@ pub fn reset(
         }
     }
     if let (Some(mode), Some(placed)) = (shadow, placed) {
-        for entry in &placed.shadows {
+        // The jobs of a group have one shadow folder each.
+        let own = |entry: &&Shadow| (&entry.outputs, &entry.logs) == (&outputs, &logs);
+        for entry in placed.shadows.iter().filter(own) {
             remove(&entry.folder)?;
+            std::fs::create_dir_all(&entry.folder)?;
             populate(workdir, &entry.folder, mode, job)?;
         }
     }

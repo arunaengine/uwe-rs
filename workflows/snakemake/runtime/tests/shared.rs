@@ -1651,6 +1651,86 @@ fn stops_unmade_checkpoint() {
     assert!(message.ends_with("\nchoice.txt"), "{message}");
 }
 
+/// A machine retry that cannot clean the folder leaves the file from before the job, which the
+/// failed run then gives back.
+#[test]
+fn keeps_retry_backup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let snakefile = "rule add:\n    input: 'in.txt'\n    output: update('acc.txt'), directory('made')\n    shell: 'unused'\n";
+    let folder = folder();
+    let work = folder.path().join("work");
+    aged(&work, "acc.txt", "first\n", 1);
+    std::fs::write(work.join("in.txt"), "new").unwrap();
+    let mut driver = shared_driver(folder.path(), snakefile);
+    let tasks = driver.start().unwrap();
+    std::fs::write(work.join("acc.txt"), "half").unwrap();
+    std::fs::create_dir_all(work.join("made")).unwrap();
+    std::fs::write(work.join("made/x.txt"), "part").unwrap();
+    let access = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(work.join("made"), access(0o555)).unwrap();
+    let ready = driver.prepare_retry(tasks[0].id);
+    std::fs::set_permissions(work.join("made"), access(0o755)).unwrap();
+    // The administrator of a machine may delete the file nevertheless.
+    assert!(ready.is_err() || !work.join("made").exists());
+    let _ = driver.failed(&workflow_graph::ExecuteError::Cancelled);
+    drop(driver);
+    let text = std::fs::read_to_string(work.join("acc.txt")).unwrap();
+    assert_eq!(text, "first\n");
+}
+
+/// A machine retry fills the shadow folder of each job again, from the inputs of that job.
+#[test]
+fn refills_retry_shadows() {
+    for (mode, group) in [
+        ("minimal", ""),
+        ("copy-minimal", ""),
+        ("shallow", ""),
+        ("full", ""),
+        ("minimal", "    group: 'work'\n"),
+    ] {
+        let snakefile = format!(
+            r#"
+rule all:
+    input: "two.txt"
+rule one:
+    input: "in.txt"
+    output: "one.txt"
+    shadow: "{mode}"
+{group}    shell: "unused"
+rule two:
+    input: "one.txt", "raw.txt"
+    output: "two.txt"
+    shadow: "{mode}"
+{group}    shell: "unused"
+"#
+        );
+        let folder = folder();
+        let work = folder.path().join("work");
+        aged(&work, "in.txt", "in", 1);
+        aged(&work, "raw.txt", "raw", 1);
+        let shadows = || {
+            let names = |folder: &Path| -> std::collections::BTreeSet<PathBuf> {
+                (std::fs::read_dir(folder)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()))
+                .collect()
+            };
+            let folders = names(&work.join(".snakemake/shadow"));
+            (folders.iter().map(|folder| names(folder))).collect::<Vec<_>>()
+        };
+        let mut driver = shared_driver(folder.path(), &snakefile);
+        let tasks = driver.start().unwrap();
+        assert_eq!(tasks.len(), 1, "{mode}");
+        let before = shadows();
+        assert_eq!(before.len(), if group.is_empty() { 1 } else { 2 }, "{mode}");
+        let first = before[0].iter().next().and_then(|path| path.parent());
+        std::fs::write(first.unwrap().join("part.txt"), "part").unwrap();
+        driver.prepare_retry(tasks[0].id).unwrap();
+        assert_eq!(shadows(), before, "{mode}, {group}");
+    }
+}
+
 /// A checkpoint ends while one reader of an up to date file runs and another one waits: the
 /// new plan has the job of that file once, and a temporary file stays for the second reader.
 #[test]

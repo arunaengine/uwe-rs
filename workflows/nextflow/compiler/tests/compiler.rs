@@ -553,3 +553,13 @@ fn keeps_unbridged_params() {
         "a duration and a memory keep their config defaults"
     );
 }
+
+#[test]
+fn verifies_shared_topics() {
+    let script = "process A {\n    output:\n    val 'a', topic: names\n    script:\n    'true'\n}\n\n\
+                  workflow SUB {\n    main:\n    A()\n    channel.topic('names').view()\n}\n\n\
+                  workflow {\n    SUB()\n    channel.topic('names').view()\n}\n";
+    let compiled = compile(script);
+    let verified = wir::verify(&compiled.document);
+    assert!(verified.is_ok(), "{verified:?}");
+}

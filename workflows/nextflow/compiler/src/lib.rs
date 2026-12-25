@@ -176,6 +176,17 @@ pub fn compile_network(network: &Network, context: &Context) -> Result<Compilati
         Ok((graphs, captured)) => {
             let hooks = hooks(network, &mut sources, &captured);
             let document = document(&sources, graphs, hooks)?;
+            if let Err(problems) = wir::verify(&document)
+                && let Some(cycle) = problems
+                    .iter()
+                    .find(|error| matches!(error.problem, wir::Problem::Cycle(_)))
+            {
+                let kept = Kept {
+                    path: cycle.at.clone(),
+                    reason: "workflow calls and topics form a cycle".into(),
+                };
+                return native(network, context, &mut sources, vec![kept]);
+            }
             let text = serde_json::to_value(&document).map_err(|error| error.to_string())?;
             if nextflow_runtime::export::read(&text) {
                 let kept = Kept {

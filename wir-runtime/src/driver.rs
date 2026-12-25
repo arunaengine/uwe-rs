@@ -1031,15 +1031,28 @@ impl WirDriver {
                 }
                 cwl::block(&launch, &self.settings.cwl)?
             }
-            // A Nextflow block runs as if launched in its output folder, and keeps its own
-            // files in a scratch folder of its own, which its driver removes.
+            // A Nextflow block runs as if launched in its output folder; a whole pipeline
+            // that stayed native keeps the launch folder and output folder of the run.
             Dialect::Nextflow => {
-                (launch.output_dir, launch.scratch) = (None, folder);
-                let mut driver = nextflow::block(&launch, &output, &self.settings.nextflow)?;
+                let node = self.progress.node(at);
+                let entry =
+                    (self.document.graphs.iter()).find(|graph| graph.name == self.document.entry);
+                let whole = node.parent.is_none()
+                    && node.op.origin.is_some()
+                    && entry.is_some_and(|graph| graph.ops.len() == 1);
+                let (launched, out) = match whole {
+                    true => (
+                        self.settings.nextflow.launch_folder()?,
+                        self.launch.output_dir.clone(),
+                    ),
+                    false => (output, None),
+                };
+                (launch.output_dir, launch.scratch) = (out, folder);
+                let mut driver = nextflow::block(&launch, &launched, &self.settings.nextflow)?;
                 if held {
                     driver.use_inputs(values)?;
                 }
-                self.launched.insert(at, (output, bound));
+                self.launched.insert(at, (launched, bound));
                 driver
             }
             // A Snakefile block starts in its output folder, a project folder in itself.

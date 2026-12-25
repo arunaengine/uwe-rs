@@ -303,3 +303,95 @@ fn checks_block_outputs() {
         assert!(error.to_string().contains(wanted), "{error}");
     }
 }
+
+#[test]
+fn finds_launch_inputs() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("project");
+    let started = root.join("launch");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&started).unwrap();
+    std::fs::write(started.join("input.txt"), "from-launch\n").unwrap();
+    std::fs::write(started.join("old.txt"), "stale\n").unwrap();
+    let script = project.join("main.nf");
+    std::fs::write(
+        &script,
+        r#"
+process ECHO {
+    input:
+    path f
+    output:
+    path 'out.txt'
+    script:
+    "cat $f > out.txt"
+}
+workflow {
+    file("${launchDir}/old.txt").delete()
+    ECHO(file('input.txt'))
+}
+"#,
+    )
+    .unwrap();
+    let doc = json!({
+        "wir_version": "0.1",
+        "sources": [{"id": "main", "language": "nextflow", "location": script}],
+        "graphs": [{
+            "name": "main",
+            "inputs": [],
+            "outputs": [],
+            "ops": [{
+                "path": "pipeline",
+                "kind": {"native": {"source": "main", "language": "nextflow"}},
+                "inputs": [],
+                "outputs": [],
+                "origin": {"source": "main"}
+            }],
+            "edges": []
+        }],
+        "entry": "main"
+    });
+    let target = root.join("compiled.wir.json");
+    std::fs::write(&target, doc.to_string()).unwrap();
+    let wir = Launch {
+        target,
+        scratch: root.join("scratch"),
+        output_dir: Some(root.join("out")),
+        simulated: true,
+        ..Launch::default()
+    };
+    let nextflow = wir_runtime::nextflow::Options::new(|_, at| Host {
+        host: Box::new(Quiet(at.to_string_lossy().into_owned())),
+        ..Host::default()
+    })
+    .with_launch(Some(started.clone()));
+    let mut driver = WirDriver::new(
+        &wir,
+        Settings {
+            print: false,
+            nextflow,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let mut simulator = Simulator::new(root.join("sim"));
+    let graph = execute("main", &mut driver, &mut simulator)
+        .into_result()
+        .expect("runs native nextflow in launch folder");
+    assert_eq!(graph.nodes.len(), 1);
+    let staged = graph.nodes[0]
+        .task
+        .inputs
+        .iter()
+        .find(|input| input.path == "input.txt")
+        .expect("stages input.txt");
+    assert_eq!(
+        Path::new(&staged.source),
+        started.join("input.txt"),
+        "reads input from launch folder"
+    );
+    assert!(
+        !started.join("old.txt").exists(),
+        "deletes old.txt in launch folder"
+    );
+}

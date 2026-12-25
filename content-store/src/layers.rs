@@ -456,7 +456,6 @@ async fn verify_directory(root: &Path, tree: &Tree, contents: bool) -> Result<()
             }
         }
     }
-    let canonical = std::fs::canonicalize(root).map_err(at(root))?;
     for entry in &tree.entries {
         let path = root.join(entry.path());
         let metadata = std::fs::symlink_metadata(&path).map_err(at(&path))?;
@@ -495,9 +494,7 @@ async fn verify_directory(root: &Path, tree: &Tree, contents: bool) -> Result<()
             TreeEntry::Symlink { target, .. } => {
                 metadata.is_symlink()
                     && std::fs::read_link(&path).map_err(at(&path))? == Path::new(target)
-                    && std::fs::canonicalize(&path)
-                        .map_err(at(&path))?
-                        .starts_with(&canonical)
+                    && symlink_stays_inside(root, Path::new(entry.path()))
             }
         };
         if !valid {
@@ -508,6 +505,47 @@ async fn verify_directory(root: &Path, tree: &Tree, contents: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Whether `relative` stays below `root` when its symlinks are followed, counting missing
+/// targets by name and rejecting loops or escapes.
+fn symlink_stays_inside(root: &Path, relative: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<PathBuf> {
+        path.components()
+            .rev()
+            .map(|part| PathBuf::from(part.as_os_str()))
+            .collect()
+    };
+    let mut pending = parts(relative);
+    let (mut current, mut hops) = (PathBuf::new(), 0);
+    while let Some(part) = pending.pop() {
+        match part.components().next() {
+            Some(Component::Normal(name)) => {
+                let next = current.join(name);
+                let place = root.join(&next);
+                if !std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_symlink()) {
+                    current = next;
+                    continue;
+                }
+                hops += 1;
+                let Ok(target) = std::fs::read_link(&place) else {
+                    return false;
+                };
+                if hops > 40 {
+                    return false;
+                }
+                pending.extend(parts(&target));
+            }
+            Some(Component::ParentDir) => {
+                if !current.pop() {
+                    return false;
+                }
+            }
+            Some(Component::CurDir) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Copies the files of a folder of this machine into another, where they are not yet.
@@ -611,5 +649,34 @@ mod tests {
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
         });
+    }
+
+    #[tokio::test]
+    async fn hydrates_dangling_symlink() {
+        let shared_dir = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let shared = crate::Store::local(shared_dir.path()).unwrap();
+        let local = crate::Store::local(local_dir.path()).unwrap();
+        let layered = crate::Store::layered(local, shared.clone()).unwrap();
+        let tree = Tree {
+            entries: vec![TreeEntry::Symlink {
+                path: "sub/link".into(),
+                target: "../missing".into(),
+            }],
+        };
+        let digest = shared.put_tree(&tree).await.unwrap();
+        shared
+            .put_directory("outputs/run/dir", &digest)
+            .await
+            .unwrap();
+        let root = layered
+            .local_file("outputs/run/dir")
+            .await
+            .expect("hydrates directory with dangling relative symlink")
+            .expect("a local directory");
+        assert_eq!(
+            std::fs::read_link(root.join("sub/link")).unwrap(),
+            Path::new("../missing")
+        );
     }
 }

@@ -11,7 +11,7 @@ use tracing::instrument::WithSubscriber;
 
 use crate::credentials::Credential;
 
-use crate::engine::ContainerEngine;
+use crate::engine::{ContainerEngine, EngineKind};
 use crate::job::ExecutorError;
 
 /// The engine operation that creates a locally available image from an archive.
@@ -362,7 +362,18 @@ async fn pull(
     platform: Option<&str>,
 ) -> Result<(), ExecutorError> {
     let parsed = crate::registry::Reference::parse(reference);
+    // Podman may be set up to take a short name from another registry than Docker Hub, which
+    // must not get the login of Docker Hub.
+    let host = parsed.name.split('/').next().unwrap_or_default();
+    let short = parsed.registry == "registry-1.docker.io" && !host.ends_with("docker.io");
     let (found, lookup_error) = match crate::credentials::lookup(&parsed.registry) {
+        Ok(found) if short && found.credential.is_some() && engine.kind == EngineKind::Podman => {
+            let problem = "uwe sends the login of Docker Hub only for a name with `docker.io/`";
+            (
+                crate::credentials::Found::default(),
+                Some(problem.to_owned()),
+            )
+        }
         Ok(found) => (found, None),
         Err(error) => (crate::credentials::Found::default(), Some(error)),
     };
@@ -693,81 +704,49 @@ mod tests {
         assert_eq!(pinned("built", &[]), None);
     }
 
+    /// The login goes along with a pull, but not with a short name that Podman may look up at
+    /// another registry than Docker Hub.
     #[tokio::test]
     async fn pulls_with_credentials() {
-        use std::io::{BufRead, BufReader, Write};
-        let folder = tempfile::tempdir().unwrap();
-        let socket = folder.path().join("engine.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                reader.read_line(&mut first).unwrap();
-                let path = first
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mut auth = None;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("x-registry-auth")
-                    {
-                        auth = Some(value.trim().to_owned());
-                    }
-                }
-                let body = if path.contains("/images/create?") {
-                    "{\"status\":\"pulled\"}\n"
-                } else {
-                    "{}"
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-                if path.contains("/images/create?") {
-                    return auth;
-                }
-            }
-            None
-        });
+        let podman = "{\"Components\":[{\"Name\":\"Podman Engine\",\"Version\":\"5\"}]}";
         let config = config_file::ConfigFile::parse(
-            "[registry.\"private.example.org\"]\ntoken = \"configured\"\n",
+            "[registry.\"private.example.org\"]\ntoken = \"configured\"\n\
+             [registry.\"registry-1.docker.io\"]\ntoken = \"configured\"\n",
             std::path::Path::new("config.toml"),
         )
         .unwrap();
-        let registry = crate::credentials::Registry::from_config(&config)
-            .unwrap()
-            .without_files();
-        let engine = ContainerEngine::connect(socket.to_str().unwrap())
-            .await
-            .unwrap();
-        registry
-            .scope(pull(&engine, "private.example.org/team/tool:1", None))
-            .await
-            .unwrap();
-        let encoded = server
-            .join()
-            .unwrap()
-            .expect("pull sends X-Registry-Auth header");
-        let decoded = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, &encoded)
-            .or_else(|_| base64::Engine::decode(&base64::prelude::BASE64_URL_SAFE, &encoded))
-            .unwrap();
-        let text = String::from_utf8(decoded).unwrap();
-        assert!(text.contains("\"registrytoken\":\"configured\""), "{text}");
+        for (version, image, sent) in [
+            ("{}", "private.example.org/team/tool:1", true),
+            ("{}", "team/tool:1", true),
+            (podman, "docker.io/team/tool:1", true),
+            (podman, "team/tool:1", false),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = folder.path().join("engine.sock");
+            let server = mock_pull(&socket, version, "{\"status\":\"pulled\"}\n");
+            let registry = crate::credentials::Registry::from_config(&config)
+                .unwrap()
+                .without_files();
+            let engine = ContainerEngine::connect(socket.to_str().unwrap())
+                .await
+                .unwrap();
+            let pulled = registry.scope(pull(&engine, image, None)).await;
+            pulled.unwrap();
+            let text = server.join().unwrap().map(|encoded| {
+                let decoded = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, &encoded)
+                    .or_else(|_| {
+                        base64::Engine::decode(&base64::prelude::BASE64_URL_SAFE, &encoded)
+                    });
+                String::from_utf8(decoded.unwrap()).unwrap()
+            });
+            let login = text.is_some_and(|text| text.contains("\"configured\""));
+            assert_eq!(login, sent, "{image}");
+        }
     }
 
     fn mock_pull(
         socket: &std::path::Path,
+        version: &'static str,
         reply: &'static str,
     ) -> std::thread::JoinHandle<Option<String>> {
         use std::io::{BufRead, BufReader, Write};
@@ -798,6 +777,8 @@ mod tests {
                 }
                 let body = if path.contains("/images/create?") {
                     reply
+                } else if path.ends_with("/version") {
+                    version
                 } else {
                     "{}"
                 };
@@ -846,7 +827,7 @@ mod tests {
         }
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("engine.sock");
-        let server = mock_pull(&socket, "{\"status\":\"pulled\"}\n");
+        let server = mock_pull(&socket, "{}", "{\"status\":\"pulled\"}\n");
         let engine = ContainerEngine::connect(socket.to_str().unwrap())
             .await
             .unwrap();
@@ -864,7 +845,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("engine.sock");
         let reply = "{\"errorDetail\":{\"message\":\"pull access denied for private.example.org/team/tool:1\"}}\n";
-        let server = mock_pull(&socket, reply);
+        let server = mock_pull(&socket, "{}", reply);
         let engine = ContainerEngine::connect(socket.to_str().unwrap())
             .await
             .unwrap();

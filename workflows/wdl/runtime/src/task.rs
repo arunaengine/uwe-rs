@@ -267,6 +267,7 @@ pub fn plan(
                 .collect(),
             None => (1..=255).collect(),
         },
+        zero_fails: codes.as_ref().is_some_and(|codes| !codes.contains(&0)),
         ..Task::default()
     };
     let state = State {

@@ -342,10 +342,11 @@ struct Replay {
 }
 
 impl Replay {
-    /// Whether the task ended with 0 or a code that its workflow accepts.
+    /// Whether the task ended with a code that its workflow accepts.
     fn accepted(&self) -> bool {
-        (self.task.iter().zip(&self.outcome)).any(|(task, outcome)| {
-            outcome.exit_code == 0 || task.success_codes.contains(&outcome.exit_code)
+        (self.task.iter().zip(&self.outcome)).any(|(task, outcome)| match outcome.exit_code {
+            0 => !task.zero_fails,
+            code => task.success_codes.contains(&code),
         })
     }
 }
@@ -406,6 +407,54 @@ mod tests {
             assert_eq!(taken, accepted, "exit {exit_code}");
             assert_eq!(driver.finish().is_ok(), accepted, "exit {exit_code}");
         }
+    }
+
+    /// A task that takes only other exit codes than 0 fails also in its replay with 0.
+    #[test]
+    fn refuses_unlisted_zero() {
+        let wdl = |codes: &str, inputs: &str| {
+            format!(
+                "version 1.1\ntask t {{\n  input {{ {inputs} }}\n  command <<< true >>>\n  runtime {{ \
+                 container: \"debian:12\" returnCodes: {codes} }}\n}}\n"
+            )
+        };
+        let cwl = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: 'true'\nsuccessCodes: [1]\npermanentFailCodes: [0]\ninputs: []\noutputs: []\n";
+        let mut wrong = Vec::new();
+        for (name, text, zero) in [
+            ("one.wdl", wdl("1", ""), false),
+            ("both.wdl", wdl("[0, 1]", ""), true),
+            // A code from an input keeps the task with the driver of WDL.
+            ("given.wdl", wdl("code", "Int code = 1"), false),
+            ("fails.cwl", cwl.to_owned(), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(name), text).unwrap();
+            let mut settings = crate::run::Settings::new(root.path().join(name));
+            settings.executor = Some("simulator".into());
+            settings.database = Some(root.path().join("runs.sqlite"));
+            settings.cache_folder = Some(root.path().join("cache"));
+            settings.setup = Some(Setup::default());
+            let ran = crate::RunRequest::new(settings).run_blocking();
+            let ran = ran.unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert!(ran.execution.error.is_none(), "{name}");
+            let database = Database::open(&root.path().join("runs.sqlite")).unwrap();
+            let task = database.tasks(&ran.id).unwrap()[0].id;
+            let recorded = database.task(&ran.id, task).unwrap().unwrap();
+            for (exit_code, accepted) in [(0, zero), (1, true), (2, false)] {
+                let mut driver = Replay {
+                    language: Language::Wir,
+                    task: Some(recorded.description.clone()),
+                    outcome: Some(Outcome {
+                        exit_code,
+                        ..Outcome::default()
+                    }),
+                };
+                if driver.finish().is_ok() != accepted {
+                    wrong.push(format!("{name} with exit code {exit_code}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

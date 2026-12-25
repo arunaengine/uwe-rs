@@ -112,6 +112,9 @@ pub struct Task {
     /// the outputs, like `successCodes` of CWL and `returnCodes` of WDL.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub success_codes: BTreeSet<i32>,
+    /// Whether 0 fails the task, as with `returnCodes: 1` of WDL. Older records do not say it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_fails: bool,
     /// Where volumes lie in the container, like a ConfigMap of Argo whose files are inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<String>,

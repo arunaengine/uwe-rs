@@ -161,8 +161,8 @@ pub fn document(
     if let Some(recorded) = recorded(arguments, &folder)? {
         pruned(&folder, &recorded);
     }
-    // A resume runs the document of the run it continues, so it writes no other.
-    let (mut ran, resumes) = resumed(arguments, target, language, path.clone())?;
+    // A resume of the same pipeline runs the document of the run it continues.
+    let (mut ran, resumes) = resumed(arguments, target, language, (path.clone(), &document))?;
     let launch = match (language, resumes.clone()) {
         (Language::Snakemake, Some(earlier)) => Some(first_launch(arguments, earlier)?),
         (_, earlier) => earlier,
@@ -369,7 +369,7 @@ fn resumed(
     arguments: &Arguments,
     target: &Path,
     language: Language,
-    compiled: PathBuf,
+    (compiled, new): (PathBuf, &wir::Document),
 ) -> Result<(PathBuf, Option<String>), Failure> {
     // Without an earlier compiled run of this workflow, the run checks the resume itself.
     let Some((earlier, ran)) = continued(arguments, target, language)? else {
@@ -400,9 +400,18 @@ fn resumed(
             earlier.id
         )));
     }
-    // A Snakefile compiles into the same jobs again, in the launch folder of that run, with
-    // the options that pick them, like `-forcerun`, which its document does not have.
-    if language == Language::Snakemake {
+    // Only a Nextflow pipeline may compile into another document for the same request, as with
+    // the time. Any other new document is what this run asks for, like the memory it may use.
+    let given = crate::arguments::parse_recorded(&earlier.arguments).unwrap_or_default();
+    // The source `run` pins values that may hold the time; every other one is a file.
+    let files = |document: &wir::Document| -> Vec<_> {
+        let files = document.sources.iter().filter(|source| source.id != "run");
+        files.cloned().collect()
+    };
+    let same = given.targets == arguments.targets
+        && earlier.parameters == arguments.params
+        && files(&document) == files(new);
+    if language != Language::Nextflow || !same {
         return Ok((compiled, Some(earlier.id)));
     }
     // A config file that held a secret was read where it was, and is gone with its run.
@@ -836,5 +845,62 @@ mod tests {
         assert_eq!(text, "{\"word\": \"same\"}");
         drop(second);
         assert!(!path.exists(), "the last run removes them");
+    }
+
+    /// A run on a cluster asks for the least memory of a CWL tool, one on this machine for the
+    /// most, also when it resumes a run of the cluster.
+    #[test]
+    fn resumes_own_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = root.path().join("tool.cwl");
+        let text = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: 'true'\nrequirements:\n  ResourceRequirement:\n    ramMin: 512\n    ramMax: 4096\ninputs: []\noutputs: []\n";
+        std::fs::write(&tool, text).unwrap();
+        let database = root.path().join("runs.sqlite");
+        let _scope = crate::run::support::CacheScope::new(false);
+        crate::use_cache_folder(root.path().join("cache"));
+        let compiled = |executor: &str, resume: Option<&str>| {
+            let arguments = Arguments {
+                executor: Some(executor.into()),
+                resume: resume.map(|run| crate::arguments::Resume::Run(run.into())),
+                database: Some(database.clone()),
+                cache_folder: Some(root.path().join("cache")),
+                ..Arguments::default()
+            };
+            let mut setup = Setup::default();
+            setup.use_folders(&arguments);
+            let compiled = document(&tool, Language::Cwl, &arguments, &setup, "new");
+            let compiled = compiled.unwrap_or_else(|error| panic!("{}", error.message));
+            let text = std::fs::read_to_string(&compiled.path).unwrap();
+            let document = wir::parse(&text).unwrap();
+            let resources = document.graphs[0].ops[0].attributes.resources.clone();
+            let memory = resources.and_then(|resources| resources.memory);
+            (compiled, memory.map(|bytes| bytes >> 20))
+        };
+        let (first, memory) = compiled("slurm", None);
+        assert_eq!(memory, Some(512));
+        let start = run_database::RunStart {
+            id: "cluster".into(),
+            resumes: None,
+            workflow: tool.to_string_lossy().into_owned(),
+            language: Language::Cwl,
+            revision: None,
+            arguments: vec!["run".into(), "tool.cwl".into()],
+            parameters: Vec::new(),
+            executor: "slurm".into(),
+            simulated: false,
+            store: None,
+            program: None,
+            launch: None,
+            workflow_folder: None,
+            repeats: None,
+        };
+        let opened = run_database::Database::open(&database).unwrap();
+        let mut recorder = opened.record(&start).unwrap();
+        recorder.document(&first.path.to_string_lossy(), "sha256:0");
+        recorder.ended(Some("killed for memory"));
+        recorder.close().unwrap();
+        let (resumed, memory) = compiled("local", Some("cluster"));
+        assert_eq!(memory, Some(4096));
+        assert_eq!(resumed.resumes.as_deref(), Some("cluster"));
     }
 }

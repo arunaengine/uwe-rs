@@ -363,6 +363,7 @@ pub fn build(
         success_codes: (spec.success_codes.iter().copied())
             .filter(|code| *code != 0)
             .collect(),
+        zero_fails: !spec.success_codes.is_empty() && !spec.success_codes.contains(&0),
         ..Task::default()
     })
 }

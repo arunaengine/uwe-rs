@@ -13,6 +13,7 @@ use crate::Resume;
 use crate::application::Policy;
 use crate::arguments::Arguments;
 use crate::forms::Form;
+use crate::revision;
 use crate::run::{RunRequest, Settings};
 use crate::setup::Defaults;
 
@@ -51,7 +52,10 @@ impl Backend {
         settings
             .targets
             .extend(given(&request.entry).map(str::to_owned));
-        settings.inputs = request.values.clone().map(Value::Object);
+        match request.parameters.is_empty() {
+            true => settings.inputs = request.values.clone().map(Value::Object),
+            false => settings.parameters.clone_from(&request.parameters),
+        }
         if let Some(executor) = given(&request.executor) {
             if !crate::setup::EXECUTORS.contains(&executor) {
                 return Err(Refusal::invalid(format!("uwe has no executor {executor}")));
@@ -277,11 +281,8 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "run {id} did not record its options; repeat it with `uwe repeat {id}`"
         )));
     }
-    let given = crate::arguments::parse_recorded(&run.arguments).map_err(|message| {
-        Refusal::failed(format!(
-            "the command line of run {id} is not valid: {message}"
-        ))
-    })?;
+    let given = crate::changes::parsed_arguments(&run)
+        .map_err(|failure| Refusal::failed(failure.message))?;
     if let Some(preset) = &given.preset {
         return Err(Refusal::failed(format!(
             "run {id} took values from the preset {preset}; start it with `uwe run -preset \
@@ -298,6 +299,29 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "a repeat from this page would lose `{option}` of run {id}; use `uwe repeat {id}`"
         )));
     }
+    // The folder that the run started in, when this server works in another one.
+    let elsewhere = (run.launch.as_ref().map(PathBuf::from))
+        .filter(|launch| std::env::current_dir().is_ok_and(|here| here != *launch));
+    // Results that no language and no option gives a place went there, not to the server.
+    let placed = ["nextflow", "snakemake"].contains(&run.language.as_str());
+    let output_dir = (given.output_dir).or_else(|| elsewhere.clone().filter(|_| !placed));
+    // Without typed values the language reads the words of the command line again.
+    let parameters = match &inputs {
+        Some(_) => Vec::new(),
+        None => given.params,
+    };
+    if let Some(name) = (elsewhere.as_ref()).and_then(|launch| misplaced(&parameters, launch)) {
+        return Err(Refusal::failed(format!(
+            "the parameter `{name}` of run {id} names a file from the folder that the run started \
+             in; repeat it with `uwe repeat {id}`"
+        )));
+    }
+    let local = Path::new(&target).exists();
+    if local && run.revision.is_some() && revision::revision(Path::new(&target)) != run.revision {
+        return Err(Refusal::failed(format!(
+            "the workflow of run {id} is at another Git commit now; repeat it with `uwe repeat {id}`"
+        )));
+    }
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -305,7 +329,6 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
     let values = match inputs.map(|inputs| inputs.values) {
         Some(Value::Object(values)) => values,
         Some(_) => Map::new(),
-        // Without typed values the parameters of the command line are texts.
         None => (run.parameters.into_iter())
             .map(|(name, value)| (name, Value::String(value)))
             .collect(),
@@ -315,17 +338,28 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
     Ok(LaunchRequest {
         target: Some(target),
         language: Some(run.language),
-        revision: run.revision,
+        // A local workflow takes no revision.
+        revision: run.revision.filter(|_| !local),
         executor: (crate::setup::EXECUTORS.contains(&executor)).then(|| executor.to_owned()),
         profile: given.profiles.map(Profiles::List),
         entry: given.targets.into_iter().next(),
         values: Some(values),
+        parameters,
         no_network: Some(given.no_network),
         no_cache: Some(given.no_cache),
         default_image: given.default_image,
-        output_dir: (given.output_dir).map(|folder| folder.to_string_lossy().into_owned()),
+        output_dir: output_dir.map(|folder| folder.to_string_lossy().into_owned()),
         ..LaunchRequest::default()
     })
+}
+
+/// The first of the `parameters` that names a file from the folder `launch`, where a run started,
+/// or from that of this server, where the languages would look for it now.
+fn misplaced<'a>(parameters: &'a [(String, String)], launch: &Path) -> Option<&'a str> {
+    let found = |text: &str| launch.join(text).exists() || Path::new(text).exists();
+    (parameters.iter())
+        .find(|(_, text)| !text.is_empty() && Path::new(text).is_relative() && found(text))
+        .map(|(name, _)| name.as_str())
 }
 
 /// The defaults that the config files of the server give each of its runs.
@@ -410,11 +444,20 @@ mod tests {
     }
 
     fn record(store: &MemoryStore, id: &str, arguments: &[&str]) {
+        record_as(store, id, arguments, workflow_graph::Language::Nextflow);
+    }
+
+    fn record_as(
+        store: &MemoryStore,
+        id: &str,
+        arguments: &[&str],
+        language: workflow_graph::Language,
+    ) {
         let start = RunStart {
             id: id.into(),
             resumes: None,
             workflow: "/work/main.nf".into(),
-            language: workflow_graph::Language::Nextflow,
+            language,
             revision: None,
             arguments: arguments.iter().map(|word| word.to_string()).collect(),
             parameters: vec![("sample".into(), "x".into())],
@@ -562,6 +605,41 @@ mod tests {
             let preset = refused[index - lines.len()].contains(&"-preset");
             assert_eq!(message.contains("-preset demo"), preset, "{message}");
         }
+    }
+
+    /// The server may work in another folder than the one that the run started in.
+    #[test]
+    fn repeats_output_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::new().unwrap());
+        use workflow_graph::Language::{Nextflow, Wdl};
+        // Without the option, a pipeline publishes where it says itself.
+        let folders: [(_, &[&str], _); 5] = [
+            (Nextflow, &["-output-dir", "results"], Some("/work/results")),
+            (Nextflow, &["-output-dir", "/out"], Some("/out")),
+            (
+                Wdl,
+                &["-output-dir", "s3://bucket/out"],
+                Some("s3://bucket/out"),
+            ),
+            (Wdl, &[], Some("/work")),
+            (Nextflow, &[], None),
+        ];
+        for (index, (language, option, _)) in folders.iter().enumerate() {
+            let words = [&["run", "main"], *option].concat();
+            record_as(&store, &format!("run-{index}"), &words, *language);
+        }
+        let backend = backend(root.path(), store);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let repeated = |index| {
+            let request = runtime.block_on(recorded(&backend, &format!("run-{index}")));
+            request.unwrap().output_dir
+        };
+        let found: Vec<_> = (0..folders.len()).map(repeated).collect();
+        let expected = folders.map(|(_, _, folder)| folder.map(str::to_owned));
+        assert_eq!(found, expected);
     }
 
     /// A run of the server records the limits that its config file gives every run.

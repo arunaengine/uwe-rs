@@ -10,6 +10,8 @@ use run_page::{Server, Settings};
 use serde_json::{Value, json};
 use uwe::serve::{Backend, Options};
 
+use super::common;
+
 const SORT: &str = r#"#!/usr/bin/env cwl-runner
 cwlVersion: v1.2
 class: CommandLineTool
@@ -379,5 +381,123 @@ fn runs_from_wes() {
     assert_eq!(listed["runs"][0]["tags"], json!({"lab": "one"}));
     let (code, _) = studio.post(&format!("/ga4gh/wes/v1/runs/{run}/cancel"), json!({}));
     assert_eq!(code, 409, "a run that ended does not stop");
+    studio.stop();
+}
+
+/// Workflows with parameters that are no texts, and the words that give them.
+const TYPED: [(&str, &str, &[&str]); 3] = [
+    (
+        "show.wdl",
+        "version 1.1\n\ntask show {\n    input {\n        Array[String] words\n        Boolean loud = true\n        Int count = 1\n    }\n    command <<< echo ~{sep(\" \", words)} ~{loud} ~{count} >>>\n}\n",
+        &[
+            "--words", "a", "--words", "b", "--loud", "false", "--count", "3",
+        ],
+    ),
+    (
+        "show.cwl",
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\ninputs:\n  words: {type: 'string[]', inputBinding: {}}\n  loud: {type: boolean, inputBinding: {prefix: --loud}}\n  count: {type: int, inputBinding: {}}\noutputs: []\n",
+        &[
+            "--words", "a", "--words", "b", "--loud", "true", "--count", "3",
+        ],
+    ),
+    (
+        "either.cwl",
+        "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\ninputs:\n  loud: {type: [boolean, string], inputBinding: {prefix: --loud}}\noutputs: []\n",
+        &["--loud", "false"],
+    ),
+];
+
+/// Simulates a run of a workflow of [`TYPED`] with the command line, in the folder `typed` and
+/// recorded in the run database of the studio; the id of the run.
+fn typed_run(studio: &Studio, (name, text, parameters): (&str, &str, &[&str])) -> String {
+    let folder = studio.root.path().join("typed");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(name), text).unwrap();
+    let output = common::command()
+        .args(["run", "-executor", "simulator", name, "-database"])
+        .arg(studio.path("runs.sqlite"))
+        .args(parameters)
+        .current_dir(&folder)
+        .env("XDG_CACHE_HOME", studio.path("home"))
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{name}: {errors}");
+    let database = run_database::Database::open(Path::new(&studio.path("runs.sqlite"))).unwrap();
+    database.runs(1).unwrap().remove(0).id
+}
+
+/// A run again from the page reads the parameters of a command line as that run did.
+#[test]
+fn repeats_typed_parameters() {
+    let studio = Studio::start();
+    let database = run_database::Database::open(Path::new(&studio.path("runs.sqlite"))).unwrap();
+    let commands = |run: &str| -> Vec<_> {
+        let tasks = database.tasks(run).unwrap();
+        let details = tasks
+            .iter()
+            .map(|task| database.task(run, task.id).unwrap());
+        details
+            .map(|detail| detail.unwrap().description)
+            .map(|task| (task.command, task.script))
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for workflow in TYPED {
+        let name = workflow.0;
+        let mut run = typed_run(&studio, workflow);
+        let expected = commands(&run);
+        // A repeat of the repeat has the same parameters too.
+        for number in ["first", "second"] {
+            let (code, again) = studio.post(&format!("/api/runs/{run}/repeat"), json!({}));
+            assert_eq!(code, 202, "{name}: {again}");
+            run = again["run_id"].as_str().unwrap().to_owned();
+            studio.ended(&run);
+            let error = database.run(&run).unwrap().unwrap().error;
+            let found = commands(&run);
+            if found != expected {
+                wrong.push(format!("{name}, {number} repeat: {error:?}, {found:?}"));
+            }
+        }
+    }
+    studio.stop();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The page works in another folder than the run did, so it would read other files.
+#[test]
+fn refuses_moved_files() {
+    let studio = Studio::start();
+    let text = "version 1.1\n\ntask show {\n    input { File reads }\n    command <<< cat ~{reads} >>>\n}\n";
+    std::fs::create_dir(studio.path("typed")).unwrap();
+    std::fs::write(studio.path("typed/reads.txt"), "reads").unwrap();
+    let absolute = studio.path("typed/reads.txt");
+    for (reads, expected) in [("reads.txt", 422), (absolute.as_str(), 202)] {
+        let run = typed_run(&studio, ("show.wdl", text, &["--reads", reads]));
+        let (code, answer) = studio.post(&format!("/api/runs/{run}/repeat"), json!({}));
+        assert_eq!(code, expected, "{reads}: {answer}");
+        let hint = answer.to_string().contains(&format!("uwe repeat {run}"));
+        assert_eq!(hint, code == 422, "{reads}: {answer}");
+    }
+    studio.stop();
+}
+
+/// A workflow in a Git folder runs again while the folder is at the commit of the run.
+#[test]
+fn repeats_git_workflows() {
+    let studio = Studio::start();
+    std::fs::create_dir_all(studio.path("typed/.git")).unwrap();
+    std::fs::write(studio.path("typed/.git/HEAD"), "a".repeat(40)).unwrap();
+    let run = typed_run(&studio, TYPED[2]);
+    let repeat = format!("/api/runs/{run}/repeat");
+    let (code, again) = studio.post(&repeat, json!({}));
+    assert_eq!(code, 202, "{again}");
+    let status = studio.ended(again["run_id"].as_str().unwrap());
+    assert_eq!(status["state"], "COMPLETE");
+    std::fs::write(studio.path("typed/.git/HEAD"), "b".repeat(40)).unwrap();
+    let (code, refused) = studio.post(&repeat, json!({}));
+    assert_eq!(code, 422, "{refused}");
+    let refused = refused.to_string();
+    assert!(refused.contains(&format!("uwe repeat {run}")), "{refused}");
     studio.stop();
 }

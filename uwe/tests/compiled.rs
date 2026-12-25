@@ -543,3 +543,115 @@ fn refuses_other_values() {
         "{errors}"
     );
 }
+
+/// Workflows of three languages with two entries that take the same inputs.
+const ENTRIES: [(&str, &str); 3] = [
+    (
+        "steps.wdl",
+        "version 1.1\n\ntask prepare {\n    input { String word }\n    command <<< echo prepare ~{word} >>>\n    output { String shown = read_string(stdout()) }\n}\n\ntask analyse {\n    input { String word }\n    command <<< echo analyse ~{word} >>>\n    output { String shown = read_string(stdout()) }\n}\n",
+    ),
+    (
+        "main.nf",
+        "params.word = 'none'\n\nprocess PREPARE {\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \"echo prepare ${word}\"\n}\n\nprocess ANALYSE {\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \"echo analyse ${word}\"\n}\n\nworkflow prepare {\n    PREPARE(params.word)\n}\n\nworkflow analyse {\n    ANALYSE(params.word)\n}\n",
+    ),
+    (
+        "steps.yaml",
+        "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  generateName: steps-\nspec:\n  entrypoint: prepare\n  arguments:\n    parameters:\n      - name: word\n        value: none\n  templates:\n    - name: prepare\n      container:\n        image: debian:12\n        command: [echo, prepare, \"{{workflow.parameters.word}}\"]\n    - name: analyse\n      container:\n        image: debian:12\n        command: [echo, analyse, \"{{workflow.parameters.word}}\"]\n",
+    ),
+];
+
+/// The words of the only task of the last run of `uwe run` with `arguments` in `root`, and
+/// whether its result came from an earlier run.
+fn last_task(root: &Path, arguments: &[&str]) -> (String, bool) {
+    let cache = root.join("cache");
+    let output = common::command()
+        .args(["run", "-executor", "simulator"])
+        .args(arguments)
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .expect("runs uwe");
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{arguments:?}: {errors}");
+    let database = run_database::Database::open(&cache.join("uwe/runs.sqlite"))
+        .expect("opens the run database");
+    let run = database.runs(1).expect("lists the runs").remove(0).id;
+    let tasks = database.tasks(&run).expect("reads the tasks");
+    assert_eq!(tasks.len(), 1, "{arguments:?}: {tasks:?}");
+    let detail = database.task(&run, tasks[0].id).expect("reads");
+    let detail = detail.expect("a task");
+    let task = &detail.description;
+    let script = task.script.clone().unwrap_or_default();
+    let words = format!("{} {script}", task.command.join(" "));
+    (words, detail.row.reused.is_some())
+}
+
+/// A resume with another `-entry` than the run it continues runs the entry that it names.
+#[test]
+fn resumes_other_entry() {
+    let mut wrong = Vec::new();
+    for (name, text) in ENTRIES {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        std::fs::write(root.join(name), text).expect("writes the workflow");
+        for (entry, resume, reused) in [
+            ("prepare", &[][..], false),
+            ("analyse", &["-resume"], false),
+            ("analyse", &["-resume"], true),
+            ("prepare", &["-resume"], true),
+        ] {
+            let arguments = [&[name, "-entry", entry], resume, &["--word", "same"]].concat();
+            let (words, taken) = last_task(root, &arguments);
+            if !words.contains(&format!("echo {entry}")) || taken != reused {
+                wrong.push(format!("{arguments:?}: {words:?}, reused: {taken}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A resume of an edited pipeline, or one with another parameter, runs what it asks for and
+/// takes the tasks that stayed the same.
+#[test]
+fn resumes_edited_pipelines() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \
+             \"echo {name} ${{word}}\"\n}}\n"
+        )
+    };
+    let (one, two) = (process("ONE"), process("TWO"));
+    let first = format!("params.word = 'a'\n{one}workflow {{ ONE(params.word) }}\n");
+    let second =
+        format!("params.word = 'a'\n{one}{two}workflow {{ ONE('a')\n TWO(params.word) }}\n");
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let (root, cache) = (folder.path(), folder.path().join("cache"));
+    let run = |text: &str, more: &[&str]| -> Vec<(String, bool)> {
+        std::fs::write(root.join("main.nf"), text).expect("writes the pipeline");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "main.nf"])
+            .args(more)
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&cache.join("uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0).id;
+        let tasks = database.tasks(&run).expect("reads the tasks");
+        (tasks.into_iter())
+            .map(|task| (task.step, task.reused.is_some()))
+            .collect()
+    };
+    let step = |name: &str, reused: bool| (name.to_owned(), reused);
+    assert_eq!(run(&first, &[]), [step("ONE", false)]);
+    assert_eq!(run(&first, &["-resume"]), [step("ONE", true)]);
+    assert_eq!(
+        run(&second, &["-resume"]),
+        [step("ONE", true), step("TWO", false)]
+    );
+    let other = run(&second, &["-resume", "--word", "b"]);
+    assert_eq!(other, [step("ONE", true), step("TWO", false)]);
+}

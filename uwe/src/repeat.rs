@@ -164,8 +164,15 @@ fn restore(
         let target = match source.kind {
             SourceKind::Workflow => workflow.join(&source.path),
             SourceKind::Named => {
-                let name = Path::new(&source.path).file_name().unwrap_or_default();
-                let target = folder.join("named").join(index.to_string()).join(name);
+                let place = Path::new(&source.path);
+                // An unchanged file stays at its place, as it may name files beside it.
+                let now = runtime.block_on(content_store::hash_file(place));
+                if now.is_ok_and(|(digest, _)| digest.to_string() == source.digest) {
+                    continue;
+                }
+                // The whole old path, so that `..` in the file stays below this folder.
+                let inside = place.strip_prefix("/").unwrap_or(place);
+                let target = folder.join("named").join(index.to_string()).join(inside);
                 named.insert(PathBuf::from(&source.path), target.clone());
                 target
             }
@@ -182,6 +189,15 @@ fn restore(
     repeated.target = Some(workflow.join(inside));
     let moved = |path: &PathBuf| named.get(path).cloned().unwrap_or_else(|| path.clone());
     repeated.configs = repeated.configs.iter().map(moved).collect();
+    if let Some(copy) = repeated.inputs.as_ref().and_then(|path| named.get(path)) {
+        let text = std::fs::read_to_string(copy).unwrap_or_default();
+        let old = repeated.inputs.as_ref().and_then(|path| path.parent());
+        if let (Ok(value), Some(old), Some(new)) =
+            (cwl_runtime::Value::parse(&text), old, copy.parent())
+        {
+            link_data(&value, old, new).map_err(|error| Failure::setup(error.to_string()))?;
+        }
+    }
     repeated.inputs = repeated.inputs.as_ref().map(moved);
     eprintln!(
         "uwe: the repeat runs the workflow as run {} had it, restored from the store into {}",
@@ -189,6 +205,28 @@ fn restore(
         workflow.display()
     );
     Ok(())
+}
+
+/// Links the files and folders that the values of an inputs file name from its `old` folder,
+/// where they still are, into the `new` folder of its restored copy.
+fn link_data(value: &cwl_runtime::Value, old: &Path, new: &Path) -> std::io::Result<()> {
+    use cwl_runtime::Value;
+    match value {
+        Value::String(text) if Path::new(text).is_relative() => {
+            // Up to the first name after `..` parts, so that a folder is linked whole.
+            let parts = || Path::new(text).components();
+            let name = parts().position(|part| matches!(part, std::path::Component::Normal(_)));
+            let place: PathBuf = parts().take(name.map_or(0, |name| name + 1)).collect();
+            let (data, link) = (old.join(&place), new.join(&place));
+            match name.is_some() && data.exists() && link.symlink_metadata().is_err() {
+                true => std::os::unix::fs::symlink(data, link),
+                false => Ok(()),
+            }
+        }
+        Value::List(items) => items.iter().try_for_each(|item| link_data(item, old, new)),
+        Value::Map(fields) => (fields.values()).try_for_each(|item| link_data(item, old, new)),
+        _ => Ok(()),
+    }
 }
 
 /// Writes a file that the store keeps by its digest to `target`.
@@ -405,6 +443,114 @@ mod tests {
                 .iter()
                 .any(|source| source.path == crate::repository::MARKER)
         );
+    }
+
+    /// An inputs file names its data by paths that start beside it, where the data still is.
+    #[test]
+    fn repeats_relative_inputs() {
+        let wdl = "version 1.1\ntask show {\n  input {\n    File reads\n    File more\n    String text\n  }\n  command <<< cat ~{reads} ~{more} >>>\n}\n";
+        let cwl = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: cat\ninputs:\n  reads: File\n  more: File\n  text: string\noutputs: []\n";
+        let named = r#"{"reads": "reads.txt", "more": "../data/more.txt", "text": "reads.txt"}"#;
+        let job = "reads: {class: File, path: reads.txt}\nmore: {class: File, location: ../data/more.txt}\ntext: reads.txt\n";
+        let mut wrong = Vec::new();
+        for (language, name, workflow, inputs) in [
+            (Language::Wdl, "show.wdl", wdl, named),
+            (Language::Cwl, "show.cwl", cwl, job),
+        ] {
+            for changed in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let study = root.path().join("study");
+                for (path, text) in [
+                    (name, workflow),
+                    ("inputs/run.yaml", inputs),
+                    ("inputs/reads.txt", "reads"),
+                    ("data/more.txt", "more"),
+                ] {
+                    let path = study.join(path);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                }
+                let given = study.join("inputs/run.yaml");
+                let arguments = Arguments {
+                    inputs: Some(given.clone()),
+                    executor: Some("local".into()),
+                    database: Some(root.path().join("runs.sqlite")),
+                    cache_folder: Some(root.path().join("cache")),
+                    ..Arguments::default()
+                };
+                let runtime = runtime().unwrap();
+                let store = Store::local(&root.path().join("store")).unwrap();
+                let sources =
+                    runtime.block_on(crate::sources::collect(&study.join(name), &arguments));
+                runtime
+                    .block_on(crate::sources::keep(&store, &sources))
+                    .unwrap();
+                let start = RunStart {
+                    id: "original".into(),
+                    resumes: None,
+                    workflow: study.join(name).to_string_lossy().into_owned(),
+                    language,
+                    revision: None,
+                    arguments: vec!["run".into()],
+                    parameters: Vec::new(),
+                    executor: "local".into(),
+                    simulated: false,
+                    store: Some(root.path().join("store").to_string_lossy().into_owned()),
+                    program: None,
+                    launch: None,
+                    workflow_folder: Some(study.to_string_lossy().into_owned()),
+                    repeats: None,
+                };
+                let database = Database::open(&root.path().join("runs.sqlite")).unwrap();
+                let mut recorder = database.record(&start).unwrap();
+                recorder.sources(&sources.files);
+                recorder.close().unwrap();
+                let database = Database::open(&root.path().join("runs.sqlite")).unwrap();
+                let run = database.run("original").unwrap().unwrap();
+                std::fs::write(study.join(name), "changed").unwrap();
+                if changed {
+                    std::fs::write(&given, "changed").unwrap();
+                }
+                let mut repeated = arguments.clone();
+                let restored = root.path().join("restored");
+                restore(&database, &run, Some(&store), &restored, &mut repeated)
+                    .unwrap_or_else(|error| panic!("{}", error.message));
+                let _scope = crate::run::support::CacheScope::new(false);
+                crate::use_cache_folder(root.path().join("cache"));
+                let mut setup = Setup::default();
+                setup.use_folders(&repeated);
+                let target = repeated.target.clone().unwrap();
+                let compiled =
+                    crate::lower::document(&target, language, &repeated, &setup, "repeat")
+                        .unwrap_or_else(|error| panic!("{}", error.message));
+                let repeated = Arguments {
+                    inputs: compiled.inputs.or(repeated.inputs),
+                    ..repeated
+                };
+                let launch = crate::launch(&repeated, &setup, compiled.path.clone());
+                let cancel = workflow_graph::CancellationToken::new();
+                let mut driver = crate::driver(
+                    Language::Wir,
+                    &launch,
+                    "repeat",
+                    true,
+                    &repeated,
+                    &setup,
+                    &cancel,
+                )
+                .unwrap_or_else(|error| panic!("{}", error.message));
+                let values = driver.inputs().unwrap().unwrap().values;
+                let read = |input: &str| {
+                    let place = values[input].as_str().unwrap_or_default();
+                    std::fs::read_to_string(place).unwrap_or_default()
+                };
+                let found = (read("reads"), read("more"), values["text"].clone());
+                if found != ("reads".into(), "more".into(), "reads.txt".into()) {
+                    wrong.push(format!("{name}, changed: {changed}, {values}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

@@ -233,7 +233,7 @@ pub fn recorded_arguments(database: &Database, run: &Run) -> Result<Arguments, F
     Ok(parsed)
 }
 
-fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
+pub(crate) fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
     let mut parsed = arguments::parse_recorded(&run.arguments).map_err(|message| {
         failure(format!(
             "uwe: the command line of run {} is not valid: {message}",

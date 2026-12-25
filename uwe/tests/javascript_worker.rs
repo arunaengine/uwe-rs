@@ -148,6 +148,24 @@ async fn runs_expression_tools() {
 }
 
 #[tokio::test]
+async fn runs_snakemake_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "class: CommandLineTool\nbaseCommand: echo\ninputs: {size: int}\n\
+                arguments: ['$(inputs.size * 14)']\noutputs: []\n";
+    let mut request = request(root.path(), body);
+    let snakefile = root.path().join("Snakefile");
+    let rule = "rule shout:\n    output: 'said.txt'\n    params: size=3\n    cwl: 'main.cwl'\n";
+    std::fs::write(&snakefile, rule).unwrap();
+    request.policy = uwe::application::Policy::Relaxed;
+    request.settings.target = snakefile;
+    request.settings.inputs = None;
+    request.settings.executor = Some("simulator".into());
+    let run = request.run().await.unwrap();
+    let nodes = format!("{:?} {:?}", run.execution.error, run.execution.graph.nodes);
+    assert!(nodes.contains("42"), "{nodes}");
+}
+
+#[tokio::test]
 async fn cancel_ends_worker() {
     let root = tempfile::tempdir().unwrap();
     let mut request = expression(root.path(), "${while (true) {}}");

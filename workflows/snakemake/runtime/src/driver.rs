@@ -145,6 +145,7 @@ pub struct Session {
     cwl_ended: Option<Outcome>,
     cwl_jobs: HashMap<usize, crate::cwl::Job>,
     cwl_engine: Option<(String, Option<PathBuf>, executor::CancellationToken)>,
+    cwl_worker: Option<PathBuf>,
     storage: Storage,
     /// Temporary files whose removal waits until no checkpoint is pending, with their jobs.
     deferred: Vec<(String, usize)>,
@@ -317,6 +318,7 @@ impl Session {
             cwl_ended: None,
             cwl_jobs: HashMap::new(),
             cwl_engine: None,
+            cwl_worker: None,
             storage: storage.clone(),
             deferred: Vec::new(),
             local: false,
@@ -1168,6 +1170,7 @@ impl Session {
             options.javascript =
                 cwl_runtime::JavaScriptSettings::new(engine.clone(), cancel.clone());
             options.javascript.journals = journals.clone();
+            options.javascript.worker = self.cwl_worker.clone();
         }
         let downloads = folder.join("downloads");
         let mut driver =
@@ -3208,6 +3211,9 @@ pub struct Settings {
     /// from a private server; the built-in ones without it.
     pub storage: Storage,
     pub cancel: executor::CancellationToken,
+    /// The program that runs the JavaScript of `cwl:` jobs on this machine; `None` uses the
+    /// helper container.
+    pub javascript_worker: Option<PathBuf>,
     /// The Git client for Snakefiles of `gitfile(...)` in repositories on the web.
     pub git: Option<crate::gitfile::GitClient>,
     /// The environment that the workflow reads, like `os.environ` and the variables of
@@ -3438,6 +3444,7 @@ pub fn spawn_driver(
                 session.deliveries = shared.clone();
                 session.results = session_results.clone();
                 session.files.read_outputs_through(task_files.clone());
+                session.cwl_worker = settings.javascript_worker.clone();
                 if let Some(python) = settings.python.clone() {
                     session.use_cancellable_python(python, settings.cancel.clone());
                 }

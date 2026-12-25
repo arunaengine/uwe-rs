@@ -493,10 +493,11 @@ pub fn javascript_worker_main() -> Result<(), String> {
     serve(crate::javascript::evaluate_literals)
 }
 
+/// Runs a function body after the library and the variables, like `evaluate_literals`.
+type Evaluate = fn(&[String], &[(&str, &str)], &str) -> Result<Value, Failure>;
+
 /// Answers each request line on the standard input until that closes.
-pub(crate) fn serve(
-    evaluate: fn(&[String], &[(&str, &str)], &str) -> Result<Value, Failure>,
-) -> Result<(), String> {
+pub(crate) fn serve(evaluate: Evaluate) -> Result<(), String> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {

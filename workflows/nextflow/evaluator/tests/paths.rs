@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use nextflow_evaluator::exception::Exception;
-use nextflow_evaluator::interpreter::glob::{GlobOptions, glob};
+use nextflow_evaluator::interpreter::glob::{GlobOptions, glob, is_glob};
 use nextflow_evaluator::interpreter::{Error, Host, Interpreter};
 use nextflow_evaluator::lower::lower_module;
 use nextflow_evaluator::value::PathValue;
@@ -50,6 +50,34 @@ fn formats_remote_paths() {
     assert_eq!(
         value(web),
         "[/a/b.txt, https://example.com/a/b.txt, /a, https]"
+    );
+}
+
+/// Nextflow's `XPath` leaves the query of a web address out of the name and keeps its escapes.
+#[test]
+fn names_web_files() {
+    let names = "[f.name, f.baseName, f.simpleName, f.extension, f.fileName, f.parent, \
+                 f + '.md5', f.toUriString()]";
+    let web = "https://host/data/my%20reads.fastq.gz?x=a/b.c*";
+    assert_eq!(
+        value(&format!("def f = file('{web}')\n{names}")),
+        format!(
+            "[my%20reads.fastq.gz, my%20reads.fastq, my%20reads, gz, my%20reads.fastq.gz, /data, /data/my%20reads.fastq.gz.md5, {web}]"
+        )
+    );
+    let versioned = "aruna://bucket/dir/reads.fastq?version=v7&node=a/b";
+    assert_eq!(
+        value(&format!("def f = file('{versioned}')\n{names}")),
+        format!(
+            "[reads.fastq, reads, reads, fastq, reads.fastq, /bucket/dir, /bucket/dir/reads.fastq.md5, {versioned}]"
+        )
+    );
+    // Without a query, `?` is a wildcard or a part of a local name.
+    assert!(is_glob("s3://bucket/a?.fq"));
+    assert!(is_glob("/data/a?x=1.fq"));
+    assert_eq!(
+        value("file('/data/a?x=1.fq', glob: false).name"),
+        "a?x=1.fq"
     );
 }
 

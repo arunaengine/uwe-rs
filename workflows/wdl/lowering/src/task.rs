@@ -10,6 +10,7 @@ use wdl_ast::{AstNode, AstToken};
 use wdl_runtime::Value;
 use wdl_runtime::document::{Callable, Unit, declared};
 use wdl_runtime::expression::names;
+use wdl_runtime::places::STAGED;
 use wir::{Argument, Capture, CaptureRule, Expr as Code, Graph, Kind, Op, Type};
 
 use crate::library::{Inputs, Line, check, ordered, ports, staged, structs};
@@ -199,6 +200,14 @@ impl Lowerer {
         let code = failure(&task.task);
         task.task.command.push(Argument::Text(code));
         task.task.command.push(Argument::Text(patterns(&outputs)));
+        // No pattern takes the staged files. Tasks without both keep the script and their results.
+        if (outputs.iter()).any(|item| matches!(item.read, Read::Matched(_)))
+            && inputs.iter().any(|input| has_files(&input.r#type))
+        {
+            let made = "! -path './.wdl/out/*'";
+            let script = RUNNER.replace(made, &format!("{made} ! -path './{STAGED}*'"));
+            task.task.command[2] = Argument::Text(script);
+        }
         graph
             .edges
             .push(edge(end(Some(COMMAND), "value"), end(Some(&path), COMMAND)));

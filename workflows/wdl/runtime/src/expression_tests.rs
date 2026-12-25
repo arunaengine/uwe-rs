@@ -105,6 +105,25 @@ fn fills_placeholders() {
 }
 
 #[test]
+fn addresses_have_basenames() {
+    let mut env = Fixed::default();
+    let address = "aruna://bucket/dir/my%20reads.fastq?version=v7&node=a/b";
+    let local = "/data/a?b#c%20d.txt";
+    for (name, value) in [
+        ("reads", Value::File(address.into())),
+        ("local", Value::File(local.into())),
+        ("url", Value::String("https://host/a.txt?x=1".into())),
+    ] {
+        env.names.insert(name.into(), value);
+    }
+    assert_eq!(text("basename(reads)", &mut env), "my reads.fastq");
+    assert_eq!(text("basename(reads, \".fastq\")", &mut env), "my reads");
+    assert_eq!(text("basename(local)", &mut env), "a?b#c%20d.txt");
+    // A text is no file, and miniwdl also takes it as it is.
+    assert_eq!(text("basename(url)", &mut env), "a.txt?x=1");
+}
+
+#[test]
 fn reads_files() {
     let mut env = Fixed::default();
     env.files.insert("lines.txt".into(), "x\ny\n".into());

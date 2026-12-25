@@ -116,6 +116,51 @@ pub fn segment(name: &str) -> io::Result<&str> {
     }
 }
 
+/// The path of an address, without its query and fragment; a local path as it is. As names in
+/// a bucket may hold `?` and `#`, a query starts with a name and `=` other than on the web.
+pub fn address_path(location: &str) -> &str {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+    let named = |query: &str| {
+        (query.split_once('=')).is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(plain))
+    };
+    match (location.split_once("://"), location.split_once('?')) {
+        (Some(("http" | "https" | "ftp", _)), _) => {
+            location.split(['?', '#']).next().unwrap_or_default()
+        }
+        (Some(_), Some((path, query))) if named(query) => path,
+        _ => location,
+    }
+}
+
+/// The name of the file or folder at a location: the last part of a local path, or of the
+/// decoded path of an address.
+pub fn basename(location: &str) -> String {
+    let last = |path: &str| {
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        name.unwrap_or_default().to_owned()
+    };
+    let path = address_path(location);
+    let decoded = location.contains("://").then(|| decode_path(path));
+    (decoded.flatten().map(|path| last(&path)))
+        // An escape that hides no plain name, like `%2E%2E`, stays.
+        .filter(|name| segment(name).is_ok())
+        .unwrap_or_else(|| last(path))
+}
+
+/// Decodes the `%XX` escapes of a path; `None` when they are no text.
+fn decode_path(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        let hex = (after.get(..2).filter(|_| *byte == b'%'))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        decoded.push(hex.unwrap_or(*byte));
+        rest = if hex.is_some() { &after[2..] } else { after };
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// The place below `root` that `names` lead to, each a [`segment`]. In a local `root`, it is
 /// refused when a folder on the way exists as a link that leads outside `root`.
 pub fn place(root: &Path, names: &[&str]) -> io::Result<PathBuf> {
@@ -365,6 +410,33 @@ fn relative(path: &Path, base: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_name_files() {
+        for (location, name) in [
+            (
+                "aruna://b/d/my%20reads.fastq?version=v7&node=a/b",
+                "my reads.fastq",
+            ),
+            ("https://host/a.txt?download=1#top", "a.txt"),
+            ("s3://bucket/dir/?version=v7", "dir"),
+            ("s3://bucket/a%2Fb.txt", "b.txt"),
+            ("s3://bucket/%C3%A4.txt", "\u{e4}.txt"),
+            ("s3://bucket/50%.txt", "50%.txt"),
+            // uwe writes the names of files as they are to a bucket.
+            ("s3://bucket/run/a?b.txt", "a?b.txt"),
+            ("s3://bucket/run/a#b.txt", "a#b.txt"),
+            // These escapes hide no plain name.
+            ("https://host/a/%2E%2E", "%2E%2E"),
+            ("https://host/a%5Cb%00", "a%5Cb%00"),
+            ("https://host/%FF.txt", "%FF.txt"),
+            // Local paths have no query, no fragment and no escapes.
+            ("/data/a?b#c%20d.txt", "a?b#c%20d.txt"),
+            ("inputs/dir/", "dir"),
+        ] {
+            assert_eq!(basename(location), name, "{location}");
+        }
+    }
 
     #[test]
     fn preserves_existing_targets() {

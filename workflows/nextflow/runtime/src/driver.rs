@@ -403,6 +403,7 @@ impl Nextflow {
                 let mut task = task_for(&request, &self.environment, !hosted)?;
                 // The simulator makes up a file per pattern, and its `**` crosses folders.
                 if !self.launch.simulated {
+                    check_names(&request)?;
                     let nested: Vec<_> = task.outputs.iter().flat_map(nested_patterns).collect();
                     task.outputs.splice(0..0, nested);
                 }
@@ -1248,6 +1249,23 @@ fn nested_patterns(pattern: &String) -> Vec<String> {
     }
     let nested = nested.into_iter().map(|made| made + rest);
     nested.filter(|made| made != pattern).collect()
+}
+
+/// Refuses files of one name from different places, as Nextflow does: one would replace the other.
+fn check_names(request: &TaskRequest) -> Result<(), DriverError> {
+    let mut sources = BTreeMap::new();
+    let taken = (request.staged.iter()).find(|(source, name)| {
+        let first = sources.entry(name).or_insert(source);
+        *first != source
+    });
+    match taken {
+        None => Ok(()),
+        Some((_, name)) => Err(DriverError::new(format!(
+            "Process `{}` input file name collision -- There are multiple input files for the \
+             file name {name}",
+            request.process
+        ))),
+    }
 }
 
 /// Whether the script of a task names one of these `bin` scripts as a word of its own. As in

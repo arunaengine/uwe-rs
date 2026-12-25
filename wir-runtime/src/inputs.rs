@@ -364,7 +364,9 @@ fn discover(value: &mut Json, r#type: &Type, (defs, access): (&[TypeDef], &Acces
                 return;
             }
             if location.contains("://") {
-                let (folder, name) = location.rsplit_once('/').unwrap_or(("", location));
+                // Another file beside this one does not share its version.
+                let path = workflow_graph::files::address_path(location);
+                let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
                 let mut found = Vec::new();
                 for item in &wanted.secondary_files {
                     let beside = format!("{folder}/{}", wir::secondary_name(name, &item.pattern));

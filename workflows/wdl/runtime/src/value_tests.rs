@@ -81,5 +81,10 @@ fn shapes_result_values() {
         {"class": "Directory", "location": "/out/d/", "basename": "d"}
     ]);
     assert_eq!(pair.result_json(), expected, "a pair as an array of two");
+    let address = "aruna://bucket/my%20reads.fastq?version=v7";
+    assert_eq!(
+        Value::File(address.into()).result_json(),
+        json!({"class": "File", "location": address, "basename": "my reads.fastq"})
+    );
     assert_eq!(Value::Int(3).result_json(), json!(3));
 }

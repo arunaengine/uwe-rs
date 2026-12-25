@@ -417,3 +417,32 @@ fn printed_paths_lead() {
         }
     }
 }
+
+/// A command makes a folder `inputs` of its own, as in an example of the WDL specification,
+/// and no pattern takes the files that uwe staged.
+#[test]
+fn makes_inputs_folder() {
+    let text = r#"version 1.2
+task collect {
+  input {
+    File text
+  }
+  command <<<
+    set -e
+    mkdir inputs
+    cp ~{text} inputs/b.txt
+  >>>
+  output {
+    File copy = "inputs/b.txt"
+    Array[File] made = glob("inputs/*")
+    Array[File] below = glob("*/*/*")
+    Array[File] deeper = glob("*/*/*/*")
+  }
+}
+"#;
+    let expected = Ok(json!({
+        "copy": "d/a.txt\n", "made": ["d/a.txt\n"], "below": [], "deeper": []
+    }));
+    let found = outputs(text, (true, ""), &["d/a.txt"], json!({"text": "d/a.txt"}));
+    assert_eq!(found, [expected.clone(), expected]);
+}

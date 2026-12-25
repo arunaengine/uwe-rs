@@ -154,8 +154,13 @@ fn file_name(file: &FileValue) -> Option<&str> {
 }
 
 fn last_segment(location: &Option<String>) -> Option<&str> {
-    let location = location.as_deref()?.trim_end_matches('/');
-    location.rsplit('/').next().filter(|name| !name.is_empty())
+    let location = location.as_deref()?;
+    // The query of an address, like its version, is no part of the name.
+    let path = match location.contains("://") {
+        true => location.split(['?', '#']).next()?,
+        false => location,
+    };
+    (path.trim_end_matches('/').rsplit('/').next()).filter(|name| !name.is_empty())
 }
 
 fn key_fits(key: &str, r#type: KeyType) -> bool {

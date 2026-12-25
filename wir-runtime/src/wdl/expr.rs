@@ -459,8 +459,7 @@ fn located(class: &str, path: String, files: &HashMap<String, Json>) -> Json {
     if let Some(known) = files.get(&path) {
         return known.clone();
     }
-    let trimmed = path.trim_end_matches('/');
-    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
+    let basename = workflow_graph::files::basename(&path);
     json!({"class": class, "location": path, "basename": basename})
 }
 
@@ -540,6 +539,19 @@ mod tests {
         );
         assert_eq!(text, Ok(json!("cat 'inputs/text/a b.txt'")));
         assert_eq!(staged.as_deref(), Some("a b.txt"), "as a task op stages it");
+    }
+
+    #[test]
+    fn addresses_name_files() {
+        let address = "aruna://bucket/my%20reads.fastq?version=v7&node=a/b";
+        let value = json!({"class": "File", "location": address});
+        let inputs = json!({"reads": {"type": {"file": {}}, "value": value}});
+        let text = run("basename(reads, \".fastq\")", &[], inputs, json!("string"));
+        assert_eq!(text, Ok(json!("my reads")));
+        let code = format!("\"{address}\"");
+        let made = run(&code, &[], json!({}), json!({"file": {}}));
+        let expected = json!({"class": "File", "location": address, "basename": "my reads.fastq"});
+        assert_eq!(made, Ok(expected));
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub use key::Key;
 pub use object::{DAYS, JsonOptions, Native, Object, State, Time, Workflow};
 pub use operators::Operator;
 pub use path::PathValue;
+pub(crate) use path::query_start;
 pub use range::{Range, RangeClass};
 
 /// A value of a running script. Lists, maps and sets are shared: a change through one holder

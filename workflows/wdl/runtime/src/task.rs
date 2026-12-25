@@ -10,6 +10,7 @@ use wdl_analysis::Document;
 use wdl_analysis::types::{Optional, Type};
 use wdl_ast::AstToken;
 use wdl_ast::v1::{Decl, Expr, TaskDefinition};
+use workflow_graph::files::basename;
 use workflow_graph::{Files, Input, Resources, Task, TaskId};
 
 use crate::document::declared;
@@ -382,12 +383,8 @@ impl Frame {
             if !outside || inner(path) != path {
                 return;
             }
-            let name = path
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("input");
-            let inside = format!("{WORK}/{}/{name}", self.places.folder(path, name));
+            let name = basename(path);
+            let inside = format!("{WORK}/{}/{name}", self.places.folder(path, &name));
             let key = if directory {
                 format!("{inside}/")
             } else {

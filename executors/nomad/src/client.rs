@@ -94,6 +94,18 @@ impl Client {
             .await
     }
 
+    /// The job record of `id`, or `None` when Nomad no longer has it.
+    pub async fn job(&self, id: &str) -> Result<Option<Value>, NomadError> {
+        let path = format!("/v1/job/{id}");
+        match self
+            .send("job", reqwest::Method::GET, path, &[], None)
+            .await
+        {
+            Err(error) if error.status() == Some(404) => Ok(None),
+            answer => answer.map(Some),
+        }
+    }
+
     /// The allocations of the job `id`, the newest last by Nomad's index.
     pub async fn allocations(&self, id: &str) -> Result<Vec<Value>, NomadError> {
         let path = format!("/v1/job/{id}/allocations");

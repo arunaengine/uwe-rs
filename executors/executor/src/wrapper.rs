@@ -127,7 +127,8 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         ));
     }
     script.push_str(&format!(
-        "{NOW} > \"$control/{END}\"\necho \"$status\" > \"$control/{EXIT}\"\n"
+        "{NOW} > \"$control/{END}\"\n\
+         echo \"$status\" > \"$control/{EXIT}\" || {{ rm -f \"$control/{EXIT}\" 2> /dev/null; exit 74; }}\n"
     ));
     if sampled {
         script.push_str("kill \"$watch\" 2> /dev/null\nwait \"$watch\" 2> /dev/null\n");
@@ -139,7 +140,13 @@ pub fn wrapper(spec: &TaskSpec, folders: &Folders<'_>) -> String {
         ));
     }
     script.push_str(COLLECT);
-    script.push_str(&format!(": > \"$control/{MANIFEST}\"\n"));
+    script.push_str(&format!(
+        "if [ \"$status\" -eq 0 ]; then\n    \
+         : > \"$control/{MANIFEST}\" || manifest_failed 'cannot write the output manifest'\n\
+         else\n    \
+         : > \"$control/{MANIFEST}\" 2> /dev/null || :\n\
+         fi\n"
+    ));
     if as_image {
         // Relative output paths are relative to the work directory.
         script.push_str("cd \"$work\" || exit 1\n");
@@ -363,6 +370,13 @@ attempt() {
     case $own in "$1"/*) return 0 ;; esac
     return 1
 }
+manifest_failed() {
+    echo "uwe: $1" >> "$control/stderr" 2> /dev/null || :
+    echo "uwe: $1" >&2
+    status=74
+    echo "$status" > "$control/exit" 2> /dev/null || rm -f "$control/exit" 2> /dev/null
+    exit 74
+}
 collect() {
     local IFS='
 ' match place keep dot
@@ -381,6 +395,19 @@ collect() {
         match=${match#./}
         match=${match%/}
         case $match in
+            *'
+'*)
+                echo "uwe: output path contains a line break" >> "$control/stderr" 2> /dev/null || :
+                echo "uwe: output path contains a line break" >&2
+                status=74
+                echo "$status" > "$control/exit" 2> /dev/null || {
+                    rm -f "$control/exit" 2> /dev/null
+                    exit 74
+                }
+                continue
+                ;;
+        esac
+        case $match in
             /*) place=$control/root$match keep=-p dot= ;;
             *) place=${outbox:+$outbox/$match} keep= dot=./ ;;
         esac
@@ -391,15 +418,19 @@ collect() {
         else
             mkdir -p "${place%/*}" && cp -RL $keep "$dot$match" "$place" || [ ! -f "$match" ]
         fi || {
-            echo "uwe: cannot copy the output $match" >> "$control/stderr"
+            echo "uwe: cannot copy the output $match" >> "$control/stderr" 2> /dev/null || :
+            echo "uwe: cannot copy the output $match" >&2
             status=74
-            echo "$status" > "$control/exit"
+            echo "$status" > "$control/exit" 2> /dev/null || {
+                rm -f "$control/exit" 2> /dev/null
+                exit 74
+            }
         }
         if [ -d "$match" ]; then
             printf 'directory %s\n' "$match" >> "$control/manifest"
         elif [ -f "$match" ]; then
             printf 'file %s\n' "$match" >> "$control/manifest"
-        fi
+        fi || manifest_failed "cannot write the output manifest"
     done
 }
 "#;
@@ -488,5 +519,113 @@ mod tests {
             &[("sys/cgroup.controllers", ""), ("cgroup", "0::/gone\n")],
         );
         assert_eq!(sampled(root.path(), ":"), "Some(3)");
+    }
+
+    #[test]
+    fn fails_unwritable_manifest() {
+        use std::collections::BTreeMap;
+        use task_model::{FORMAT, OutputRule, TaskSpec};
+
+        let spec = TaskSpec {
+            output_manifest: None,
+            format: FORMAT,
+            namespace: String::new(),
+            image: None,
+            arguments: vec!["sh".into(), "-c".into(), "echo ok > out.txt".into()],
+            workdir: None,
+            environment: BTreeMap::new(),
+            inputs: Vec::new(),
+            outputs: vec![OutputRule {
+                pattern: "*".into(),
+            }],
+            stdin: None,
+            containers: Vec::new(),
+            replaces_entrypoint: false,
+            run_as: None,
+            success_codes: Default::default(),
+        };
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let work = root.path().join("work");
+        let control = root.path().join("control");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        std::os::unix::fs::symlink("/dev/full", control.join(super::MANIFEST)).unwrap();
+        let folders = super::Folders {
+            work: work.to_str().unwrap(),
+            control: control.to_str().unwrap(),
+            home: home.to_str().unwrap(),
+            outbox: "",
+            owner: "",
+        };
+        let script = root.path().join("wrapper.sh");
+        std::fs::write(&script, super::wrapper(&spec, &folders)).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg(&script)
+            .output()
+            .expect("runs wrapper");
+        let recorded = std::fs::read_to_string(control.join(super::EXIT)).unwrap_or_default();
+        assert!(
+            !output.status.success() && recorded.trim() != "0",
+            "full manifest must fail: status={:?} exit={recorded:?}",
+            output.status.code()
+        );
+    }
+
+    #[test]
+    fn rejects_newline_output() {
+        use std::collections::BTreeMap;
+        use task_model::{FORMAT, OutputRule, TaskSpec};
+
+        let spec = TaskSpec {
+            output_manifest: None,
+            format: FORMAT,
+            namespace: String::new(),
+            image: None,
+            arguments: vec!["true".into()],
+            workdir: None,
+            environment: BTreeMap::new(),
+            inputs: Vec::new(),
+            outputs: vec![OutputRule {
+                pattern: "*".into(),
+            }],
+            stdin: None,
+            containers: Vec::new(),
+            replaces_entrypoint: false,
+            run_as: None,
+            success_codes: Default::default(),
+        };
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let work = root.path().join("work");
+        let control = root.path().join("control");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(work.join("good.txt"), "ok").unwrap();
+        std::fs::write(work.join("a\nfile evil.txt"), "bad").unwrap();
+        let folders = super::Folders {
+            work: work.to_str().unwrap(),
+            control: control.to_str().unwrap(),
+            home: home.to_str().unwrap(),
+            outbox: "",
+            owner: "",
+        };
+        let script = root.path().join("wrapper.sh");
+        std::fs::write(&script, super::wrapper(&spec, &folders)).unwrap();
+        std::process::Command::new("sh")
+            .arg(&script)
+            .output()
+            .expect("runs wrapper");
+        let recorded = std::fs::read_to_string(control.join(super::EXIT)).unwrap_or_default();
+        let manifest = std::fs::read_to_string(control.join(super::MANIFEST)).unwrap_or_default();
+        assert_eq!(
+            recorded.trim(),
+            "74",
+            "newline name must fail: {manifest:?}"
+        );
+        assert!(
+            !manifest.contains("evil.txt"),
+            "newline must not inject into manifest: {manifest:?}"
+        );
     }
 }

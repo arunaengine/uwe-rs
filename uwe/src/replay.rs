@@ -232,8 +232,13 @@ fn keep_newer(detail: &TaskDetail, store: &Store) -> Result<(), Failure> {
         let place = Path::new(declared);
         let made = (detail.outputs.iter()).find(|output| Path::new(&output.path) == place);
         let digest = made.and_then(|made| made.digest.clone());
-        // What uwe makes itself after a job, like an empty log, has none.
-        if digest.is_none() && detail.row.state == "succeeded" {
+        // What uwe makes itself after a job, like an empty log, has none. Only without content
+        // is it surely not of a later run.
+        let written = |file: &Path| {
+            std::fs::metadata(file).is_ok_and(|found| found.is_file() && found.len() > 0)
+        };
+        let holds = || written(place) || files_below(place).iter().any(|file| written(file));
+        if digest.is_none() && detail.row.state == "succeeded" && !holds() {
             continue;
         }
         let digest = digest.unwrap_or_default();
@@ -264,8 +269,8 @@ fn keep_newer(detail: &TaskDetail, store: &Store) -> Result<(), Failure> {
             let now = runtime.block_on(content_store::hash_file(&file));
             if file.exists() && !now.is_ok_and(|(now, _)| now.to_string() == digest) {
                 return Err(failure(format!(
-                    "uwe: {} is not as the task left it, and a replay would write over it; move \
-                     it away to replay the task",
+                    "uwe: {} may not be as the task left it, and a replay would write over it; \
+                     move it away to replay the task",
                     file.display()
                 )));
             }
@@ -789,6 +794,10 @@ mod tests {
         let refused = replayed(&detail).expect_err("a later run added a file");
         assert!(refused.contains(&shown(&added)), "{refused}");
         std::fs::remove_file(&added).unwrap();
+        std::fs::write(&log, "why a later run failed").unwrap();
+        let refused = replayed(&detail).expect_err("a later run filled the log");
+        assert!(refused.contains(&shown(&log)), "{refused}");
+        std::fs::write(&log, "").unwrap();
         // A job that failed made nothing, so what lies there now is of another run.
         detail.outputs.clear();
         detail.row.state = "failed".into();

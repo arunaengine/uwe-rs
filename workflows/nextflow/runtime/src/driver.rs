@@ -49,6 +49,8 @@ pub struct Settings {
     /// The command line that started the run, `workflow.commandLine`.
     pub command_line: String,
     pub secret_env: bool,
+    /// Whether the executor sets the secrets of a task as variables, so that no file holds them.
+    pub secret_variables: bool,
     pub local_options: bool,
     /// Where uwe pulled the pipeline from, which run observers hear.
     pub repository: Option<Repository>,
@@ -79,6 +81,7 @@ impl Default for Settings {
             run_name: "uwe".into(),
             command_line: String::new(),
             secret_env: false,
+            secret_variables: false,
             local_options: false,
             repository: None,
             resume: false,
@@ -86,6 +89,9 @@ impl Default for Settings {
         }
     }
 }
+
+/// The script that runs the hooks of a task around its own script.
+const LAUNCHER: &str = ".command.hooks";
 
 /// A host that prints to standard output and reads local files only.
 struct Console;
@@ -383,6 +389,12 @@ impl Nextflow {
                     });
                 }
                 let mut task = task(&request, &self.environment)?;
+                if self.settings.secret_variables {
+                    for input in task.inputs.iter_mut().filter(|input| input.path == LAUNCHER) {
+                        let script = input.content.take().unwrap_or_default();
+                        input.content = Some(script.replacen(crate::task::SECRET_SOURCE, "", 1));
+                    }
+                }
                 // The simulator makes up a file per pattern, and its `**` crosses folders.
                 if !self.launch.simulated {
                     let nested: Vec<_> = task.outputs.iter().flat_map(nested_patterns).collect();
@@ -1323,11 +1335,11 @@ pub fn task(
     let mut command = command(request);
     if let Some(launcher) = launcher {
         inputs.push(Input {
-            path: ".command.hooks".into(),
+            path: LAUNCHER.into(),
             content: Some(launcher),
             ..Default::default()
         });
-        command.splice(0..0, ["/bin/bash".into(), ".command.hooks".into()]);
+        command.splice(0..0, ["/bin/bash".into(), LAUNCHER.into()]);
     }
     Ok(Task {
         output_manifest: None,

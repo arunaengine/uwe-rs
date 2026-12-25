@@ -18,12 +18,29 @@ pub(crate) const HOST: &str = "host";
 /// A backend of the embedding host that runs the tasks of a run instead of a named executor.
 /// The run stages, caches and prepares Conda images for it as for a remote executor.
 #[derive(Clone)]
-pub struct HostExecutor(std::sync::Arc<dyn executor::DynBackend>);
+pub struct HostExecutor {
+    backend: std::sync::Arc<dyn executor::DynBackend>,
+    secrets: bool,
+}
 
 impl HostExecutor {
     /// Wraps a backend, such as `Arc::new(backend)` of any [`executor::Backend`].
     pub fn new(backend: std::sync::Arc<dyn executor::DynBackend>) -> HostExecutor {
-        HostExecutor(backend)
+        HostExecutor {
+            backend,
+            secrets: false,
+        }
+    }
+
+    /// Lets Nextflow processes name secrets, which a task lists in [`super::SECRET_NAMES`] as JSON.
+    /// The backend sets a variable for each one instead, and refuses a task when it lacks one.
+    pub fn with_secrets(mut self) -> HostExecutor {
+        self.secrets = true;
+        self
+    }
+
+    pub(crate) fn sets_secrets(&self) -> bool {
+        self.secrets
     }
 }
 
@@ -36,7 +53,7 @@ impl std::fmt::Debug for HostExecutor {
 /// Two host executors are equal when they share their backend.
 impl PartialEq for HostExecutor {
     fn eq(&self, other: &HostExecutor) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        std::sync::Arc::ptr_eq(&self.backend, &other.backend) && self.secrets == other.secrets
     }
 }
 
@@ -236,7 +253,7 @@ pub(crate) fn dynamic(
         "pbs" => std::sync::Arc::new(grid::pbs_backend(&scratch, run, setup).map_err(failed)?),
         "wr" => std::sync::Arc::new(wr::backend(&scratch, run, setup).map_err(failed)?),
         HOST => match &arguments.host_executor {
-            Some(host) => host.0.clone(),
+            Some(host) => host.backend.clone(),
             None => {
                 return Err(Failure::usage(
                     "uwe: only an embedding host sets the executor `host`",
@@ -528,8 +545,13 @@ pub(crate) fn executor(
             let store = setup.store(arguments)?;
             let folder = scratch.join(HOST);
             // The host may run tasks on other machines, so inputs are copied to the store.
-            let backend =
-                crate::executors::conda::Remote::new(host.0, store.clone(), &folder, run, setup);
+            let backend = crate::executors::conda::Remote::new(
+                host.backend,
+                store.clone(),
+                &folder,
+                run,
+                setup,
+            );
             let settings = crate::runner_settings(&setup.context(), true);
             let mut runner = task_runner::Runner::new(store, backend, run, settings);
             runner.references(setup.references.clone());

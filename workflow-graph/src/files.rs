@@ -116,12 +116,19 @@ pub fn segment(name: &str) -> io::Result<&str> {
     }
 }
 
-/// The path of an address, without its query and fragment; a local path as it is, as `?` and
-/// `#` are ordinary characters there.
+/// The path of an address, without its query and fragment; a local path as it is. As names in
+/// a bucket may hold `?` and `#`, a query starts with a name and `=` other than on the web.
 pub fn address_path(location: &str) -> &str {
-    match location.contains("://") {
-        true => location.split(['?', '#']).next().unwrap_or_default(),
-        false => location,
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+    let named = |query: &str| {
+        (query.split_once('=')).is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(plain))
+    };
+    match (location.split_once("://"), location.split_once('?')) {
+        (Some(("http" | "https" | "ftp", _)), _) => {
+            location.split(['?', '#']).next().unwrap_or_default()
+        }
+        (Some(_), Some((path, query))) if named(query) => path,
+        _ => location,
     }
 }
 
@@ -435,6 +442,9 @@ mod tests {
             ("s3://bucket/a%2Fb.txt", "b.txt"),
             ("s3://bucket/%C3%A4.txt", "\u{e4}.txt"),
             ("s3://bucket/50%.txt", "50%.txt"),
+            // uwe writes the names of files as they are to a bucket.
+            ("s3://bucket/run/a?b.txt", "a?b.txt"),
+            ("s3://bucket/run/a#b.txt", "a#b.txt"),
             // These escapes hide no plain name.
             ("https://host/a/%2E%2E", "%2E%2E"),
             ("https://host/a%5Cb%00", "a%5Cb%00"),

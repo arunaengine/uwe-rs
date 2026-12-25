@@ -75,6 +75,40 @@ pub fn duplicated(values: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Marks repeated values according to pandas' `keep` option: `"first"`, `"last"`, or `False`.
+pub fn duplicated_with(values: &[Value], keep: Option<&Value>) -> Result<Vec<Value>, Error> {
+    let mode = match keep.map(Value::plain) {
+        None => 0u8,
+        Some(Value::Str(text)) if text.as_ref() == "first" => 0,
+        Some(Value::Str(text)) if text.as_ref() == "last" => 1,
+        Some(Value::Bool(false)) => 2,
+        _ => {
+            return Err(Error::value_error(
+                "keep must be either \"first\", \"last\" or False",
+            ));
+        }
+    };
+    Ok(values
+        .iter()
+        .enumerate()
+        .map(|(position, value)| {
+            let repeated = match mode {
+                0 => values[..position]
+                    .iter()
+                    .any(|seen| same_label(seen, value)),
+                1 => values[position + 1..]
+                    .iter()
+                    .any(|seen| same_label(seen, value)),
+                _ => values
+                    .iter()
+                    .enumerate()
+                    .any(|(other, seen)| other != position && same_label(seen, value)),
+            };
+            Value::Bool(repeated)
+        })
+        .collect())
+}
+
 /// The type a column is cast to, or read as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DtypeKind {

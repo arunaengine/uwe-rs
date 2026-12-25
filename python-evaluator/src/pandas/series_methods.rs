@@ -221,15 +221,22 @@ pub fn attribute(this: &Value, data: SeriesData, name: &str) -> Option<Value> {
             Ok(Series::from_data(exploded))
         }),
         "value_counts" => series_method(this, name, value_counts),
-        "drop_duplicates" => series_method(this, name, |_, data, _| {
-            let flags = super::duplicated(&data.values);
+        "drop_duplicates" => series_method(this, name, |interpreter, data, mut args| {
+            let keep_mode = args.take(0, "keep");
+            let ignore_index = super::flag(interpreter, &mut args, "ignore_index", false)?;
+            let flags = super::duplicated_with(&data.values, keep_mode.as_ref())?;
             let keep: Vec<usize> = (0..data.values.len())
                 .filter(|position| matches!(flags[*position], Value::Bool(false)))
                 .collect();
-            Ok(Series::from_data(data.take(&keep)))
+            let mut result = data.take(&keep);
+            if ignore_index {
+                result.index = Labels::range(keep.len());
+            }
+            Ok(Series::from_data(result))
         }),
-        "duplicated" => series_method(this, name, |_, data, _| {
-            let flags = super::duplicated(&data.values);
+        "duplicated" => series_method(this, name, |_, data, mut args| {
+            let keep_mode = args.take(0, "keep");
+            let flags = super::duplicated_with(&data.values, keep_mode.as_ref())?;
             Ok(Series::from_data(data.with_values(flags)))
         }),
         "sort_values" | "sort_index" => {

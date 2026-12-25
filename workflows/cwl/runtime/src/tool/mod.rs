@@ -216,6 +216,9 @@ pub fn task(
     if tool.is_some() {
         initial_workdir(process, scope, &evaluator, &inputs, &runtime, &mut stager)?;
     }
+    if let Some(clash) = stager.clash.take() {
+        return Err(clash);
+    }
     adjust(&mut inputs, &stager.paths);
     let runtime_value = Value::Map(runtime.clone());
     let null = Value::Null;
@@ -599,6 +602,11 @@ pub fn task(
             .flat_map(|tool| &tool.success_codes)
             .filter_map(|code| i32::try_from(*code).ok().filter(|code| *code != 0))
             .collect(),
+        zero_fails: tool.as_ref().is_some_and(|tool| {
+            !tool.success_codes.contains(&0)
+                && (tool.temporary_fail_codes.contains(&0)
+                    || tool.permanent_fail_codes.contains(&0))
+        }),
         mounts: Vec::new(),
     };
     // Outputs at the path of an input file get its location back, as with cwltool's path

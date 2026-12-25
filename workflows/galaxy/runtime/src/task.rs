@@ -159,6 +159,7 @@ pub(crate) fn build(
         inputs,
         outputs: made.iter().map(|output| output.path.clone()).collect(),
         success_codes: (1..=255).filter(|code| !fatal(tool, *code)).collect(),
+        zero_fails: fatal(tool, 0),
         ..Task::default()
     };
     Ok(Planned { task, made })

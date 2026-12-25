@@ -42,6 +42,7 @@ fn stores_completed_outputs() {
     let store = root.path().join("stored");
     std::fs::create_dir(&store).unwrap();
     std::fs::write(store.join("optional.txt"), "optional").unwrap();
+    std::os::unix::fs::symlink(root.path().join("gone"), store.join("out.txt")).unwrap();
     let source = format!(
         "process P {{\n storeDir '{}'\n output:\n path 'out.txt'\n path 'optional.txt', optional: true\n script:\n 'true'\n}}\nworkflow {{ P(); P.out[0].view {{ it.text }} }}",
         store.display()
@@ -129,6 +130,7 @@ fn ended(root: &std::path::Path, body: &str, made: &[&str], simulated: bool) -> 
     let mut output = Output::default();
     let (mut run, requests) = Run::start(&module, &options, &mut output).unwrap();
     let mut outcome = TaskOutcome::default();
+    std::fs::create_dir_all(root.join("work")).unwrap();
     for name in made {
         let path = root.join("work").join(name);
         match name.strip_suffix('/') {
@@ -170,6 +172,64 @@ fn keeps_stored_neighbours() {
         "new"
     );
     assert!(!store.join("in.txt").exists(), "an input is no output");
+}
+
+/// A name that links to a shared file gets a file of its own.
+#[test]
+fn keeps_linked_files() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    let shared = root.path().join("shared.txt");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(&shared, "shared").unwrap();
+    std::os::unix::fs::symlink(&shared, store.join("index.txt")).unwrap();
+    let body = format!(
+        "storeDir '{}'\n input:\n path text\n output:\n path 'index.txt'\n path 'data.txt'",
+        store.display()
+    );
+    let made = ["index.txt", "data.txt"];
+    assert_eq!(ended(root.path(), &body, &made, false), "index.txt\n");
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "shared");
+    for name in made {
+        let stored = std::fs::read_to_string(store.join(name)).unwrap();
+        assert_eq!(stored, "new", "{name}");
+    }
+}
+
+/// A task that misses an output saves none, as the next run would take them with the older
+/// files of the store.
+#[test]
+fn saves_complete_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("index.txt"), "old").unwrap();
+    let source = format!(
+        "process P {{\n storeDir '{}'\n output:\n path 'data.txt'\n path 'index.txt'\n script:\n 'true'\n}}\nworkflow {{ P() }}",
+        store.display()
+    );
+    let parsed = parse_script(&source);
+    let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+    let mut output = Output::default();
+    let (mut run, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+    let made = root.path().join("data.txt");
+    std::fs::write(&made, "new").unwrap();
+    let outcome = TaskOutcome {
+        id: requests[0].id,
+        files: vec![(
+            "data.txt".into(),
+            PathValue::parse(&made.to_string_lossy(), "/"),
+        )],
+        ..TaskOutcome::default()
+    };
+    let error = run.complete(outcome, &mut output).unwrap_err().to_string();
+    assert!(
+        error.contains("Missing output file(s) `index.txt`"),
+        "{error}"
+    );
+    let (_, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+    assert_eq!(requests.len(), 1, "the next run makes both files");
+    assert!(!store.join("data.txt").exists());
 }
 
 #[test]
@@ -219,6 +279,32 @@ fn reuses_named_hidden() {
         ("'**.txt', hidden: true", "[.b.txt, .c.txt, a.txt]\n"),
     ] {
         assert_eq!(reused(pattern), expected, "{pattern}");
+    }
+}
+
+/// The store gives the hidden files back that a pattern with a dot in brackets took.
+#[test]
+fn reuses_bracket_dots() {
+    for pattern in [
+        "'[_.]meta.txt'",
+        "'{[_.]meta,x}.txt'",
+        "'[+-9_]meta.txt'",
+        "'*/[_.]meta.txt'",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let body = format!(
+            "storeDir '{}'\n input:\n path text\n output:\n path {pattern}",
+            root.path().join("stored").display()
+        );
+        let made = match pattern.contains("*/") {
+            true => &["out/", "out/.meta.txt", "out/_meta.txt"][..],
+            false => &[".meta.txt", "_meta.txt"],
+        };
+        let expected = "[.meta.txt, _meta.txt]\n";
+        assert_eq!(ended(root.path(), &body, made, false), expected);
+        // No task runs now, so one that ends without files would fail.
+        let reused = ended(root.path(), &body, &[], false);
+        assert_eq!(reused, expected, "{pattern}");
     }
 }
 
@@ -310,5 +396,31 @@ fn refuses_store_after() {
         error
             .to_string()
             .contains("output transfer before the hook")
+    );
+}
+
+#[test]
+fn ignores_staged_input() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir(&store).unwrap();
+    let input = root.path().join("input.txt");
+    std::fs::write(&input, "in").unwrap();
+    // Only a file matching the staged input name sits in storeDir.
+    std::fs::write(store.join("input.txt"), "in").unwrap();
+    let source = format!(
+        "process P {{\n storeDir '{}'\n input:\n path 'input.txt'\n output:\n path '*'\n script:\n 'echo out > out.txt'\n}}\nworkflow {{ P(file('{}')) }}",
+        store.display(),
+        input.display()
+    );
+    let parsed = parse_script(&source);
+    let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+    let mut output = Output::default();
+    let (_run, requests) = Run::start(&module, &Options::default(), &mut output)
+        .expect("does not fail with missing outputs");
+    assert_eq!(
+        requests.len(),
+        1,
+        "task must run when storeDir only holds the input name"
     );
 }

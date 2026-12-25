@@ -116,15 +116,17 @@ pub fn command(request: &TaskRequest) -> Vec<String> {
     arguments
 }
 
-pub fn launcher(request: &TaskRequest) -> Option<String> {
+/// The script around the command of a task: its hooks, and its secrets when `secret_file` says
+/// that a file holds them.
+pub fn launcher(request: &TaskRequest, secret_file: bool) -> Option<String> {
     let before = directive(&request.directives, "beforeScript")
         .filter(Value::truth)
         .map(|value| value.to_string());
     let after = directive(&request.directives, "afterScript")
         .filter(Value::truth)
         .map(|value| value.to_string());
-    let secrets = secrets(&request.directives).unwrap_or_default();
-    if before.is_none() && after.is_none() && secrets.is_empty() {
+    let sourced = secret_file && !secrets(&request.directives).unwrap_or_default().is_empty();
+    if before.is_none() && after.is_none() && !sourced {
         return None;
     }
     let mut script = String::from(
@@ -134,7 +136,7 @@ pub fn launcher(request: &TaskRequest) -> Option<String> {
         script.push_str(&format!("{{\n{before}\n}} >&2\n"));
     }
     script.push_str("set -u\nexport NXF_TASK_WORKDIR=\"$PWD\"\n");
-    if !secrets.is_empty() {
+    if sourced {
         script.push_str(&format!("source {SECRET_FILE}\n"));
     }
     for (_, name) in &request.staged {

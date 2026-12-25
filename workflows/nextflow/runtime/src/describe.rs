@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use nextflow_evaluator::split::Format;
+use nextflow_evaluator::value::Value;
 use serde_json::json;
 
 use crate::export::{Callback, Criteria, Kind, Order, callback, value};
@@ -12,7 +13,7 @@ use crate::operator::{
     Buffer, Closing, Collate, Each, Factory, Gather, Gathering, Invoke, Opening, Single, Sort,
 };
 use crate::route::{Merge, Route};
-use crate::split::{Split, Subscribe};
+use crate::split::{Split, SplitFiles, Subscribe};
 
 pub fn factory(node: &Factory) -> Result<Kind, String> {
     if let Some(failure) = &node.failure {
@@ -185,6 +186,13 @@ pub fn merge(node: &Merge) -> Result<Kind, String> {
 }
 
 pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
+    let seed = match &node.seed {
+        None | Some(Value::Null) => None,
+        Some(Value::Closure(_) | Value::Map(_) | Value::Path(_)) => {
+            return Err("collectFile with a dynamic seed".into());
+        }
+        Some(other) => Some(other.to_string()),
+    };
     Ok(Kind::CollectFile {
         callback: callback(&node.closure)?,
         name: node.name.clone(),
@@ -193,7 +201,7 @@ pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
         sort: order(&node.sort)?,
         skip: node.skip,
         keep_header: node.keep_header,
-        seed: node.seed.clone(),
+        seed,
     })
 }
 
@@ -206,6 +214,12 @@ pub fn split(node: &Split) -> Result<Kind, String> {
         [first, second] if fastq && first != second => Some(json!({"at": [first, second]})),
         _ => return Err("a split of several elements that are no FASTQ pair".into()),
     };
+    let files = match &node.files {
+        None => false,
+        Some(SplitFiles::Implicit(_, None)) => true,
+        // The compiled split numbers its files in another way than Nextflow.
+        Some(_) => return Err("a split into files of a given name or folder".into()),
+    };
     Ok(Kind::Split {
         splitter: node.splitter.clone(),
         elem: node.elems.first().copied().filter(|_| pair.is_none()),
@@ -213,7 +227,8 @@ pub fn split(node: &Split) -> Result<Kind, String> {
         each: callback(&node.each)?,
         decompress: node.decompress,
         count: node.total.is_some(),
-        files: node.files.is_some(),
+        files,
+        compress: node.compress,
     })
 }
 

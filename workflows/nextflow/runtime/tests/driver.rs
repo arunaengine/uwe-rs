@@ -223,6 +223,38 @@ fn builds_task_graph() {
     assert!(document.is_file());
 }
 
+/// Nextflow refuses files of one name in one task, as one would replace the other.
+#[test]
+fn refuses_name_collisions() {
+    let run = |files: &str, simulated: bool| {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let script = format!(
+            "process P {{\n    input:\n    path reads\n    script:\n    'true'\n}}\n\
+             workflow {{\n    P([{files}])\n}}\n"
+        );
+        std::fs::write(directory.path().join("main.nf"), script).expect("writes the script");
+        let launch = Launch {
+            target: directory.path().to_owned(),
+            simulated,
+            ..Launch::default()
+        };
+        let mut driver = nextflow_runtime::driver(&launch).expect("a driver");
+        let mut executor = Simulator::new(directory.path().join("simulator"));
+        let result = execute("main.nf", driver.as_mut(), &mut executor).into_result();
+        result.map(drop).map_err(|error| error.to_string())
+    };
+    let versions = "file('https://host/a.txt?version=1'), file('https://host/a.txt?version=2')";
+    for files in ["file('/one/a.txt'), file('/two/a.txt')", versions] {
+        let error = run(files, false).expect_err("one replaces the other");
+        assert!(
+            error.contains("Process `P` input file name collision") && error.contains("a.txt"),
+            "{error}"
+        );
+        assert_eq!(run(files, true), Ok(()), "made-up files may share names");
+    }
+    assert_eq!(run("file('/one/a.txt'), file('/one/a.txt')", false), Ok(()));
+}
+
 #[cfg(unix)]
 #[test]
 fn bin_helpers_run() {
@@ -322,6 +354,25 @@ fn copies_staged_inputs() {
     assert_eq!(writable(1), Some(workflow_graph::Writable::Copy));
     let script = &graph.nodes[1].task.inputs[0];
     assert_eq!(script.writable, workflow_graph::Writable::No);
+}
+
+/// A repeat reads the restored config of the launch folder, which lies in another folder.
+#[test]
+fn reads_restored_config() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let script = "process A {\n    script:\n    \"echo ${params.which}\"\n}\nworkflow { A() }\n";
+    std::fs::write(directory.path().join("main.nf"), script).expect("writes the script");
+    let restored = directory.path().join("restored");
+    std::fs::create_dir(&restored).expect("makes the folder");
+    std::fs::write(restored.join("nextflow.config"), "params.which = 'then'\n").expect("writes");
+    let launch = Launch {
+        target: directory.path().join("main.nf"),
+        config_folder: Some(restored),
+        ..Launch::default()
+    };
+    let graph = run(directory.path(), launch);
+    let script = graph.nodes[0].task.script.clone().unwrap_or_default();
+    assert!(script.contains("echo then"), "{script}");
 }
 
 #[test]

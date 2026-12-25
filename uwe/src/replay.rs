@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use content_store::Store;
 use run_database::{Database, Log, RunStart, TaskDetail};
-use task_model::Digest;
+use task_model::{Digest, TreeEntry};
 use workflow_graph::{Driver, DriverError, Engine, Language, Outcome, Task, TaskId, Writable};
 
 use super::duration;
@@ -144,6 +144,7 @@ fn replayed_task(
     store: &Store,
     folder: &Path,
 ) -> Result<(Task, Vec<String>), Failure> {
+    keep_newer(detail, store)?;
     let mut task = detail.description.clone();
     let mut from_store = Vec::new();
     task.after.clear();
@@ -216,6 +217,80 @@ fn replayed_task(
         from_store.push(input.path.clone());
     }
     Ok((task, from_store))
+}
+
+/// Refuses to replay a task of a shared folder, like a Snakemake job, that would write over
+/// other content there than the task made, like the result of a later run.
+fn keep_newer(detail: &TaskDetail, store: &Store) -> Result<(), Failure> {
+    let task = &detail.description;
+    if !(task.inputs.iter()).any(|input| input.writable == Writable::Shared) {
+        return Ok(());
+    }
+    let runtime = crate::changes::runtime()?;
+    // The job names its outputs in the folder by their whole paths; a failed one has no digests.
+    for declared in &task.outputs {
+        let place = Path::new(declared);
+        let made = (detail.outputs.iter()).find(|output| Path::new(&output.path) == place);
+        let digest = made.and_then(|made| made.digest.clone());
+        // What uwe makes itself after a job, like an empty log, has none. Only without content
+        // is it surely not of a later run.
+        let written = |file: &Path| {
+            std::fs::metadata(file).is_ok_and(|found| found.is_file() && found.len() > 0)
+        };
+        let holds = || written(place) || files_below(place).iter().any(|file| written(file));
+        if digest.is_none() && detail.row.state == "succeeded" && !holds() {
+            continue;
+        }
+        let digest = digest.unwrap_or_default();
+        let tree = made
+            .filter(|made| made.directory)
+            .and_then(|_| runtime.block_on(store.get_tree(&digest.parse().ok()?)).ok());
+        let files: Vec<(PathBuf, String)> = match tree {
+            Some(tree) => {
+                let listed = (tree.entries.into_iter()).filter_map(|entry| match entry {
+                    TreeEntry::File { path, digest, .. } => {
+                        Some((place.join(path), digest.to_string()))
+                    }
+                    _ => None,
+                });
+                let mut files: Vec<_> = listed.collect();
+                // The job makes its folder anew, without what came later than uwe's own stamp.
+                let mut later = files_below(place);
+                later.retain(|file| {
+                    !file.ends_with(".snakemake_timestamp")
+                        && !files.iter().any(|(listed, _)| listed == file)
+                });
+                files.extend(later.into_iter().map(|file| (file, String::new())));
+                files
+            }
+            None => vec![(place.to_owned(), digest)],
+        };
+        for (file, digest) in files {
+            let now = runtime.block_on(content_store::hash_file(&file));
+            if file.exists() && !now.is_ok_and(|(now, _)| now.to_string() == digest) {
+                return Err(failure(format!(
+                    "uwe: {} may not be as the task left it, and a replay would write over it; \
+                     move it away to replay the task",
+                    file.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The files and links in a folder and its folders.
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let (mut files, mut folders) = (Vec::new(), vec![folder.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                true => folders.push(entry.path()),
+                false => files.push(entry.path()),
+            }
+        }
+    }
+    files
 }
 
 /// How the replay compares with the task as it ran, and the end of the logs of both. The inputs
@@ -342,10 +417,11 @@ struct Replay {
 }
 
 impl Replay {
-    /// Whether the task ended with 0 or a code that its workflow accepts.
+    /// Whether the task ended with a code that its workflow accepts.
     fn accepted(&self) -> bool {
-        (self.task.iter().zip(&self.outcome)).any(|(task, outcome)| {
-            outcome.exit_code == 0 || task.success_codes.contains(&outcome.exit_code)
+        (self.task.iter().zip(&self.outcome)).any(|(task, outcome)| match outcome.exit_code {
+            0 => !task.zero_fails,
+            code => task.success_codes.contains(&code),
         })
     }
 }
@@ -406,6 +482,54 @@ mod tests {
             assert_eq!(taken, accepted, "exit {exit_code}");
             assert_eq!(driver.finish().is_ok(), accepted, "exit {exit_code}");
         }
+    }
+
+    /// A task that takes only other exit codes than 0 fails also in its replay with 0.
+    #[test]
+    fn refuses_unlisted_zero() {
+        let wdl = |codes: &str, inputs: &str| {
+            format!(
+                "version 1.1\ntask t {{\n  input {{ {inputs} }}\n  command <<< true >>>\n  runtime {{ \
+                 container: \"debian:12\" returnCodes: {codes} }}\n}}\n"
+            )
+        };
+        let cwl = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: 'true'\nsuccessCodes: [1]\npermanentFailCodes: [0]\ninputs: []\noutputs: []\n";
+        let mut wrong = Vec::new();
+        for (name, text, zero) in [
+            ("one.wdl", wdl("1", ""), false),
+            ("both.wdl", wdl("[0, 1]", ""), true),
+            // A code from an input keeps the task with the driver of WDL.
+            ("given.wdl", wdl("code", "Int code = 1"), false),
+            ("fails.cwl", cwl.to_owned(), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(name), text).unwrap();
+            let mut settings = crate::run::Settings::new(root.path().join(name));
+            settings.executor = Some("simulator".into());
+            settings.database = Some(root.path().join("runs.sqlite"));
+            settings.cache_folder = Some(root.path().join("cache"));
+            settings.setup = Some(Setup::default());
+            let ran = crate::RunRequest::new(settings).run_blocking();
+            let ran = ran.unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert!(ran.execution.error.is_none(), "{name}");
+            let database = Database::open(&root.path().join("runs.sqlite")).unwrap();
+            let task = database.tasks(&ran.id).unwrap()[0].id;
+            let recorded = database.task(&ran.id, task).unwrap().unwrap();
+            for (exit_code, accepted) in [(0, zero), (1, true), (2, false)] {
+                let mut driver = Replay {
+                    language: Language::Wir,
+                    task: Some(recorded.description.clone()),
+                    outcome: Some(Outcome {
+                        exit_code,
+                        ..Outcome::default()
+                    }),
+                };
+                if driver.finish().is_ok() != accepted {
+                    wrong.push(format!("{name} with exit code {exit_code}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
@@ -563,5 +687,121 @@ mod tests {
         let (task, _) = replayed_task(&detail, &empty, &root.path().join("verified")).unwrap();
         std::fs::write(&local, "changed again").unwrap();
         assert_eq!(std::fs::read(&task.inputs[0].source).unwrap(), b"original");
+    }
+
+    /// A Snakemake job runs again in its working folder, where another run may have written
+    /// newer results since.
+    #[test]
+    fn keeps_newer_results() {
+        let root = tempfile::tempdir().unwrap();
+        let workdir = root.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir_all(workdir.join("tables")).unwrap();
+        let store = Store::local(&root.path().join("store")).unwrap();
+        let runtime = crate::changes::runtime().unwrap();
+        let (result, table) = (workdir.join("result.txt"), workdir.join("tables/a.txt"));
+        // The session makes an empty log after the job, so the record has no digest of it.
+        let log = workdir.join("job.log");
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&result, "first").unwrap();
+        std::fs::write(&table, "first").unwrap();
+        std::fs::write(workdir.join("tables/.snakemake_timestamp"), "").unwrap();
+        let (file, size) = runtime.block_on(store.put_file(&result)).unwrap();
+        let tree = task_model::Tree {
+            entries: vec![TreeEntry::File {
+                path: "a.txt".into(),
+                digest: file.clone(),
+                size,
+                executable: false,
+            }],
+        };
+        let folder = runtime.block_on(store.put_tree(&tree)).unwrap();
+        let shown = |path: &Path| path.to_string_lossy().into_owned();
+        // The runner reports the outputs of the job by their whole paths.
+        let output = |path: &Path, directory: bool, digest: &Digest| workflow_graph::OutputFile {
+            path: shown(path),
+            location: "runs/original/1/1/outputs".into(),
+            directory,
+            size: Some(size),
+            digest: Some(digest.to_string()),
+        };
+        let place = Digest::sha256(shown(&workdir).as_bytes());
+        let task = Task {
+            id: TaskId(1),
+            inputs: vec![Input {
+                path: shown(&workdir),
+                source: shown(&workdir),
+                directory: true,
+                writable: Writable::Shared,
+                ..Input::default()
+            }],
+            outputs: vec![
+                shown(&result),
+                format!("{}/", shown(&workdir.join("tables"))),
+                shown(&log),
+            ],
+            workdir: Some(shown(&workdir)),
+            ..Task::default()
+        };
+        let start = RunStart {
+            id: "original".into(),
+            resumes: None,
+            workflow: shown(&workdir.join("Snakefile")),
+            language: Language::Snakemake,
+            revision: None,
+            arguments: vec![],
+            parameters: vec![],
+            executor: "local".into(),
+            simulated: false,
+            store: None,
+            program: None,
+            launch: None,
+            workflow_folder: None,
+            repeats: None,
+        };
+        let path = root.path().join("runs.sqlite");
+        let mut recorder = Database::open(&path).unwrap().record(&start).unwrap();
+        recorder.requested(&task, &[]);
+        recorder.started(task.id, 1);
+        let outcome = Outcome {
+            id: task.id,
+            inputs: [(shown(&workdir), place.to_string())].into(),
+            files: vec![
+                output(&result, false, &file),
+                output(&workdir.join("tables"), true, &folder),
+            ],
+            ..Outcome::default()
+        };
+        recorder.finished(&outcome, 1, false);
+        recorder.ended(None);
+        recorder.close().unwrap();
+        let database = Database::open(&path).unwrap();
+        let mut detail = database.task("original", 1).unwrap().unwrap();
+        let replayed = |detail: &TaskDetail| {
+            let made = replayed_task(detail, &store, &root.path().join("replay"));
+            made.map(|_| ()).map_err(|error| error.message)
+        };
+        assert_eq!(replayed(&detail), Ok(()), "the files are those of the run");
+        for newer in [&result, &table] {
+            std::fs::write(newer, "newer").unwrap();
+            let refused = replayed(&detail).expect_err("a newer result lies there");
+            assert!(refused.contains(&shown(newer)), "{refused}");
+            std::fs::remove_file(newer).unwrap();
+            assert_eq!(replayed(&detail), Ok(()), "nothing lies there");
+        }
+        let added = workdir.join("tables/deep/b.txt");
+        std::fs::create_dir_all(added.parent().unwrap()).unwrap();
+        std::fs::write(&added, "added").unwrap();
+        let refused = replayed(&detail).expect_err("a later run added a file");
+        assert!(refused.contains(&shown(&added)), "{refused}");
+        std::fs::remove_file(&added).unwrap();
+        std::fs::write(&log, "why a later run failed").unwrap();
+        let refused = replayed(&detail).expect_err("a later run filled the log");
+        assert!(refused.contains(&shown(&log)), "{refused}");
+        std::fs::write(&log, "").unwrap();
+        // A job that failed made nothing, so what lies there now is of another run.
+        detail.outputs.clear();
+        detail.row.state = "failed".into();
+        std::fs::write(&result, "newer").unwrap();
+        assert!(replayed(&detail).is_err());
     }
 }

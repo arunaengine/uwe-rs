@@ -49,6 +49,8 @@ pub struct Settings {
     /// The command line that started the run, `workflow.commandLine`.
     pub command_line: String,
     pub secret_env: bool,
+    /// Whether the executor sets the secrets of a task as variables, so that no file holds them.
+    pub secret_variables: bool,
     pub local_options: bool,
     /// Where uwe pulled the pipeline from, which run observers hear.
     pub repository: Option<Repository>,
@@ -79,6 +81,7 @@ impl Default for Settings {
             run_name: "uwe".into(),
             command_line: String::new(),
             secret_env: false,
+            secret_variables: false,
             local_options: false,
             repository: None,
             resume: false,
@@ -382,9 +385,25 @@ impl Nextflow {
                         message: "process secret injection requires the local executor".into(),
                     });
                 }
-                let mut task = task(&request, &self.environment)?;
+                let hosted = self.settings.secret_variables;
+                if hosted && !names.is_empty() && request.stdout {
+                    return Err(DriverError::new(format!(
+                        "the process {} asks for a secret, so its standard output is kept back and \
+                         cannot be an output; write it to a file",
+                        request.process
+                    )));
+                }
+                if let Some(name) = (names.iter()).find(|name| hosted && request.env.iter().any(|out| **out == ***name)) {
+                    return Err(DriverError::new(format!(
+                        "the process {} gives the secret {name} out as an `env` output, which \
+                         would show its value",
+                        request.process
+                    )));
+                }
+                let mut task = task_for(&request, &self.environment, !hosted)?;
                 // The simulator makes up a file per pattern, and its `**` crosses folders.
                 if !self.launch.simulated {
+                    check_names(&request)?;
                     let nested: Vec<_> = task.outputs.iter().flat_map(nested_patterns).collect();
                     task.outputs.splice(0..0, nested);
                 }
@@ -630,6 +649,7 @@ impl Nextflow {
             launch: launch_folder(self.settings.host.as_ref())
                 .to_string_lossy()
                 .into_owned(),
+            reads: crate::export::config_reads(&options.config),
             ..crate::export::Network::default()
         })
     }
@@ -1059,7 +1079,8 @@ fn load_config(
         tree::deep_merge(&values, &params(&bare, typed)?);
     }
     let project = std::path::absolute(project).unwrap_or_else(|_| project.to_owned());
-    let files = nextflow_config::files(&project, &launch_dir, &launch.configs);
+    let folder = launch.config_folder.as_deref().unwrap_or(&launch_dir);
+    let files = nextflow_config::files(&project, folder, &launch.configs);
     let options = nextflow_config::Options {
         profiles: (!launch.profiles.is_empty()).then(|| launch.profiles.clone()),
         params: values,
@@ -1232,6 +1253,23 @@ fn nested_patterns(pattern: &String) -> Vec<String> {
     nested.filter(|made| made != pattern).collect()
 }
 
+/// Refuses files of one name from different places, as Nextflow does: one would replace the other.
+fn check_names(request: &TaskRequest) -> Result<(), DriverError> {
+    let mut sources = BTreeMap::new();
+    let taken = (request.staged.iter()).find(|(source, name)| {
+        let first = sources.entry(name).or_insert(source);
+        *first != source
+    });
+    match taken {
+        None => Ok(()),
+        Some((_, name)) => Err(DriverError::new(format!(
+            "Process `{}` input file name collision -- There are multiple input files for the \
+             file name {name}",
+            request.process
+        ))),
+    }
+}
+
 /// Whether the script of a task names one of these `bin` scripts as a word of its own. As in
 /// Nextflow, only such a task depends on `bin`, so a change there reruns only those.
 fn names_bin_script(task: &Task, scripts: &[String]) -> bool {
@@ -1256,6 +1294,16 @@ pub fn task(
     request: &TaskRequest,
     environment: &BTreeMap<String, String>,
 ) -> Result<Task, DriverError> {
+    task_for(request, environment, true)
+}
+
+/// Like [`task`], with a file of secrets or, without `secret_file`, with variables that the
+/// executor sets.
+fn task_for(
+    request: &TaskRequest,
+    environment: &BTreeMap<String, String>,
+    secret_file: bool,
+) -> Result<Task, DriverError> {
     let reuse = match request
         .directives
         .iter()
@@ -1269,23 +1317,27 @@ pub fn task(
     };
     let mut environment = environment.clone();
     let names = crate::task::secrets(&request.directives).map_err(error)?;
-    if !names.is_empty() {
-        environment.insert(
-            crate::task::SECRET_NAMES.into(),
-            serde_json::to_string(&names).unwrap(),
-        );
-    }
     environment.extend(
         request
             .input_environment
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string())),
     );
+    // Only its `secret` directives say which secrets a process gets, no variable from elsewhere.
+    let listed = |mut environment: BTreeMap<String, String>| {
+        environment.remove(crate::task::SECRET_NAMES);
+        if !names.is_empty() {
+            let names = serde_json::to_string(&names).unwrap();
+            environment.insert(crate::task::SECRET_NAMES.into(), names);
+        }
+        environment
+    };
     if request.made.is_some() || request.agent.is_some() {
-        return Ok(exec_task(request, environment, reuse));
+        return Ok(exec_task(request, listed(environment), reuse));
     }
     let mut resources = resources(request).map_err(DriverError::new)?;
     crate::options::apply(&request.directives, &mut resources, &mut environment).map_err(error)?;
+    let environment = listed(environment);
     let mut inputs = vec![Input {
         path: SCRIPT.into(),
         source: String::new(),
@@ -1297,7 +1349,7 @@ pub fn task(
         true => workflow_graph::Writable::Copy,
         false => workflow_graph::Writable::No,
     };
-    let launcher = launcher(request);
+    let launcher = launcher(request, secret_file);
     for (source, name) in &request.staged {
         let (source, directory) = match source.prefix {
             None => (source.path.clone(), Path::new(&source.path).is_dir()),
@@ -1354,6 +1406,7 @@ pub fn task(
         replaces_entrypoint: false,
         reuse,
         mounts: Vec::new(),
+        zero_fails: false,
     })
 }
 
@@ -1401,6 +1454,7 @@ fn exec_task(
         replaces_entrypoint: false,
         reuse,
         mounts: Vec::new(),
+        zero_fails: false,
     }
 }
 

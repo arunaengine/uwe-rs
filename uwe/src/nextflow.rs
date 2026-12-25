@@ -458,6 +458,11 @@ pub(crate) fn secret_file(
     Ok(file)
 }
 
+/// Whether the backend of an embedding host sets the secrets that processes name.
+fn hosts_secrets(arguments: &Arguments) -> bool {
+    (arguments.host_executor.as_ref()).is_some_and(crate::run::HostExecutor::sets_secrets)
+}
+
 /// The host of a run; remote files are cached in `downloads` of the cache directory.
 fn console(quiet: bool, setup: &Setup, variables: &config_file::SecretValues) -> Console {
     Console {
@@ -509,6 +514,7 @@ pub fn blocks(
             | Some("flyte" | "snowflake")
             | Some("jarvice" | "wr" | "host")
     );
+    let hosted = hosts_secrets(arguments);
     let resume = arguments.resume.is_some();
     // The callbacks and process adapters of the run start in the folder the run starts in.
     let started =
@@ -533,7 +539,8 @@ pub fn blocks(
                 container_engine: Some(engine.clone()),
                 run_name: run.clone(),
                 command_line: std::env::args().collect::<Vec<_>>().join(" "),
-                secret_env: local,
+                secret_env: local || hosted,
+                secret_variables: hosted,
                 local_options: local,
                 repository: None,
                 resume,
@@ -616,13 +623,15 @@ pub fn driver(
         container_engine: Some(setup.engine_kind(arguments)),
         run_name: run.to_owned(),
         command_line: std::env::args().collect::<Vec<_>>().join(" "),
-        secret_env: !matches!(
-            arguments.executor.as_deref(),
-            Some("tes" | "slurm" | "kubernetes" | "aws-batch" | "google-batch" | "azure-batch")
-                | Some("nomad" | "htcondor" | "pbs")
-                | Some("flyte" | "snowflake")
-                | Some("jarvice" | "wr" | "host")
-        ),
+        secret_env: hosts_secrets(arguments)
+            || !matches!(
+                arguments.executor.as_deref(),
+                Some("tes" | "slurm" | "kubernetes" | "aws-batch" | "google-batch" | "azure-batch")
+                    | Some("nomad" | "htcondor" | "pbs")
+                    | Some("flyte" | "snowflake")
+                    | Some("jarvice" | "wr" | "host")
+            ),
+        secret_variables: hosts_secrets(arguments),
         local_options: !matches!(
             arguments.executor.as_deref(),
             Some("tes" | "slurm" | "kubernetes" | "aws-batch" | "google-batch" | "azure-batch")

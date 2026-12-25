@@ -608,7 +608,13 @@ impl Binding {
         if !self.conda_enabled {
             directives.retain(|directive| &*directive.name != "conda");
         }
-        crate::task::secrets(&directives)?;
+        // The interpreter runs an `exec:` section, where no secret is set.
+        if !crate::task::secrets(&directives)?.is_empty() && self.runs_exec() {
+            return Err(Error::Unsupported {
+                message: "process directive `secret` with an `exec:` section".into(),
+                span: self.process.span,
+            });
+        }
         Ok(directives)
     }
 
@@ -687,7 +693,7 @@ impl Binding {
             && let Some(directory) = &store
             && let Ok(Some(probe)) = interpreter.render_probe(&mut frame, &self.process, &task)
             && let Some(files) = crate::store::files(&probe.outputs, directory, interpreter.host())?
-            && self.stored_outputs(&probe.outputs, &files, &self.name)
+            && self.stored_outputs(&probe.outputs, &files, &self.name, &frame.staged)
         {
             reused = Some((probe, files));
         }
@@ -777,8 +783,9 @@ impl Binding {
             publish,
             store,
         };
-        let stored =
-            stored.filter(|files| self.stored_outputs(&flight.outputs, files, &flight.name));
+        let stored = stored.filter(|files| {
+            self.stored_outputs(&flight.outputs, files, &flight.name, &flight.frame.staged)
+        });
         Ok(Some(Asked {
             request,
             flight,
@@ -798,9 +805,10 @@ impl Binding {
         outputs: &[RenderedOutput],
         outcome: &TaskOutcome,
         name: &str,
+        staged: &[(PathValue, String)],
     ) -> bool {
         let mut bound = Bound {
-            staged: Vec::new(),
+            staged: staged.iter().map(|(_, name)| name.as_str()).collect(),
             files: Vec::new(),
             simulated: false,
         };
@@ -870,6 +878,13 @@ impl Binding {
             simulated,
         };
         if !simulated && let Some(directory) = &flight.store {
+            // The next run takes what the store holds, so nothing goes there without the rest.
+            for output in outputs {
+                if let Err(error) = Self::output_value(output, outcome, task, &mut 0, &mut bound) {
+                    return Ok(Collected::Missing(error));
+                }
+            }
+            bound.files.clear();
             let mut kept = Vec::new();
             for part in outputs.iter().flat_map(|output| &output.parts) {
                 if let RenderedPart::Path { patterns, options } = part {
@@ -1471,10 +1486,15 @@ pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool
 
 /// Whether an output pattern can take hidden files or files in hidden folders.
 pub(crate) fn names_hidden(pattern: &str, options: &Value) -> bool {
-    // A dot may be written as `[.]` or `\.` too.
-    let plain = pattern.replace(['[', ']', '\\'], "");
+    // A dot may be written as `\.` or stand in brackets too, like `[.]`, `[_.]` or `[+-9]`.
+    let named = |part: &str| {
+        let part = part.strip_prefix('\\').unwrap_or(part);
+        let set = part.split_inclusive(']').next().unwrap_or(part);
+        part.starts_with('.')
+            || set.starts_with('[') && glob_matches(set, ".") && !glob_matches(set, "\u{1}")
+    };
     option(options, "hidden").is_some_and(|value| value.truth())
-        || (alternatives(&plain).iter()).any(|pattern| format!("/{pattern}").contains("/."))
+        || (alternatives(pattern).iter()).any(|pattern| pattern.split('/').any(named))
 }
 
 /// The patterns that a glob with choices like `{a,b}.txt` stands for.

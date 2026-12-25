@@ -52,6 +52,8 @@ pub struct Arguments {
     pub preset: Option<String>,
     /// `-c file`, `-configfile file`
     pub configs: Vec<PathBuf>,
+    /// What [`Launch::config_folder`](workflow_graph::Launch::config_folder) says.
+    pub config_folder: Option<PathBuf>,
     /// `--name value` and `--config name=value`, in the order given.
     pub params: Vec<(String, String)>,
     /// `-inputs file` or `-params-file file`: a CWL job file or a params file.

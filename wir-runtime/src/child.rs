@@ -155,6 +155,14 @@ impl Child {
         }
     }
 
+    /// Prepares a child task before the engine retries it after a machine failure.
+    pub fn prepare_retry(&mut self, task: TaskId) -> Result<(), DriverError> {
+        match self.children.get(&task) {
+            Some(child) => self.driver.prepare_retry(*child),
+            None => Ok(()),
+        }
+    }
+
     /// What the child noticed, with the tasks that notes name under their parent ids.
     pub fn notes(&mut self) -> Vec<Note> {
         let notes = self.driver.notes();

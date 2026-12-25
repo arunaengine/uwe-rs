@@ -12,7 +12,6 @@ use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, OutputOptions};
 use nextflow_evaluator::lowered::{Expression, ExpressionKind, Input, Module, Process};
 use nextflow_evaluator::split::{Splitter, positive};
 use nextflow_evaluator::value::{ChannelId, ChannelOut, ListKind, PathValue, Value};
-use sha2::Digest;
 
 use crate::files::CollectFile;
 use crate::keyed::{Combine, Cross, GroupTuple, Join};
@@ -915,9 +914,7 @@ impl Builder<'_> {
     /// a file, or the metadata or listing of one, at `#metadata` or `#listing` after it.
     fn keep_digest(&mut self, location: String, bytes: &[u8]) {
         if !self.reads.iter().any(|(known, _)| *known == location) {
-            let digest = sha2::Sha256::digest(bytes);
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            self.reads.push((location, format!("sha256:{hex}")));
+            self.reads.push((location, crate::export::digest(bytes)));
         }
     }
 
@@ -1402,7 +1399,7 @@ impl Builder<'_> {
                     sort,
                     skip,
                     keep_header,
-                    seed: option(&options, "seed").map(|seed| seed.to_string()),
+                    seed: option(&options, "seed").filter(|value| !matches!(value, Value::Null)),
                     files: Default::default(),
                 };
                 (vec![source], Box::new(node), Value::Channel(output))
@@ -1444,7 +1441,7 @@ impl Builder<'_> {
                         };
                         Some(SplitFiles::Named(directory, name))
                     }
-                    Some(Value::String(name) | Value::GString(name)) => Some(SplitFiles::Named(
+                    Some(Value::String(name) | Value::GString(name)) => Some(SplitFiles::Implicit(
                         self.base
                             .operator_directory()?
                             .resolve(&format!("split/{}", output.0)),
@@ -1454,6 +1451,7 @@ impl Builder<'_> {
                         self.base
                             .operator_directory()?
                             .resolve(&format!("split/{}", output.0)),
+                        None,
                     )),
                     None => None,
                 };
@@ -1468,6 +1466,7 @@ impl Builder<'_> {
                         _ => None,
                     },
                     files,
+                    compress: option(&options, "compress").is_some_and(|value| value.truth()),
                     decompress: option(&options, "decompress").is_none_or(|value| value.truth()),
                     count: 0,
                     total: counting.then_some(0),

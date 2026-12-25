@@ -505,7 +505,7 @@ fn before_failure_stops() {
         name: "beforeScript".into(),
         arguments: vec![Value::string("exit 9")],
     });
-    let script = nextflow_runtime::task::launcher(&request).unwrap();
+    let script = nextflow_runtime::task::launcher(&request, true).unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("hooks"), script).unwrap();
     let status = Command::new("bash")

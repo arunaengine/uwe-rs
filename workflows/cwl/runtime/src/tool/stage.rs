@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use storage::address;
 use workflow_graph::{Input, Writable};
 
 use super::STAGING;
@@ -26,6 +27,8 @@ pub(super) struct Stager {
     pub(super) writable: HashSet<String>,
     /// The writable entries that `InplaceUpdateRequirement` updates in place.
     pub(super) in_place: Vec<InPlace>,
+    /// Why two different files cannot be staged at one path.
+    pub(super) clash: Option<String>,
 }
 
 /// A writable entry that the tool updates in place: its path in the output directory, where
@@ -124,7 +127,8 @@ impl Stager {
                         .unwrap_or_default();
                     match child.strip_prefix(&format!("{location}/")) {
                         Some(relative) if !literal => {
-                            self.inside(entry, &join(&target, relative), replace);
+                            let relative = address::decode(relative);
+                            self.inside(entry, &join(&target, &relative), replace);
                         }
                         _ => {
                             self.stage(entry, &target, replace);
@@ -195,7 +199,7 @@ impl Stager {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if let Some(relative) = name.strip_prefix(&format!("{location}/")) {
-                    self.inside(child, &join(target, relative), replace);
+                    self.inside(child, &join(target, &address::decode(relative)), replace);
                 }
             }
         }
@@ -216,6 +220,7 @@ impl Stager {
             .iter_mut()
             .find(|existing| existing.path == input.path)
         {
+            self.clash = self.clash.take().or_else(|| existing.clash(&input));
             *existing = input;
         } else {
             self.inputs.push(input);

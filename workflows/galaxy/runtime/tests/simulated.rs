@@ -235,6 +235,18 @@ fn runs_workflow_steps() {
     assert_eq!(exported["annotated"]["basename"], "out_vcf.vcf");
 }
 
+/// A dataset from an address has the datatype that the name of its file gives.
+#[test]
+fn types_address_datasets() {
+    let address = "aruna://bucket/dir/my%20calls.vcf?version=v7&node=a/b.c";
+    let job = json!({"variants": address, "reference": "ref.fasta", "with_header": true});
+    let ran = simulate(fixture("annotate.ga"), job).expect("a simulated run");
+    let inputs = ran.tasks[0]["inputs"].as_array().expect("inputs");
+    let path = (inputs.iter().find(|input| input["url"] == address))
+        .and_then(|input| input["path"].as_str());
+    assert_eq!(path, Some("/galaxy/inputs/dataset_0.vcf"), "{inputs:?}");
+}
+
 #[test]
 fn describes_inputs() {
     let folder = tempfile::tempdir().expect("a temporary directory");

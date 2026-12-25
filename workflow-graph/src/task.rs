@@ -112,6 +112,9 @@ pub struct Task {
     /// the outputs, like `successCodes` of CWL and `returnCodes` of WDL.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub success_codes: BTreeSet<i32>,
+    /// Whether 0 fails the task, as with `returnCodes: 1` of WDL. Older records do not say it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_fails: bool,
     /// Where volumes lie in the container, like a ConfigMap of Argo whose files are inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<String>,
@@ -221,6 +224,23 @@ pub struct Input {
     /// template that its command runs directly: the task gets a copy that it may run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub executable: bool,
+}
+
+impl Input {
+    /// Why this input and `other` cannot share their path: they are not the same, so one would be
+    /// lost.
+    pub fn clash(&self, other: &Input) -> Option<String> {
+        let shown = |input: &Input| match input.source.is_empty() {
+            true => "one that the workflow writes".to_owned(),
+            // The query of an address may hold a signature.
+            false => crate::files::address_path(&input.source).to_owned(),
+        };
+        let same = self.source == other.source && self.content == other.content;
+        (!same).then(|| {
+            let (first, second, path) = (shown(self), shown(other), &self.path);
+            format!("two different files, {first} and {second}, would both be staged as {path}")
+        })
+    }
 }
 
 /// Whether and how a task may change an input.

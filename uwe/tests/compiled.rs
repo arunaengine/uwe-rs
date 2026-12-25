@@ -543,3 +543,256 @@ fn refuses_other_values() {
         "{errors}"
     );
 }
+
+/// Workflows of three languages with two entries that take the same inputs.
+const ENTRIES: [(&str, &str); 3] = [
+    (
+        "steps.wdl",
+        "version 1.1\n\ntask prepare {\n    input { String word }\n    command <<< echo prepare ~{word} >>>\n    output { String shown = read_string(stdout()) }\n}\n\ntask analyse {\n    input { String word }\n    command <<< echo analyse ~{word} >>>\n    output { String shown = read_string(stdout()) }\n}\n",
+    ),
+    (
+        "main.nf",
+        "params.word = 'none'\n\nprocess PREPARE {\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \"echo prepare ${word}\"\n}\n\nprocess ANALYSE {\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \"echo analyse ${word}\"\n}\n\nworkflow prepare {\n    PREPARE(params.word)\n}\n\nworkflow analyse {\n    ANALYSE(params.word)\n}\n",
+    ),
+    (
+        "steps.yaml",
+        "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  generateName: steps-\nspec:\n  entrypoint: prepare\n  arguments:\n    parameters:\n      - name: word\n        value: none\n  templates:\n    - name: prepare\n      container:\n        image: debian:12\n        command: [echo, prepare, \"{{workflow.parameters.word}}\"]\n    - name: analyse\n      container:\n        image: debian:12\n        command: [echo, analyse, \"{{workflow.parameters.word}}\"]\n",
+    ),
+];
+
+/// The words of the only task of the last run of `uwe run` with `arguments` in `root`, and
+/// whether its result came from an earlier run.
+fn last_task(root: &Path, arguments: &[&str]) -> (String, bool) {
+    let cache = root.join("cache");
+    let output = common::command()
+        .args(["run", "-executor", "simulator"])
+        .args(arguments)
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .expect("runs uwe");
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{arguments:?}: {errors}");
+    let database = run_database::Database::open(&cache.join("uwe/runs.sqlite"))
+        .expect("opens the run database");
+    let run = database.runs(1).expect("lists the runs").remove(0).id;
+    let tasks = database.tasks(&run).expect("reads the tasks");
+    assert_eq!(tasks.len(), 1, "{arguments:?}: {tasks:?}");
+    let detail = database.task(&run, tasks[0].id).expect("reads");
+    let detail = detail.expect("a task");
+    let task = &detail.description;
+    let script = task.script.clone().unwrap_or_default();
+    let words = format!("{} {script}", task.command.join(" "));
+    (words, detail.row.reused.is_some())
+}
+
+/// A resume with another `-entry` than the run it continues runs the entry that it names.
+#[test]
+fn resumes_other_entry() {
+    let mut wrong = Vec::new();
+    for (name, text) in ENTRIES {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        std::fs::write(root.join(name), text).expect("writes the workflow");
+        for (entry, resume, reused) in [
+            ("prepare", &[][..], false),
+            ("analyse", &["-resume"], false),
+            ("analyse", &["-resume"], true),
+            ("prepare", &["-resume"], true),
+        ] {
+            let arguments = [&[name, "-entry", entry], resume, &["--word", "same"]].concat();
+            let (words, taken) = last_task(root, &arguments);
+            if !words.contains(&format!("echo {entry}")) || taken != reused {
+                wrong.push(format!("{arguments:?}: {words:?}, reused: {taken}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A resume of an edited pipeline, or one with another parameter, runs what it asks for and
+/// takes the tasks that stayed the same.
+#[test]
+fn resumes_edited_pipelines() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \
+             \"echo {name} ${{word}}\"\n}}\n"
+        )
+    };
+    let (one, two) = (process("ONE"), process("TWO"));
+    let first = format!("params.word = 'a'\n{one}workflow {{ ONE(params.word) }}\n");
+    let second =
+        format!("params.word = 'a'\n{one}{two}workflow {{ ONE('a')\n TWO(params.word) }}\n");
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let (root, cache) = (folder.path(), folder.path().join("cache"));
+    let run = |text: &str, more: &[&str]| -> Vec<(String, bool)> {
+        std::fs::write(root.join("main.nf"), text).expect("writes the pipeline");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "main.nf"])
+            .args(more)
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&cache.join("uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0).id;
+        let tasks = database.tasks(&run).expect("reads the tasks");
+        (tasks.into_iter())
+            .map(|task| (task.step, task.reused.is_some()))
+            .collect()
+    };
+    let step = |name: &str, reused: bool| (name.to_owned(), reused);
+    assert_eq!(run(&first, &[]), [step("ONE", false)]);
+    assert_eq!(run(&first, &["-resume"]), [step("ONE", true)]);
+    assert_eq!(
+        run(&second, &["-resume"]),
+        [step("ONE", true), step("TWO", false)]
+    );
+    let other = run(&second, &["-resume", "--word", "b"]);
+    assert_eq!(other, [step("ONE", true), step("TWO", false)]);
+}
+
+/// A resume runs what the user gives now, by its content: the values of a params file, the
+/// profiles, and a config with the file it includes. A value of the time changes nothing.
+#[test]
+fn resumes_given_values() {
+    let which = |value: &str| format!("params.which = '{value}'\n");
+    let values = |value: &str| format!("{{\"which\": \"{value}\"}}");
+    let config = "params.stamp = new Date().getTime()\nincludeConfig 'more.config'\nprofiles {\n    one { params.which = 'one' }\n    two { params.which = 'two' }\n}\n";
+    let script = "process SHOW {\n    input:\n    val which\n    val stamp\n    output:\n    stdout\n    script:\n    \"echo ${which} ${stamp}\"\n}\n\nworkflow {\n    SHOW(params.which, params.stamp)\n}\n";
+    // A build that deletes a file keeps the pipeline one native op.
+    let native = script.replace("    SHOW(p", "    file('old.txt').delete()\n    SHOW(p");
+    let mut wrong = Vec::new();
+    for (kind, script) in [("compiled", script), ("native", &native)] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        let write = |name: &str, text: &str| {
+            std::fs::write(root.join(name), text).expect("writes a file");
+        };
+        write("main.nf", script);
+        write("nextflow.config", config);
+        write("more.config", &which("more"));
+        let given = |file: &'static str| ["-params-file", file];
+        for (name, text, options, expected, reused) in [
+            ("a.json", values("a"), &given("a.json")[..], "a", false),
+            ("b.json", values("a"), &given("b.json"), "a", true),
+            ("b.json", values("b"), &given("b.json"), "b", false),
+            ("b.json", values("b"), &["-profile", "one"], "one", false),
+            ("b.json", values("b"), &["-profile", "one"], "one", true),
+            ("b.json", values("b"), &["-profile", "two"], "two", false),
+            ("more.config", which("more"), &[], "more", false),
+            ("more.config", which("less"), &[], "less", false),
+            ("more.config", which("less"), &[], "less", true),
+        ] {
+            write(name, &text);
+            let (words, taken) = last_task(root, &[&["main.nf", "-resume"], options].concat());
+            if !words.contains(&format!("echo {expected} ")) || taken != reused {
+                wrong.push(format!(
+                    "{kind}, {expected}, {options:?}: {words:?}, reused: {taken}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A resume writes its results where the user asks for them now, also from another folder.
+#[test]
+fn resumes_other_places() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path().canonicalize().expect("a path");
+    let script = "process SHOW {\n    output:\n    path 'out.txt'\n    script:\n    'echo shown > out.txt'\n}\n\nworkflow {\n    main:\n    SHOW()\n    publish:\n    shown = SHOW.out\n}\n\noutput {\n    shown { path '.' }\n}\n";
+    std::fs::write(root.join("main.nf"), script).expect("writes the pipeline");
+    let mut wrong = Vec::new();
+    for (launch, options, expected) in [
+        ("one", &["-output-dir", "first"][..], "one/first"),
+        ("one", &["-output-dir", "second"], "one/second"),
+        ("two", &["-output-dir", "second"], "two/second"),
+        ("one", &[], "one/results"),
+        ("two", &[], "two/results"),
+        ("three", &[], "three/archive"),
+        ("three", &["-output-dir", "results"], "three/results"),
+    ] {
+        std::fs::create_dir_all(root.join(launch)).expect("makes the folder");
+        if launch == "three" {
+            let config = root.join("three/nextflow.config");
+            std::fs::write(config, "outputDir = 'archive'\n").expect("writes the config");
+        }
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "-resume"])
+            .arg(root.join("main.nf"))
+            .args(options)
+            .current_dir(root.join(launch))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&root.join("cache/uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0);
+        let document = std::fs::read_to_string(run.document.expect("a document")).expect("reads");
+        let document: Json = serde_json::from_str(&document).expect("holds JSON");
+        let ops = document["graphs"][0]["ops"].as_array().expect("ops");
+        let published = ops
+            .iter()
+            .find_map(|op| op["effects"][0]["publish"].as_str());
+        if published != root.join(expected).to_str() {
+            wrong.push(format!("{expected}: {published:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A resumed pipeline runs with the profile that its preset names now.
+#[test]
+fn resumes_changed_presets() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    let revision = "a".repeat(40);
+    let project = root
+        .join("cache/uwe/pipelines/github.com/team/pipeline")
+        .join(&revision);
+    std::fs::create_dir_all(&project).expect("makes the folder");
+    for (name, text) in [
+        (".uwe-revision", revision.as_str()),
+        (
+            "nextflow.config",
+            "params.which = 'plain'\nprofiles { lab { params.which = 'lab' } }\n",
+        ),
+        (
+            "main.nf",
+            "process SHOW {\n    script:\n    \"echo ${params.which}\"\n}\n\nworkflow {\n    SHOW()\n}\n",
+        ),
+    ] {
+        std::fs::write(project.join(name), text).expect("writes the pipeline");
+    }
+    for (profiles, expected) in [("profiles=['lab']\n", "echo lab"), ("", "echo plain")] {
+        let preset =
+            format!("[workflows.demo]\nsource='team/pipeline'\nrevision='{revision}'\n{profiles}");
+        std::fs::write(root.join("lab.toml"), preset).expect("writes the preset");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "-resume"])
+            .args(["-preset", "demo", "-uwe-config", "lab.toml"])
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&root.join("cache/uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0);
+        let row = database.tasks(&run.id).expect("lists the tasks").remove(0);
+        let task = database
+            .task(&run.id, row.id)
+            .expect("reads")
+            .expect("a task");
+        let script = task.description.script.unwrap_or_default();
+        assert!(script.contains(expected), "{expected}: {script}");
+    }
+}

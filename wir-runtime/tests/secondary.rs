@@ -9,7 +9,8 @@ use serde_json::json;
 use wir_runtime::{Settings, WirDriver};
 use workflow_graph::{Driver, Launch, Simulator, execute};
 
-/// A web server on a local port with `/a.bam` and `/a.bam.bai`; other paths are missing.
+/// A web server on a local port with `/a.bam` and `/a.bam.bai`; other paths are missing. The
+/// primary file also has an address with a query.
 fn serve() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -23,7 +24,7 @@ fn serve() -> String {
                 line.clear();
             }
             let status = match first.split(' ').nth(1) {
-                Some("/a.bam" | "/a.bam.bai") => "200 OK",
+                Some("/a.bam" | "/a.bam?version=v7" | "/a.bam.bai") => "200 OK",
                 _ => "404 Not Found",
             };
             let head =
@@ -36,6 +37,23 @@ fn serve() -> String {
 
 #[test]
 fn finds_web_secondaries() {
+    finds_index("a.bam", false);
+}
+
+/// A CWL job file lists them as `secondaryFiles`.
+#[test]
+fn takes_listed_secondaries() {
+    finds_index("a.bam", true);
+}
+
+#[test]
+fn finds_versioned_secondaries() {
+    finds_index("a.bam?version=v7", false);
+}
+
+/// Passes the file `name` of the server through a graph, which finds its index, or gets it
+/// `listed`.
+fn finds_index(name: &str, listed: bool) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let secondary = json!([{"pattern": ".bai"}, {"pattern": ".csi", "required": false}]);
@@ -52,7 +70,12 @@ fn finds_web_secondaries() {
         "entry": "main"
     });
     std::fs::write(root.join("pass.wir.json"), document.to_string()).unwrap();
-    let inputs = json!({"reads": {"class": "File", "location": format!("{}/a.bam", serve())}});
+    let server = serve();
+    let file = |name: &str| json!({"class": "File", "location": format!("{server}/{name}")});
+    let mut inputs = json!({"reads": file(name)});
+    if listed {
+        inputs["reads"]["secondaryFiles"] = json!([file("a.bam.bai")]);
+    }
     std::fs::write(root.join("inputs.json"), inputs.to_string()).unwrap();
     let launch = Launch {
         target: root.join("pass.wir.json"),

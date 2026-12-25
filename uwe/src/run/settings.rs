@@ -127,6 +127,8 @@ pub struct Settings {
     /// Images as the workflow names them, like `debian:12`, pinned to a digest, like
     /// `debian@sha256:...`. Tasks run at these digests; the run resolves other images itself.
     pub pinned_images: HashMap<String, String>,
+    /// Parameters in the syntax of the command line, which the language reads.
+    pub(crate) parameters: Vec<(String, String)>,
     // The CLI retains its input syntax and presentation without exposing them to hosts.
     pub(crate) cli: Option<Arguments>,
 }
@@ -186,6 +188,7 @@ impl Default for Settings {
             javascript_binary: None,
             javascript_worker: None,
             pinned_images: HashMap::new(),
+            parameters: Vec::new(),
             cli: None,
         }
     }
@@ -248,6 +251,7 @@ impl Settings {
         }
         let mut arguments = self.cli.take().unwrap_or_default();
         arguments.preset = preset;
+        arguments.params.extend(self.parameters);
         arguments.target = (!self.target.as_os_str().is_empty()).then_some(self.target);
         // The CLI keeps its own `-r` and `-latest` in `cli`.
         arguments.revision = self.revision.or(arguments.revision);

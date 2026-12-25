@@ -232,6 +232,55 @@ fn exports_typed_outputs() {
     assert!(exported["count"].is_i64(), "{exported}");
 }
 
+/// Shows a file and its index, and gives the file and its name back.
+const ADDRESSES: &str = "version 1.1\n\ntask show {\n  input { File reads File index }\n  \
+    command <<< cat '~{reads}' '~{index}' >>>\n}\n\n\
+    workflow check {\n  input { File reads File index }\n  \
+    call show { input: reads = reads, index = index }\n  \
+    output { String name = basename(reads, \".fastq\") File same = reads }\n}\n";
+
+/// Files from addresses are staged and delivered by the names of the files.
+#[test]
+fn names_address_files() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    let reads = "aruna://bucket/dir/my%20reads.fastq?version=v7&node=a/b";
+    let index = "aruna://bucket/dir/my%20reads.fastq.idx?version=v8";
+    std::fs::write(root.join("check.wdl"), ADDRESSES).expect("writes the document");
+    let inputs = json!({"check.reads": reads, "check.index": index});
+    std::fs::write(root.join("inputs.json"), inputs.to_string()).expect("writes the inputs");
+    let launch = Launch {
+        target: root.join("check.wdl"),
+        inputs: Some(root.join("inputs.json")),
+        output_dir: Some(root.join("out")),
+        scratch: root.join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut driver = WdlDriver::new(&launch, Options::default()).expect("a driver");
+    let mut simulator = Simulator::new(root.join("simulator"));
+    let options = RunOptions {
+        max_pending: 8,
+        order: Order::AsAsked,
+    };
+    let execution = execute_with("wdl", &mut driver, &mut simulator, &options);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let staged: Vec<(&str, &str)> = (execution.graph.nodes[0].task.inputs.iter())
+        .filter(|input| !input.source.is_empty())
+        .map(|input| (input.path.as_str(), input.source.as_str()))
+        .collect();
+    assert_eq!(
+        staged,
+        [
+            (".wdl/inputs/0/my reads.fastq", reads),
+            (".wdl/inputs/0/my reads.fastq.idx", index)
+        ]
+    );
+    let exported = driver.exported().expect("the outputs");
+    assert_eq!(exported["name"], "my reads");
+    assert_eq!(exported["same"]["basename"], "my reads.fastq", "{exported}");
+}
+
 /// Writes its words with `write_lines` for a task that reads them.
 const WRITTEN: &str = "version 1.1\n\ntask show {\n  input { File lines }\n  \
     command <<< cat ~{lines} >>>\n  output { String said = read_string(stdout()) }\n}\n\n\

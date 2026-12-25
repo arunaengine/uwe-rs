@@ -25,6 +25,7 @@ pub enum Request {
     Outputs,
     Start,
     Complete(Box<Outcome>),
+    PrepareRetry(TaskId),
     Delivered(Delivery),
     Finish,
     Failed(String),
@@ -166,6 +167,7 @@ impl CommandRunner {
             replaces_entrypoint: false,
             reuse: workflow_graph::Reuse::Allowed,
             mounts: Vec::new(),
+            zero_fails: false,
         }
     }
 
@@ -215,6 +217,12 @@ impl CommandRunner {
                         .parked_deliveries
                         .borrow_mut()
                         .push_back(delivery);
+                    self.channel
+                        .replies
+                        .send(Ok(Vec::new()))
+                        .map_err(|_| ended())?;
+                }
+                Request::PrepareRetry(_) => {
                     self.channel
                         .replies
                         .send(Ok(Vec::new()))

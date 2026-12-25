@@ -281,7 +281,7 @@ fn files(param: &Param, value: &Json, base: &Path) -> Vec<Dataset> {
                 true => location,
                 false => base.join(&location).to_string_lossy().into_owned(),
             };
-            let name = location.rsplit('/').next().unwrap_or_default().to_owned();
+            let name = workflow_graph::files::basename(&location);
             let ending = name
                 .split_once('.')
                 .map(|(_, ending)| ending.to_ascii_lowercase());
@@ -375,5 +375,18 @@ mod tests {
             datasets["mode|mates"][0].ext, "fastqsanger",
             "the first datatype"
         );
+    }
+
+    #[test]
+    fn addresses_name_datasets() {
+        let address = "aruna://bucket/dir/my%20reads.fasta?version=v7&node=a/b.c";
+        let values = Map::from_iter([("reads".to_owned(), json!(address))]);
+        let (_, datasets) = split(&tool(), &values, Path::new("/work"));
+        let reads = &datasets["reads"][0];
+        assert_eq!(
+            (reads.name.as_str(), reads.ext.as_str()),
+            ("my reads.fasta", "fasta")
+        );
+        assert_eq!(reads.location, address);
     }
 }

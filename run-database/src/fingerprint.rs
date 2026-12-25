@@ -101,6 +101,7 @@ pub fn fingerprint(task: &Task, states: &[Option<InputState>]) -> String {
         after: Vec::new(),
         site: None,
         mounts: Vec::new(),
+        zero_fails: false,
         ..task.clone()
     };
     let mut hasher = Sha256::new();
@@ -149,6 +150,7 @@ mod tests {
         second.name = "P (7)".into();
         second.resources.cpus = Some(4.0);
         second.site = Some("hamburg".into());
+        second.zero_fails = true;
         let states = input_states(&first);
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].map(|state| state.size), Some(3));

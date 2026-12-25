@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -28,7 +28,7 @@ pub(crate) struct Evaluator<'a> {
     host: &'a mut dyn Host,
     /// The names of all profiles defined in the files and includes that ran.
     pub declared_profiles: BTreeSet<String>,
-    sources: HashMap<PathBuf, Rc<str>>,
+    pub sources: BTreeMap<PathBuf, Rc<str>>,
     active: Vec<PathBuf>,
 }
 
@@ -73,7 +73,7 @@ impl<'a> Evaluator<'a> {
             options,
             host,
             declared_profiles: BTreeSet::new(),
-            sources: HashMap::new(),
+            sources: BTreeMap::new(),
             active: Vec::new(),
         }
     }

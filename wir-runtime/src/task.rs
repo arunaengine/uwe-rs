@@ -19,7 +19,7 @@ use workflow_graph::{
 use crate::callback::Callbacks;
 use crate::engine::Context;
 
-/// Where a task runs in its container: its fresh working folder.
+/// Stands for the working folder of a task that names none in the paths that captures compare.
 pub const WORKDIR: &str = "/work";
 
 /// The most bytes of a file that a capture loads as its contents, as in CWL.
@@ -61,12 +61,9 @@ pub fn build(
             return Err(format!("invalid task parameters: {}", problem.reason));
         }
     }
-    let workdir = spec.workdir.as_deref().unwrap_or(WORKDIR);
-    // As WDL names no work folder, its tasks run where each executor puts their files.
-    let own = match &places {
-        Some(_) => spec.workdir.clone(),
-        None => Some(workdir.to_owned()),
-    };
+    // Without a work folder, a task runs where the executor puts its files, as not every one
+    // can mount a folder. Paths in the arguments then start there.
+    let workdir = spec.workdir.as_deref().unwrap_or(".");
     let wdl = places.is_some();
     let mut staging = Staging {
         places,
@@ -100,6 +97,9 @@ pub fn build(
         };
         let path = name(&staged.path, bound);
         staging.place(&value, path.as_deref(), staged.writable, workdir);
+    }
+    if let Some(clash) = staging.clash.take() {
+        return Err(clash);
     }
     // Each word, and whether a shell command takes it as it is.
     let mut words: Vec<(String, bool)> = Vec::new();
@@ -328,7 +328,7 @@ pub fn build(
         image: spec.image.clone(),
         command,
         script,
-        workdir: own,
+        workdir: spec.workdir.clone(),
         inputs: staging.inputs,
         outputs,
         resources: Resources {
@@ -363,6 +363,7 @@ pub fn build(
         success_codes: (spec.success_codes.iter().copied())
             .filter(|code| *code != 0)
             .collect(),
+        zero_fails: !spec.success_codes.is_empty() && !spec.success_codes.contains(&0),
         ..Task::default()
     })
 }
@@ -993,6 +994,8 @@ struct Staging {
     folders: usize,
     /// The folders of the files of a WDL task, by where the files come from.
     places: Option<Places>,
+    /// Why two different files cannot be staged at one path.
+    clash: Option<String>,
 }
 
 impl Staging {
@@ -1165,6 +1168,9 @@ impl Staging {
     /// Adds a task input in place of one at the same destination, as the later entry of the
     /// working folder wins in uwe's CWL driver.
     fn add(&mut self, input: Input) {
+        let known = self.inputs.iter().find(|known| known.path == input.path);
+        let clash = known.and_then(|known| known.clash(&input));
+        self.clash = self.clash.take().or(clash);
         self.inputs.retain(|known| known.path != input.path);
         self.inputs.push(input);
     }
@@ -1224,10 +1230,7 @@ pub(crate) fn basename(value: &Json) -> Option<String> {
     let location = value.get("location").and_then(Json::as_str)?;
     let path = cwl_parser::iri::file_path(location).map(|path| path.to_string_lossy().into_owned());
     let path = path.unwrap_or_else(|| location.to_owned());
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .map(str::to_owned)
+    Some(workflow_graph::files::basename(&path))
 }
 
 fn join(folder: &str, name: &str) -> String {
@@ -3093,5 +3096,111 @@ mod tests {
             json!({"class": "Directory", "location": "/out/outdir", "basename": "outdir"});
         attach(&mut folder, &union_type, &outcome, &defs).unwrap();
         assert!(folder.get("secondary_files").is_none(), "{folder}");
+    }
+
+    /// One of two files of one name would be lost in the working folder.
+    #[test]
+    fn refuses_listing_clash() {
+        let op: Op = serde_json::from_value(json!({
+            "path": "cat",
+            "kind": {"task": {
+                "image": "debian:stable-slim",
+                "workdir": "/data",
+                "command": ["cat"],
+                "files": [{"value": {"input": "all"}}],
+                "captures": []
+            }},
+            "inputs": [{"name": "all", "type": {"array": {"items": {"file": {}}}}}],
+            "outputs": []
+        }))
+        .unwrap();
+        let wir::Kind::Task(spec) = &op.kind else {
+            panic!("a task op");
+        };
+        let file = |path: &str| json!({"class": "File", "location": path});
+        let text = |text: &str| json!({"class": "File", "basename": "x.txt", "contents": text});
+        let built = |first: Json, second: Json| {
+            let all = json!([first, second]);
+            let bound = Map::from_iter([("all".into(), all)]);
+            let settings = (&JavaScriptSettings::default(), true);
+            build(
+                TaskId(1),
+                ("cat", "cat"),
+                (&op, spec, &[]),
+                (&bound, &HashSet::new()),
+                settings,
+                None,
+            )
+            .map(|task| task.inputs.len())
+        };
+        assert_eq!(built(file("/a/x.txt"), file("/a/x.txt")), Ok(1));
+        for (first, second) in [
+            (file("/a/x.txt"), file("/b/x.txt")),
+            (text("one"), text("two")),
+            (file("/a/x.txt"), text("two")),
+        ] {
+            let error = built(first, second).expect_err("one file would be lost");
+            assert!(error.contains("both be staged as x.txt"), "{error}");
+        }
+    }
+
+    /// Only a folder that every executor picks itself is mounted by all of them. Arguments
+    /// then name files by their paths in it.
+    #[test]
+    fn omits_unasked_workdir() {
+        let op = |workdir: Json| -> Op {
+            let mut task = json!({
+                "image": "debian:stable-slim",
+                "command": ["cat", {"input": "file"}, {"input": "placed"},
+                    {"code": "$(inputs.file.path)"}, {"code": "$(inputs.placed.path)"}],
+                "files": [{"value": {"input": "placed"}, "path": "in/b.txt"}],
+                "captures": [{"output": "out", "from": "stdout"}]
+            });
+            if !workdir.is_null() {
+                task["workdir"] = workdir;
+            }
+            serde_json::from_value(json!({
+                "path": "cat",
+                "kind": {"task": task},
+                "inputs": [{"name": "file", "type": {"file": {}}},
+                    {"name": "placed", "type": {"file": {}}}],
+                "outputs": [{"name": "out", "type": {"file": {}}}]
+            }))
+            .unwrap()
+        };
+        let file = |name: &str| json!({"class": "File", "location": format!("/data/{name}")});
+        let bound = Map::from_iter([
+            ("file".into(), file("a.txt")),
+            ("placed".into(), file("b.txt")),
+        ]);
+        let built = |op: Op| {
+            let wir::Kind::Task(spec) = &op.kind else {
+                panic!("a task op");
+            };
+            let scope = (&bound, &HashSet::new());
+            let settings = (&JavaScriptSettings::default(), true);
+            build(
+                TaskId(1),
+                ("cat", "cat"),
+                (&op, spec, &[]),
+                scope,
+                settings,
+                None,
+            )
+            .unwrap()
+        };
+        let task = built(op(Json::Null));
+        assert_eq!(
+            task.workdir, None,
+            "nothing mounts a folder that no one asked for"
+        );
+        let script = task.script.unwrap();
+        let words = "cat inputs/file/a.txt ./in/b.txt ./inputs/file/a.txt ./in/b.txt";
+        assert!(script.ends_with(words), "{script}");
+        let task = built(op(json!("/data")));
+        assert_eq!(task.workdir.as_deref(), Some("/data"));
+        let script = task.script.unwrap();
+        let words = "cat inputs/file/a.txt /data/in/b.txt /data/inputs/file/a.txt /data/in/b.txt";
+        assert!(script.ends_with(words), "{script}");
     }
 }

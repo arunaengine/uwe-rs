@@ -89,6 +89,10 @@ pub trait TaskAdapter {
 
     fn started(&mut self, _task: TaskId, _attempt: u32) {}
 
+    fn prepare_retry(&mut self, _task: TaskId) -> Result<(), DriverError> {
+        Ok(())
+    }
+
     /// Whether it accepted this attempt in [`TaskAdapter::complete`]; asked once after it.
     fn take_acceptance(&mut self, _task: TaskId, _attempt: u32) -> bool {
         false
@@ -385,6 +389,16 @@ impl Dialects {
         if let Some(&index) = self.owners.get(&task) {
             let opened = &mut self.opened[index];
             opened.adapter.started(opened.inner[&task], attempt);
+        }
+    }
+
+    pub fn prepare_retry(&mut self, task: TaskId) -> Result<(), DriverError> {
+        match self.owners.get(&task).copied() {
+            Some(index) => {
+                let opened = &mut self.opened[index];
+                opened.adapter.prepare_retry(opened.inner[&task])
+            }
+            None => Ok(()),
         }
     }
 

@@ -116,6 +116,51 @@ pub fn segment(name: &str) -> io::Result<&str> {
     }
 }
 
+/// The path of an address, without its query and fragment; a local path as it is. As names in
+/// a bucket may hold `?` and `#`, a query starts with a name and `=` other than on the web.
+pub fn address_path(location: &str) -> &str {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+    let named = |query: &str| {
+        (query.split_once('=')).is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(plain))
+    };
+    match (location.split_once("://"), location.split_once('?')) {
+        (Some(("http" | "https" | "ftp", _)), _) => {
+            location.split(['?', '#']).next().unwrap_or_default()
+        }
+        (Some(_), Some((path, query))) if named(query) => path,
+        _ => location,
+    }
+}
+
+/// The name of the file or folder at a location: the last part of a local path, or of the
+/// decoded path of an address.
+pub fn basename(location: &str) -> String {
+    let last = |path: &str| {
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        name.unwrap_or_default().to_owned()
+    };
+    let path = address_path(location);
+    let decoded = location.contains("://").then(|| decode_path(path));
+    (decoded.flatten().map(|path| last(&path)))
+        // An escape that hides no plain name, like `%2E%2E`, stays.
+        .filter(|name| segment(name).is_ok())
+        .unwrap_or_else(|| last(path))
+}
+
+/// Decodes the `%XX` escapes of a path; `None` when they are no text.
+fn decode_path(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        let hex = (after.get(..2).filter(|_| *byte == b'%'))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        decoded.push(hex.unwrap_or(*byte));
+        rest = if hex.is_some() { &after[2..] } else { after };
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// The place below `root` that `names` lead to, each a [`segment`]. In a local `root`, it is
 /// refused when a folder on the way exists as a link that leads outside `root`.
 pub fn place(root: &Path, names: &[&str]) -> io::Result<PathBuf> {
@@ -200,6 +245,20 @@ fn replace_delivery(source: &Path, target: &Path, mode: DeliveryMode) -> io::Res
     let swap =
         |flags| rustix::fs::renameat_with(rustix::fs::CWD, &staged, rustix::fs::CWD, target, flags);
     let exists = match std::fs::symlink_metadata(target) {
+        // Nothing tells who made the files of a folder, so a file does not remove them.
+        Ok(found)
+            if found.is_dir()
+                && !source.is_dir()
+                && std::fs::read_dir(target)?.next().is_some() =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is a folder, which a file does not replace",
+                    target.display()
+                ),
+            ));
+        }
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
@@ -353,6 +412,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn addresses_name_files() {
+        for (location, name) in [
+            (
+                "aruna://b/d/my%20reads.fastq?version=v7&node=a/b",
+                "my reads.fastq",
+            ),
+            ("https://host/a.txt?download=1#top", "a.txt"),
+            ("s3://bucket/dir/?version=v7", "dir"),
+            ("s3://bucket/a%2Fb.txt", "b.txt"),
+            ("s3://bucket/%C3%A4.txt", "\u{e4}.txt"),
+            ("s3://bucket/50%.txt", "50%.txt"),
+            // uwe writes the names of files as they are to a bucket.
+            ("s3://bucket/run/a?b.txt", "a?b.txt"),
+            ("s3://bucket/run/a#b.txt", "a#b.txt"),
+            // These escapes hide no plain name.
+            ("https://host/a/%2E%2E", "%2E%2E"),
+            ("https://host/a%5Cb%00", "a%5Cb%00"),
+            ("https://host/%FF.txt", "%FF.txt"),
+            // Local paths have no query, no fragment and no escapes.
+            ("/data/a?b#c%20d.txt", "a?b#c%20d.txt"),
+            ("inputs/dir/", "dir"),
+        ] {
+            assert_eq!(basename(location), name, "{location}");
+        }
+    }
+
+    #[test]
     fn preserves_existing_targets() {
         let folder = tempfile::tempdir().unwrap();
         let source = folder.path().join("source");
@@ -441,6 +527,52 @@ mod tests {
             assert_eq!(std::fs::read(target.join("good")).unwrap(), b"new");
             let left = std::fs::read_dir(folder.path().join("results")).unwrap();
             assert_eq!(left.count(), 1, "the previous result is gone");
+        }
+    }
+
+    /// A file does not replace a folder that holds files, as nothing tells who made them.
+    #[test]
+    fn keeps_filled_folders() {
+        for mode in [
+            DeliveryMode::Copy,
+            DeliveryMode::Link,
+            DeliveryMode::RelativeLink,
+            DeliveryMode::HardLink,
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let source = folder.path().join("report");
+            let target = folder.path().join("results/report");
+            std::fs::write(&source, "new").unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("notes.txt"), "mine").unwrap();
+            let delivery = Delivery {
+                location: source.to_string_lossy().into_owned(),
+                target: target.to_string_lossy().into_owned(),
+                mode,
+                overwrite: true,
+            };
+            let delivered = LocalFiles.deliver(&delivery);
+            let notes = std::fs::read_to_string(target.join("notes.txt"));
+            assert_eq!(notes.expect("the notes stay"), "mine", "{mode:?}");
+            let error = delivered.expect_err("a folder is in the way").to_string();
+            assert!(
+                error.contains("is a folder, which a file does not replace"),
+                "{error}"
+            );
+            let left = std::fs::read_dir(folder.path().join("results")).unwrap();
+            assert_eq!(left.count(), 1, "no staging folder stays");
+            // An empty folder and a link to a folder hold nothing that would be lost.
+            std::fs::remove_file(target.join("notes.txt")).unwrap();
+            LocalFiles.deliver(&delivery).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+            std::fs::remove_file(&target).unwrap();
+            let other = folder.path().join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("notes.txt"), "mine").unwrap();
+            std::os::unix::fs::symlink(&other, &target).unwrap();
+            LocalFiles.deliver(&delivery).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+            assert!(other.join("notes.txt").exists());
         }
     }
 

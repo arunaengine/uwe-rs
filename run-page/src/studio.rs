@@ -111,6 +111,10 @@ pub struct LaunchRequest {
     pub language: Option<String>,
     /// The typed input values, by input name.
     pub values: Option<Map<String, Value>>,
+    /// The parameters of a repeated command line instead of `values`, which the language reads
+    /// as that run did. The studio sets them, never the client.
+    #[serde(skip)]
+    pub parameters: Vec<(String, String)>,
     pub executor: Option<String>,
     pub resume: Option<ResumeFrom>,
     pub no_network: Option<bool>,
@@ -135,6 +139,10 @@ impl LaunchRequest {
             profile: changes.profile.or(self.profile),
             entry: changes.entry.or(self.entry),
             language: changes.language.or(self.language),
+            parameters: match &changes.values {
+                Some(_) => changes.parameters,
+                None => self.parameters,
+            },
             values: changes.values.or(self.values),
             executor: changes.executor.or(self.executor),
             resume: changes.resume.or(self.resume),

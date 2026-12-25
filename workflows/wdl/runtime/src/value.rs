@@ -7,6 +7,7 @@ use std::path::Path;
 use indexmap::IndexMap;
 use serde_json::{Map as JsonMap, Value as Json};
 use wdl_analysis::types::{CompoundType, CustomType, Optional, PrimitiveType, Type};
+use workflow_graph::files::basename;
 
 /// A value of a WDL expression. Files and directories hold a path or an address: outside a
 /// task the location of the file, inside a task the path where the task sees it.
@@ -204,9 +205,7 @@ impl Value {
                     Value::File(_) => "File",
                     _ => "Directory",
                 };
-                let trimmed = path.trim_end_matches('/');
-                let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
-                serde_json::json!({"class": class, "location": path, "basename": basename})
+                serde_json::json!({"class": class, "location": path, "basename": basename(path)})
             }
             Value::Array(items) => Json::Array(items.iter().map(Value::result_json).collect()),
             Value::Pair(left, right) => Json::Array(vec![left.result_json(), right.result_json()]),

@@ -17,6 +17,7 @@ use super::{
 };
 use crate::document::declared;
 use crate::expression::{self, Environment, Error, Stream};
+use crate::places::STAGED;
 use crate::value::Value;
 
 /// Finds the files an output needs: the paths it names, its globs and the files it reads.
@@ -300,7 +301,9 @@ impl Environment for Results<'_> {
     fn glob(&mut self, pattern: &str) -> Result<Vec<String>, Error> {
         Ok((self.made.iter())
             .filter(|(path, file)| {
-                !file.directory && workflow_graph::simulator::glob_matches(inner(pattern), path)
+                !file.directory
+                    && !path.starts_with(STAGED)
+                    && workflow_graph::simulator::glob_matches(inner(pattern), path)
             })
             .map(|(path, _)| path.clone())
             .collect())

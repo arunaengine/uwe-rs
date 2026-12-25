@@ -25,6 +25,9 @@ pub struct Launch {
     pub profiles: Vec<String>,
     /// Extra config files, like Nextflow `-c` or Snakemake `--configfile`.
     pub configs: Vec<PathBuf>,
+    /// The folder with the `nextflow.config` of the launch folder, when it is another one, as
+    /// in a repeat, which reads the restored file.
+    pub config_folder: Option<PathBuf>,
     /// Targets or an entry point: Snakemake target files or rules, the Nextflow `-entry`
     /// workflow, the Argo entrypoint.
     pub targets: Vec<String>,
@@ -90,6 +93,11 @@ pub trait Driver {
     /// An attempt of a task began: the executor has it. A result of an earlier run that the
     /// executor gives at once does not start the task, and a cancelled attempt never starts.
     fn started(&mut self, _task: TaskId, _attempt: u32) {}
+
+    /// Prepares a task before the engine starts it again after a machine or memory failure.
+    fn prepare_retry(&mut self, _task: TaskId) -> Result<(), DriverError> {
+        Ok(())
+    }
 
     /// The next time the state machine needs to advance without a task outcome.
     fn wake_at(&self) -> Option<std::time::Instant> {

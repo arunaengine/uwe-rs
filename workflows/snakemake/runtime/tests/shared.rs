@@ -1032,10 +1032,19 @@ fn writes_outside_outputs() {
 
 /// A launch of `snakefile` in the working directory of `folder`, whose jobs share it.
 fn shared_driver(folder: &Path, snakefile: &str) -> Box<dyn workflow_graph::Driver> {
+    targeted_driver(folder, snakefile, &[])
+}
+
+fn targeted_driver(
+    folder: &Path,
+    snakefile: &str,
+    targets: &[&str],
+) -> Box<dyn workflow_graph::Driver> {
     let work = folder.join("work");
     std::fs::write(work.join("Snakefile"), snakefile).unwrap();
     let launch = Launch {
         target: work,
+        targets: targets.iter().map(|target| target.to_string()).collect(),
         scratch: folder.join("scratch"),
         ..Launch::default()
     };
@@ -1465,15 +1474,19 @@ fn half_aligned(marks: &str, settings: &str) -> tempfile::TempDir {
 }
 
 /// `rerun-incomplete` cannot make a file again whose rule `allowed-rules` excludes, so the file
-/// stops the run as without that setting, whether a job reads it or the target asks for it.
+/// stops the run when a job will read it or the target asks for it.
 #[test]
 fn stops_unmade_incomplete() {
     // The record of a job of Snakemake, and the one of uwe for a delivery that did not end.
     for marks in ["incomplete", "uwe-incomplete"] {
-        for (asked, allowed) in [
-            (r#""sorted.txt", "agg.txt""#, "all, sort, pick, agg"),
-            (r#""sorted.txt", "agg.txt""#, "all, pick, agg"),
-            (r#""aligned.txt""#, "all, pick, agg"),
+        for (asked, allowed, expected) in [
+            (
+                r#""sorted.txt", "agg.txt""#,
+                "all, sort, pick, agg",
+                "\naligned.txt",
+            ),
+            (r#""sorted.txt", "agg.txt""#, "all, pick, agg", "pick"),
+            (r#""aligned.txt""#, "all, pick, agg", "\naligned.txt"),
         ] {
             let snakefile = format!(
                 r#"
@@ -1496,14 +1509,15 @@ rule sort:
                 started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
             let stops = message.contains("IncompleteFilesException");
             assert!(
-                stops && message.ends_with("\naligned.txt"),
-                "{marks}, {asked}: {message}"
+                stops == (expected != "pick") && message.ends_with(expected),
+                "{marks}, {asked}, {allowed}: {message}"
             );
         }
     }
 }
 
-/// The same file stops the run when only a checkpoint brings its job into the plan.
+/// The same file stops the run when only a checkpoint brings its job into the plan, or shows
+/// that a job reads it while the input of its own rule is gone.
 #[test]
 fn stops_picked_incomplete() {
     let snakefile = format!(
@@ -1517,17 +1531,115 @@ rule align:
 {PICK}"#
     );
     for marks in ["incomplete", "uwe-incomplete"] {
-        for rerun in [false, true] {
+        for (rerun, gone) in [(false, false), (true, false), (false, true), (true, true)] {
             let settings = format!("rerun-incomplete: {rerun}\nallowed-rules: [all, pick, agg]\n");
             let folder = half_aligned(marks, &settings);
+            if gone {
+                std::fs::remove_file(folder.path().join("work/raw.txt")).unwrap();
+            }
             let mut driver = shared_driver(folder.path(), &snakefile);
             let mut tasks = driver.start().unwrap();
             assert_eq!(steps(&tasks), ["pick"]);
             let ended = try_end(driver.as_mut(), &mut tasks, "pick", "aligned.txt");
             let message = ended.map_or_else(|error| error.message, |()| steps(&tasks).join(" "));
             let stops = message.contains("IncompleteFilesException");
-            assert!(stops, "{marks}, {rerun}: {message}");
+            assert!(stops, "{marks}, {rerun}, {gone}: {message}");
         }
+    }
+}
+
+/// An incomplete file that no job can make again, as the input of its rule is gone, stops the
+/// run when a job will read it or the target asks for it, and only then.
+#[test]
+fn stops_orphaned_incomplete() {
+    for (asked, sorted, stops) in [
+        ("sorted.txt", false, true),
+        ("sorted.txt", true, false),
+        ("aligned.txt", false, true),
+    ] {
+        let snakefile = format!(
+            r#"
+rule all:
+    input: "{asked}"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+rule sort:
+    input: "aligned.txt"
+    output: "sorted.txt"
+    shell: "unused"
+"#
+        );
+        for marks in ["incomplete", "uwe-incomplete"] {
+            let folder = half_aligned(marks, "rerun-incomplete: true\n");
+            let work = folder.path().join("work");
+            std::fs::remove_file(work.join("raw.txt")).unwrap();
+            if sorted {
+                aged(&work, "sorted.txt", "sorted", 0);
+            }
+            let started = shared_driver(folder.path(), &snakefile).start();
+            let message =
+                started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+            let stopped = message.contains("IncompleteFilesException");
+            assert_eq!(stopped, stops, "{marks}, {asked}, {sorted}: {message}");
+        }
+    }
+}
+
+/// A job that only a checkpoint shows is checked as the jobs of the first plan are.
+#[test]
+fn checks_revealed_jobs() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "agg.txt"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    for (marks, rerun, expected) in [
+        ("incomplete", false, "IncompleteFilesException"),
+        ("incomplete", true, "align"),
+        ("uwe-incomplete", false, "align"),
+    ] {
+        let folder = half_aligned(marks, &format!("rerun-incomplete: {rerun}\n"));
+        let mut driver = shared_driver(folder.path(), &snakefile);
+        let mut tasks = driver.start().unwrap();
+        assert_eq!(steps(&tasks), ["pick"]);
+        let ended = try_end(driver.as_mut(), &mut tasks, "pick", "aligned.txt");
+        let message = ended.map_or_else(|error| error.message, |()| steps(&tasks).join(" "));
+        assert!(message.starts_with(expected), "{marks}, {rerun}: {message}");
+    }
+}
+
+/// With `rerun-incomplete`, an incomplete file of an excluded rule stops nothing while no job
+/// will read it, as its reader has a newer result.
+#[test]
+fn passes_unread_incomplete() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "sorted.txt", "agg.txt"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+rule sort:
+    input: "aligned.txt"
+    output: "sorted.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    for marks in ["incomplete", "uwe-incomplete"] {
+        let settings = "rerun-incomplete: true\nallowed-rules: [all, sort, pick, agg]\n";
+        let folder = half_aligned(marks, settings);
+        aged(&folder.path().join("work"), "sorted.txt", "sorted", 0);
+        let started = shared_driver(folder.path(), &snakefile).start();
+        let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+        assert_eq!(message, "pick", "{marks}");
     }
 }
 
@@ -1546,6 +1658,122 @@ fn stops_unmade_checkpoint() {
     let started = shared_driver(folder.path(), &snakefile).start();
     let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
     assert!(message.ends_with("\nchoice.txt"), "{message}");
+}
+
+/// The same for an output of the checkpoint that is not its first one.
+#[test]
+fn stops_later_output() {
+    let settings = "rerun-incomplete: true\nallowed-rules: [all, agg]\n";
+    let pick = PICK.replace("output[0]", "output[1]");
+    let pick = pick.replace(r#""choice.txt""#, r#""first.txt", "choice.txt""#);
+    // A target without outputs has nothing to run, though it asks for what the checkpoint names.
+    for (asked, runs) in [("\"agg.txt\"", &["agg"][..]), ("chosen", &[])] {
+        let snakefile = format!("{pick}rule all:\n    input: {asked}\n");
+        let folder = half_aligned("incomplete", settings);
+        let work = folder.path().join("work");
+        aged(&work, "first.txt", "whole", 1);
+        aged(&work, "choice.txt", "raw.txt", 1);
+        let start = || targeted_driver(folder.path(), &snakefile, &["all"]).start();
+        assert_eq!(steps(&start().unwrap()), runs, "a whole file");
+        std::fs::write(work.join(".snakemake/incomplete/Y2hvaWNlLnR4dA=="), "{}").unwrap();
+        let message = start().map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+        assert!(message.ends_with("\nchoice.txt"), "{asked}: {message}");
+    }
+}
+
+/// A target that names an excluded rule asks for its incomplete file, too.
+#[test]
+fn stops_unmade_target() {
+    let align =
+        "rule align:\n    input: \"raw.txt\"\n    output: \"aligned.txt\"\n    shell: \"unused\"\n";
+    let snakefile = format!("{align}{PICK}");
+    for marks in ["incomplete", "uwe-incomplete"] {
+        let settings = "rerun-incomplete: true\nallowed-rules: [pick, agg]\n";
+        let folder = half_aligned(marks, settings);
+        let started = targeted_driver(folder.path(), &snakefile, &["align"]).start();
+        let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+        assert!(message.ends_with("\naligned.txt"), "{marks}: {message}");
+    }
+}
+
+/// A machine retry that cannot clean the folder leaves the file from before the job, which the
+/// failed run then gives back.
+#[test]
+fn keeps_retry_backup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let snakefile = "rule add:\n    input: 'in.txt'\n    output: update('acc.txt'), directory('made')\n    shell: 'unused'\n";
+    let folder = folder();
+    let work = folder.path().join("work");
+    aged(&work, "acc.txt", "first\n", 1);
+    std::fs::write(work.join("in.txt"), "new").unwrap();
+    let mut driver = shared_driver(folder.path(), snakefile);
+    let tasks = driver.start().unwrap();
+    std::fs::write(work.join("acc.txt"), "half").unwrap();
+    std::fs::create_dir_all(work.join("made")).unwrap();
+    std::fs::write(work.join("made/x.txt"), "part").unwrap();
+    let access = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(work.join("made"), access(0o555)).unwrap();
+    let ready = driver.prepare_retry(tasks[0].id);
+    std::fs::set_permissions(work.join("made"), access(0o755)).unwrap();
+    // The administrator of a machine may delete the file nevertheless.
+    assert!(ready.is_err() || !work.join("made").exists());
+    let _ = driver.failed(&workflow_graph::ExecuteError::Cancelled);
+    drop(driver);
+    let text = std::fs::read_to_string(work.join("acc.txt")).unwrap();
+    assert_eq!(text, "first\n");
+}
+
+/// A machine retry fills the shadow folder of each job again, from the inputs of that job.
+#[test]
+fn refills_retry_shadows() {
+    for (mode, group) in [
+        ("minimal", ""),
+        ("copy-minimal", ""),
+        ("shallow", ""),
+        ("full", ""),
+        ("minimal", "    group: 'work'\n"),
+    ] {
+        let snakefile = format!(
+            r#"
+rule all:
+    input: "two.txt"
+rule one:
+    input: "in.txt"
+    output: "one.txt"
+    shadow: "{mode}"
+{group}    shell: "unused"
+rule two:
+    input: "one.txt", "raw.txt"
+    output: "two.txt"
+    shadow: "{mode}"
+{group}    shell: "unused"
+"#
+        );
+        let folder = folder();
+        let work = folder.path().join("work");
+        aged(&work, "in.txt", "in", 1);
+        aged(&work, "raw.txt", "raw", 1);
+        let shadows = || {
+            let names = |folder: &Path| -> std::collections::BTreeSet<PathBuf> {
+                (std::fs::read_dir(folder)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()))
+                .collect()
+            };
+            let folders = names(&work.join(".snakemake/shadow"));
+            (folders.iter().map(|folder| names(folder))).collect::<Vec<_>>()
+        };
+        let mut driver = shared_driver(folder.path(), &snakefile);
+        let tasks = driver.start().unwrap();
+        assert_eq!(tasks.len(), 1, "{mode}");
+        let before = shadows();
+        assert_eq!(before.len(), if group.is_empty() { 1 } else { 2 }, "{mode}");
+        let first = before[0].iter().next().and_then(|path| path.parent());
+        std::fs::write(first.unwrap().join("part.txt"), "part").unwrap();
+        driver.prepare_retry(tasks[0].id).unwrap();
+        assert_eq!(shadows(), before, "{mode}, {group}");
+    }
 }
 
 /// A checkpoint ends while one reader of an up to date file runs and another one waits: the
@@ -1619,4 +1847,95 @@ rule read:
     assert!(work.join("data.txt").exists(), "a running job reads it");
     end(driver.as_mut(), &mut tasks, "read", "read");
     assert_eq!(steps(&tasks), ["make"]);
+}
+
+#[test]
+fn cleans_machine_retry() {
+    use std::io::Write;
+    use std::time::Duration;
+    use workflow_graph::ExecuteError;
+
+    struct FlakyHost {
+        store: PathBuf,
+        seen: u32,
+    }
+
+    impl Executor for FlakyHost {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let task = &attempt.task;
+            if task.step != "append" {
+                return Running::ended(Ok(Outcome {
+                    id: task.id,
+                    exit_code: 0,
+                    ..Outcome::default()
+                }));
+            }
+            self.seen += 1;
+            let work = PathBuf::from(task.workdir.clone().unwrap_or_default());
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(work.join("out.txt"))
+                .expect("opens output");
+            writeln!(out, "line").expect("writes output");
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(work.join("run.log"))
+                .expect("opens log");
+            writeln!(log, "log").expect("writes log");
+            if self.seen == 1 {
+                return Running::ended(Err(ExecuteError::Machine {
+                    task: task.name.clone(),
+                    message: "lost machine".into(),
+                }));
+            }
+            let mut files = Vec::new();
+            for output in &task.outputs {
+                let path = Path::new(output.trim_end_matches('/'));
+                let location = self.store.join(format!("{}-{}", task.id, files.len()));
+                std::fs::copy(path, &location).expect("copies output");
+                files.push(OutputFile {
+                    path: output.clone(),
+                    location: location.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                });
+            }
+            Running::ended(Ok(Outcome {
+                id: task.id,
+                exit_code: 0,
+                files,
+                ..Outcome::default()
+            }))
+        }
+    }
+
+    let snakefile = r#"
+rule all:
+    input: "out.txt"
+rule append:
+    output: "out.txt"
+    log: "run.log"
+    shell: "echo line >> {output}"
+"#;
+    let folder = folder();
+    let work = folder.path().join("work");
+    let store = folder.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let mut driver = shared_driver(folder.path(), snakefile);
+    let mut host = FlakyHost { store, seen: 0 };
+    Engine::new(&mut host)
+        .retry_delay(Duration::ZERO)
+        .run("Snakefile", driver.as_mut())
+        .into_result()
+        .expect("retries and succeeds");
+    assert_eq!(host.seen, 2);
+    assert_eq!(
+        std::fs::read_to_string(work.join("out.txt")).unwrap(),
+        "line\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("run.log")).unwrap(),
+        "log\n"
+    );
 }

@@ -15,6 +15,7 @@ pub use context::{HostRuns, HostStorage, RunContext};
 pub use cwl_runtime::{WORKER_ARGUMENT, local_worker_main};
 pub use events::{Event, Listener, LogStream, PrintSink, TaskEvent, TaskState};
 pub use executor::orphans;
+pub use nextflow_runtime::task::SECRET_NAMES;
 pub use settings::Settings;
 pub use task_runner::NetworkRule;
 pub use workflow_graph::Language;

@@ -8,7 +8,7 @@ use nextflow_parser::Span;
 use super::{Error, Host, thrown};
 use crate::exception::Exception;
 use crate::regex::Pattern;
-use crate::value::PathValue;
+use crate::value::{PathValue, query_start};
 
 /// What a glob may match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,9 +39,11 @@ impl Default for GlobOptions {
     }
 }
 
-/// Whether text has glob characters.
+/// Whether text has glob characters, other than in the query of an address.
 pub fn is_glob(text: &str) -> bool {
-    text.contains(['*', '?', '[', '{'])
+    let (scheme, path) = text.split_once("://").unwrap_or(("file", text));
+    let end = query_start(scheme, path).unwrap_or(path.len());
+    path[..end].contains(['*', '?', '[', '{'])
 }
 
 /// The files that match a glob pattern; a relative pattern starts at the launch directory.

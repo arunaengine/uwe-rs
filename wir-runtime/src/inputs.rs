@@ -307,6 +307,13 @@ fn entries(value: &mut Json, r#type: &Type, defs: &[TypeDef]) {
             };
             *value = serde_json::json!({"class": class, key: text});
         }
+        // A CWL job file has a spelling of its own.
+        (Json::Object(file), Some(kind @ Type::File(_))) => {
+            if let Some(Json::Array(mut items)) = file.remove("secondaryFiles") {
+                (items.iter_mut()).for_each(|item| entries(item, kind, defs));
+                file.entry("secondary_files").or_insert(Json::Array(items));
+            }
+        }
         _ => {}
     }
 }
@@ -364,7 +371,9 @@ fn discover(value: &mut Json, r#type: &Type, (defs, access): (&[TypeDef], &Acces
                 return;
             }
             if location.contains("://") {
-                let (folder, name) = location.rsplit_once('/').unwrap_or(("", location));
+                // Another file beside this one does not share its version.
+                let path = workflow_graph::files::address_path(location);
+                let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
                 let mut found = Vec::new();
                 for item in &wanted.secondary_files {
                     let beside = format!("{folder}/{}", wir::secondary_name(name, &item.pattern));

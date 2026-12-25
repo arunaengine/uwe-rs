@@ -392,15 +392,20 @@ pub(crate) fn piece(
             decompress,
             count,
             files,
+            compress,
         } => {
             let mut payload = json!({"format": format(&splitter.format)?});
+            let chunks = match compress {
+                true => json!({"compress": true}),
+                false => json!({}),
+            };
             let fields = [
                 ("size", splitter.by.map(|size| json!(size))),
                 ("limit", splitter.limit.map(|limit| json!(limit))),
                 ("elem", elem.map(|elem| json!(elem))),
                 ("pair", pair.clone()),
                 ("decompress", (!decompress).then_some(json!("never"))),
-                ("files", files.then_some(json!({}))),
+                ("files", files.then_some(chunks)),
                 ("body", each.as_ref().map(&mut body)),
             ];
             for (field, value) in fields {

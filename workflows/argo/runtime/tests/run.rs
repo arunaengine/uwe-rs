@@ -2360,3 +2360,29 @@ fn replaces_command_entrypoint() {
     assert!(ran.task("[0].a").replaces_entrypoint);
     assert!(!ran.task("[0].b").replaces_entrypoint);
 }
+
+#[test]
+fn prints_whole_numbers() {
+    let claim = r#"
+  - name: main
+    steps:
+    - - {name: claim, template: claim}
+    - - name: use
+        template: print
+        arguments: {parameters: [{name: message, value: "{{steps.claim.outputs.parameters.gen}}"}]}
+  - name: claim
+    resource:
+      action: create
+      manifest: |
+        apiVersion: v1
+        kind: PersistentVolumeClaim
+        metadata:
+          name: pvc-{{workflow.name}}
+          generation: 5000000
+    outputs:
+      parameters: [{name: gen, valueFrom: {jsonPath: '{.metadata.generation}'}}]
+"#;
+    let ran = run(&workflow(claim));
+    ran.succeeded();
+    assert_eq!(ran.task("[1].use").command, ["echo", "5000000"]);
+}

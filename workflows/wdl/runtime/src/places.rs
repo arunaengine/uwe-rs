@@ -6,10 +6,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use workflow_graph::files::address_path;
+
 /// Stands for the work folder in the paths that a task sees, as each executor picks its own.
 /// The task puts the real path in its place as it starts, so its cache key stays the same.
 /// Nobody writes this path by chance, it needs no quotes, and it is short for long commands.
 pub const WORK: &str = "/@uwe@";
+
+/// Holds the input files in the work folder, apart from a folder `inputs` that a command makes.
+pub const STAGED: &str = ".wdl/inputs/";
 
 /// Sets `uwe_here` to what takes the place of `/@uwe@/` in Bash: the folder where a task starts,
 /// or nothing, for relative paths, when a command could not hold its path without quotes.
@@ -24,7 +29,7 @@ pub struct Places {
 }
 
 impl Places {
-    /// The folder, like `inputs/0`, of the file or directory `name` that comes from `source`:
+    /// The folder, like `.wdl/inputs/0`, of the file or directory `name` that comes from `source`:
     /// the one of the files beside it, unless another file has its name there.
     pub fn folder(&mut self, source: &str, name: &str) -> String {
         let source = plain(source);
@@ -38,7 +43,7 @@ impl Places {
         });
         let files = &mut self.folders[index].1;
         files.insert(name.to_owned(), source);
-        format!("inputs/{index}")
+        format!("{STAGED}{index}")
     }
 }
 
@@ -57,7 +62,8 @@ fn plain(source: &str) -> String {
 /// The folder that a file comes from. The runner of a lowered task copies outputs to
 /// `.wdl/out/<output>/<number>`, with `-<checksum>` for a folder below the work folder.
 fn parent(source: &str) -> String {
-    let folder = source.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let path = address_path(source);
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
     match folder.rsplit_once("/.wdl/out/") {
         Some((work, copy)) => match copy.rsplit_once('-') {
             Some((_, checksum)) => format!("{work}-{checksum}"),
@@ -87,10 +93,25 @@ mod tests {
         let local = folders(&["/a/x.bam", "/b/x.bam", "/b/x.bai", "/a/x.bai", "/a/d/"]);
         assert_eq!(
             local,
-            ["inputs/0", "inputs/1", "inputs/1", "inputs/0", "inputs/0"]
+            [0, 1, 1, 0, 0].map(|number| format!(".wdl/inputs/{number}"))
         );
         let remote = folders(&["s3://b/a/x.bam", "s3://b/x.bam", "s3://b/a/x.bai"]);
-        assert_eq!(remote, ["inputs/0", "inputs/1", "inputs/0"]);
+        assert_eq!(
+            remote,
+            [0, 1, 0].map(|number| format!(".wdl/inputs/{number}"))
+        );
+    }
+
+    #[test]
+    fn versions_stay_apart() {
+        let mut places = Places::default();
+        let mut folder = |source: &str, name: &str| places.folder(source, name);
+        assert_eq!(
+            folder("s3://b/x.bam?version=1&node=p/q", "x.bam"),
+            ".wdl/inputs/0"
+        );
+        assert_eq!(folder("s3://b/x.bai?version=2", "x.bai"), ".wdl/inputs/0");
+        assert_eq!(folder("s3://b/x.bam?version=3", "x.bam"), ".wdl/inputs/1");
     }
 
     #[test]
@@ -111,7 +132,7 @@ mod tests {
             at("none/../x.fa"),
         ];
         let found = folders(&sources.each_ref().map(String::as_str));
-        let numbers = [0, 1, 0, 0, 1, 2].map(|number| format!("inputs/{number}"));
+        let numbers = [0, 1, 0, 0, 1, 2].map(|number| format!(".wdl/inputs/{number}"));
         assert_eq!(found, numbers);
     }
 
@@ -125,7 +146,7 @@ mod tests {
             "/run/.wdl/out/more/000004/x.bam",
             "/run/.wdl/out/bam/000001/x.bam",
         ]);
-        let numbers = [0, 0, 1, 1, 2, 0].map(|number| format!("inputs/{number}"));
+        let numbers = [0, 0, 1, 1, 2, 0].map(|number| format!(".wdl/inputs/{number}"));
         assert_eq!(copied, numbers);
     }
 }

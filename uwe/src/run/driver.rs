@@ -456,6 +456,7 @@ pub(crate) fn launch(arguments: &Arguments, setup: &Setup, target: PathBuf) -> L
         inputs: arguments.inputs.clone(),
         profiles: arguments.profiles.clone().unwrap_or_default(),
         configs: arguments.configs.clone(),
+        config_folder: arguments.config_folder.clone(),
         targets: arguments.targets.clone(),
         until: arguments.until.clone(),
         omit_from: arguments.omit_from.clone(),

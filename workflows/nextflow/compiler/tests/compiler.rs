@@ -563,3 +563,30 @@ fn verifies_shared_topics() {
     let verified = wir::verify(&compiled.document);
     assert!(verified.is_ok(), "{verified:?}");
 }
+
+// Files that a user names keep the names that Nextflow gives, which only the native split does.
+#[test]
+fn preserves_split_options() {
+    let directory = tempfile::tempdir().unwrap();
+    let reads = directory.path().join("reads.fq");
+    std::fs::write(&reads, "@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nJJJJ\n").unwrap();
+    let compiled = |file: &str| {
+        let script = format!(
+            "workflow {{\n    channel.fromPath('{}')\n        .splitFastq(by: 1, file: {file}, compress: true)\n        .view()\n}}\n",
+            reads.display(),
+        );
+        compile_config(&script, "")
+    };
+    for named in ["file('chunks')", "'part.fastq'"] {
+        let compiled = compiled(named);
+        let reason = &compiled.kept.first().expect("stays native").reason;
+        assert!(reason.contains("a given name or folder"), "{reason}");
+    }
+    let compiled = compiled("true");
+    assert!(compiled.full(), "compiled: {:?}", compiled.kept);
+    let document = json(&compiled);
+    let main = graph(&document, "main");
+    let mut ops = main["ops"].as_array().unwrap().iter();
+    let split = ops.find_map(|op| op["kind"].get("split"));
+    assert_eq!(split.expect("split op")["files"], json!({"compress": true}));
+}

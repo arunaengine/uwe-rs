@@ -10,6 +10,7 @@ use wdl_ast::{AstNode, AstToken};
 use wdl_runtime::Value;
 use wdl_runtime::document::{Callable, Unit, declared};
 use wdl_runtime::expression::names;
+use wdl_runtime::places::STAGED;
 use wir::{Argument, Capture, CaptureRule, Expr as Code, Graph, Kind, Op, Type};
 
 use crate::library::{Inputs, Line, check, ordered, ports, staged, structs};
@@ -34,7 +35,7 @@ place() {
   source=${source#"$(pwd -P)"}
   [ -z "$source" ] ||
     folder=$folder-$(printf '%s' "$source" | cksum | cut -d' ' -f1)
-  mkdir -p "$folder" && cp -R "$3" "$folder/"
+  mkdir -p "$folder" && cp -RL "$3" "$folder/"
 }
 printf '%s\n' "$4" | while IFS="$tab" read -r name pattern; do
   [ -n "$name" ] || continue
@@ -199,6 +200,14 @@ impl Lowerer {
         let code = failure(&task.task);
         task.task.command.push(Argument::Text(code));
         task.task.command.push(Argument::Text(patterns(&outputs)));
+        // No pattern takes the staged files. Tasks without both keep the script and their results.
+        if (outputs.iter()).any(|item| matches!(item.read, Read::Matched(_)))
+            && inputs.iter().any(|input| has_files(&input.r#type))
+        {
+            let made = "! -path './.wdl/out/*'";
+            let script = RUNNER.replace(made, &format!("{made} ! -path './{STAGED}*'"));
+            task.task.command[2] = Argument::Text(script);
+        }
         graph
             .edges
             .push(edge(end(Some(COMMAND), "value"), end(Some(&path), COMMAND)));
@@ -498,5 +507,29 @@ mod tests {
             "nor the copies of outputs"
         );
         assert_eq!(found("copy"), ["a.txt"]);
+    }
+
+    #[test]
+    fn runner_follows_links() {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let work = folder.path();
+        let command = "echo hello > target.txt && ln -s target.txt link.txt && mkdir sub && ln -s ../target.txt sub/nested.txt";
+        let paths = "file\tlink.txt\ndir\tsub\n";
+        let status = Command::new("bash")
+            .args(["-c", RUNNER, "wdl", command, paths, "1 0", ""])
+            .current_dir(work)
+            .status()
+            .expect("bash runs");
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(
+            std::fs::read_to_string(work.join(".wdl/out/file/000001/link.txt"))
+                .expect("reads linked file output"),
+            "hello\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join(".wdl/out/dir/000002/sub/nested.txt"))
+                .expect("reads linked file in directory output"),
+            "hello\n"
+        );
     }
 }

@@ -27,8 +27,8 @@ pub(crate) struct CollectFile {
     /// Lines to leave out at the start of each entry, and whether the first entry keeps them.
     pub skip: usize,
     pub keep_header: bool,
-    /// The initial content of every file.
-    pub seed: Option<String>,
+    /// The initial content of every file, or a closure or map keyed by file name.
+    pub seed: Option<Value>,
     /// The entries of each file, by file name in first-seen order.
     pub files: IndexMap<String, Vec<(Value, Vec<u8>)>>,
 }
@@ -112,7 +112,27 @@ impl CollectFile {
                 .collect();
             // Like Nextflow, `newLine` ends the seed and every entry with a new line, even
             // when they end with one already.
-            let mut content = self.seed.clone().unwrap_or_default().into_bytes();
+            let seed = match &self.seed {
+                Some(Value::Closure(closure)) => Some(
+                    context
+                        .interpreter
+                        .call_closure(closure, vec![Value::string(name.as_str())])?,
+                ),
+                other => other.clone(),
+            };
+            let seed = match seed {
+                Some(Value::Map(map)) => map
+                    .borrow()
+                    .entries
+                    .get(&Key(Value::string(name.as_str())))
+                    .cloned(),
+                other => other,
+            };
+            let mut content = match seed {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Path(path)) => context.interpreter.host().read(&path)?,
+                Some(other) => other.to_string().into_bytes(),
+            };
             if self.new_line && !content.is_empty() {
                 content.push(b'\n');
             }

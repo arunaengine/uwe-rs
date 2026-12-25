@@ -54,7 +54,8 @@ pub struct Started<'a> {
 }
 
 /// Opens the run database and starts the record of a run. With `-resume`, the run joins the
-/// lineage of the run it continues, and gets the finished tasks of that lineage.
+/// lineage of the run it continues, and gets the finished tasks of that lineage, but none of
+/// them with `-no-cache`.
 pub fn start(arguments: &Arguments, run: &Started) -> Result<Recording, Failure> {
     let broken = |error: run_database::DatabaseError| Failure::setup(format!("uwe: {error}"));
     // A host that keeps the runs in its own store gets them there, else the database file.
@@ -84,11 +85,11 @@ pub fn start(arguments: &Arguments, run: &Started) -> Result<Recording, Failure>
         None => None,
     };
     let reusable = match &resumed {
-        Some(earlier) => {
+        Some(earlier) if !arguments.no_cache => {
             let lineage = crate::resume::lineage(reader, &earlier.lineage, namespace);
             Some(reader.reusable(&lineage.map_err(broken)?).map_err(broken)?)
         }
-        None => None,
+        _ => None,
     };
     let start = RunStart {
         id: run.id.to_owned(),

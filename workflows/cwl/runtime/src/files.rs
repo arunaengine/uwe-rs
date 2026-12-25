@@ -53,15 +53,10 @@ pub fn resolve_uri(base: &str, reference: &str) -> String {
 
 /// The last segment of a location, decoded.
 pub fn basename_of(location: &str) -> String {
-    let path = match local_path(location) {
-        Some(path) => path.to_string_lossy().into_owned(),
-        None => {
-            let (without, _) = iri::split_fragment(location);
-            without.to_owned()
-        }
-    };
-    let trimmed = path.trim_end_matches('/');
-    trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned()
+    match local_path(location) {
+        Some(path) => workflow_graph::files::basename(&path.to_string_lossy()),
+        None => workflow_graph::files::basename(location),
+    }
 }
 
 /// Splits a name as Python's `os.path.splitext` does: `a.tar.gz` gives `a.tar` and `.gz`,
@@ -461,6 +456,7 @@ impl Access {
                     .list(location)
                     .map_err(|error| format!("cannot list {location}: {error}"))?;
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
+                let folder = workflow_graph::files::address_path(location);
                 entries
                     .into_iter()
                     .map(|entry| {
@@ -473,7 +469,7 @@ impl Access {
                         child.insert(
                             "location".into(),
                             Value::String(iri::join(
-                                &format!("{}/", location.trim_end_matches('/')),
+                                &format!("{}/", folder.trim_end_matches('/')),
                                 name.trim_start_matches("file://"),
                             )),
                         );

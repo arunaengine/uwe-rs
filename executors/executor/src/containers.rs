@@ -175,7 +175,8 @@ pub fn container_wrapper(spec: &TaskSpec, position: usize, folders: &Folders<'_>
     ));
     }
     script.push_str(&format!(
-        "{NOW} > \"$own/{END}\"\necho \"$status\" > \"$own/{EXIT}\"\n"
+        "{NOW} > \"$own/{END}\"\n\
+         echo \"$status\" > \"$own/{EXIT}\" || {{ rm -f \"$own/{EXIT}\" 2> /dev/null; exit 74; }}\n"
     ));
     if main {
         // The outputs are complete when every container that does not come after the main
@@ -187,7 +188,13 @@ pub fn container_wrapper(spec: &TaskSpec, position: usize, folders: &Folders<'_>
         }
         script.push_str(USAGE_SCRIPT);
         script.push_str(COLLECT);
-        script.push_str(&format!(": > \"$control/{MANIFEST}\"\n"));
+        script.push_str(&format!(
+            "if [ \"$status\" -eq 0 ]; then\n    \
+             true > \"$control/{MANIFEST}\" || manifest_failed 'cannot write the output manifest'\n\
+             else\n    \
+             true > \"$control/{MANIFEST}\" 2> /dev/null || :\n\
+             fi\n"
+        ));
         if as_image {
             script.push_str("cd \"$work\" || exit 1\n");
         }
@@ -492,7 +499,7 @@ mod tests {
         // The main container waits for b before it collects, not for c, which comes after it.
         assert!(main.contains("waited \"$control\"/'containers/b/exit' || :"));
         assert!(!main.contains("containers/c/exit"), "{main}");
-        assert!(main.contains(": > \"$control/manifest\""), "{main}");
+        assert!(main.contains("true > \"$control/manifest\""), "{main}");
         let members = [(
             "/c/containers/main/wrapper.sh".to_owned(),
             "/c/exit".to_owned(),
@@ -546,5 +553,40 @@ mod tests {
         assert_eq!(ends[2].name, "c");
         assert_eq!(ends[2].exit_code, Some(3));
         assert_eq!(ends[2].stdout, None);
+    }
+
+    #[test]
+    fn fails_container_manifest() {
+        let mut spec = spec(&[("main", "a", &[])]);
+        spec.containers[0].arguments = vec!["sh".into(), "-c".into(), "echo ok > out.txt".into()];
+        spec.outputs.push(task_model::OutputRule {
+            pattern: "*".into(),
+        });
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let work = root.path().join("work");
+        let control = root.path().join("control");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        std::os::unix::fs::symlink("/dev/full", control.join(MANIFEST)).unwrap();
+        let folders = Folders {
+            work: work.to_str().unwrap(),
+            control: control.to_str().unwrap(),
+            home: home.to_str().unwrap(),
+            outbox: "",
+            owner: "",
+        };
+        let script = root.path().join("wrapper.sh");
+        std::fs::write(&script, container_wrapper(&spec, 0, &folders)).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg(&script)
+            .output()
+            .expect("runs container wrapper");
+        let recorded = std::fs::read_to_string(control.join(EXIT)).unwrap_or_default();
+        assert!(
+            !output.status.success() && recorded.trim() != "0",
+            "full manifest must fail: status={:?} exit={recorded:?}",
+            output.status.code()
+        );
     }
 }

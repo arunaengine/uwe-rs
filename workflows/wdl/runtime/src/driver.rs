@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use serde_json::Value as Json;
 use wdl_ast::AstToken;
 use wdl_ast::v1::{CallStatement, WorkflowStatement};
+use workflow_graph::files::basename;
 use workflow_graph::{
     Delivery, DeliveryMode, Driver, DriverError, Files, Inputs, Language, Launch, LocalFiles,
     Outcome, Task, TaskId,
@@ -140,12 +141,7 @@ impl WdlDriver {
             value.visit_paths(&mut |_, _| count += 1);
             let mut index = 0;
             value.visit_paths(&mut |path, _| {
-                let base = path
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("output")
-                    .to_owned();
+                let base = basename(path);
                 let target = match count {
                     1 => format!("{folder}/{name}/{base}"),
                     _ => format!("{folder}/{name}/{index}/{base}"),

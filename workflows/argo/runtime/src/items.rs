@@ -244,8 +244,10 @@ pub(crate) fn yaml_value(node: &Node) -> Value {
     match &node.value {
         Yaml::Null => Value::Nil,
         Yaml::Bool(flag) => Value::Bool(*flag),
-        Yaml::Integer(number) => Value::Float(*number as f64),
-        Yaml::Unsigned(number) => Value::Float(*number as f64),
+        Yaml::Integer(number) => Value::Int(*number),
+        Yaml::Unsigned(number) => i64::try_from(*number)
+            .map(Value::Int)
+            .unwrap_or_else(|_| Value::Float(*number as f64)),
         Yaml::Float(number) => Value::Float(*number),
         Yaml::String(text) => Value::String(text.clone()),
         Yaml::Sequence(items) => Value::Array(items.iter().map(yaml_value).collect()),

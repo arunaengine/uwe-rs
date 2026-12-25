@@ -41,6 +41,33 @@ fn normalizes_file_literals() {
 }
 
 #[test]
+fn names_web_files() {
+    let mut value = Value::parse(
+        "[{class: File, location: 'aruna://bucket/dir/my%20reads.fastq?version=v7&node=a/b'}, \
+         {class: File, location: 'https://host/reads.fastq?download=1#top'}, \
+         {class: Directory, location: 'aruna://bucket/my%20dir/?version=v7'}, \
+         {class: File, location: 'file:///data/a%3Fb%23c%2520d.txt'}]",
+    )
+    .expect("YAML");
+    normalize(&mut value).expect("valid files");
+    let files = value.as_list().expect("a list");
+    let names: Vec<_> = files.iter().map(|file| file.text("basename")).collect();
+    assert_eq!(
+        names,
+        [
+            Some("my reads.fastq"),
+            Some("reads.fastq"),
+            Some("my dir"),
+            Some("a?b#c%20d.txt")
+        ]
+    );
+    assert_eq!(files[0].text("nameroot"), Some("my reads"));
+    assert_eq!(files[0].text("nameext"), Some(".fastq"));
+    let location = "aruna://bucket/dir/my%20reads.fastq?version=v7&node=a/b";
+    assert_eq!(files[0].text("location"), Some(location));
+}
+
+#[test]
 fn resolves_job_locations() {
     let mut value = Value::parse("{f: {class: File, path: sub/x.txt}}").expect("YAML");
     resolve_locations(&mut value, "file:///work/job.yml");
@@ -315,6 +342,34 @@ fn matches_remote_listings() {
     assert!(
         error.contains("cannot read s3://mirror/missing.txt"),
         "{error}"
+    );
+}
+
+#[test]
+fn lists_versioned_folders() {
+    let root = tempfile::tempdir().expect("provider folder");
+    std::fs::create_dir(root.path().join("my dir")).expect("folder");
+    std::fs::write(root.path().join("my dir/a.txt"), "text").expect("file");
+    let text = format!(
+        "[storage.mirror]\ntype = \"folder\"\nprefixes = [\"aruna://mirror/\"]\npath = \"{}\"\n",
+        root.path().display()
+    );
+    let config = config_file::ConfigFile::parse(&text, Path::new("config.toml")).expect("config");
+    let storage = storage::Storage::from_config(&config).expect("provider");
+    let access = Access {
+        remote: Remote::new(&storage, root.path().join("downloads")),
+        ..Access::default()
+    };
+    let text = "{class: Directory, location: 'aruna://mirror/my%20dir?version=v7'}";
+    let mut value = Value::parse(text).expect("a folder");
+    access.load_listings(&mut value, false).expect("lists");
+    let listed = &value
+        .get("listing")
+        .and_then(Value::as_list)
+        .expect("files")[0];
+    assert_eq!(
+        listed.text("location"),
+        Some("aruna://mirror/my%20dir/a.txt")
     );
 }
 

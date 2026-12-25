@@ -1031,15 +1031,28 @@ impl WirDriver {
                 }
                 cwl::block(&launch, &self.settings.cwl)?
             }
-            // A Nextflow block runs as if launched in its output folder, and keeps its own
-            // files in a scratch folder of its own, which its driver removes.
+            // A Nextflow block runs as if launched in its output folder; a whole pipeline
+            // that stayed native keeps the launch folder and output folder of the run.
             Dialect::Nextflow => {
-                (launch.output_dir, launch.scratch) = (None, folder);
-                let mut driver = nextflow::block(&launch, &output, &self.settings.nextflow)?;
+                let node = self.progress.node(at);
+                let entry =
+                    (self.document.graphs.iter()).find(|graph| graph.name == self.document.entry);
+                let whole = node.parent.is_none()
+                    && node.op.origin.is_some()
+                    && entry.is_some_and(|graph| graph.ops.len() == 1);
+                let (launched, out) = match whole {
+                    true => (
+                        self.settings.nextflow.launch_folder()?,
+                        self.launch.output_dir.clone(),
+                    ),
+                    false => (output, None),
+                };
+                (launch.output_dir, launch.scratch) = (out, folder);
+                let mut driver = nextflow::block(&launch, &launched, &self.settings.nextflow)?;
                 if held {
                     driver.use_inputs(values)?;
                 }
-                self.launched.insert(at, (output, bound));
+                self.launched.insert(at, (launched, bound));
                 driver
             }
             // A Snakefile block starts in its output folder, a project folder in itself.
@@ -1721,6 +1734,14 @@ impl Driver for WirDriver {
         }
     }
 
+    fn prepare_retry(&mut self, task: TaskId) -> Result<(), DriverError> {
+        self.dialects.prepare_retry(task)?;
+        if let Ok(index) = self.owner(task) {
+            self.children[index].1.prepare_retry(task)?;
+        }
+        Ok(())
+    }
+
     fn take_acceptance(&mut self, task: TaskId, attempt: u32) -> bool {
         let accepted = if self.tasks.contains_key(&task) {
             self.accepted.remove(&(task, attempt))
@@ -2146,10 +2167,9 @@ fn deliver(
             {
                 let local =
                     cwl_parser::iri::file_path(&location).unwrap_or(PathBuf::from(&location));
+                let inferred = workflow_graph::files::basename(&local.to_string_lossy());
                 let name = object.get("basename").and_then(Json::as_str);
-                let name = name
-                    .or_else(|| location.rsplit('/').next())
-                    .unwrap_or("output");
+                let name = name.unwrap_or(&inferred);
                 let inside = local.starts_with(root);
                 let place = match inside {
                     true => local.clone(),
@@ -2292,6 +2312,29 @@ mod tests {
         assert!(error.contains("is not a plain file name"), "{error}");
         assert!(deliveries.is_empty() && places.is_empty());
         assert!(!folder.path().join("outside").exists());
+    }
+
+    #[test]
+    fn delivers_address_names() {
+        let folder = |name: &str| serde_json::json!({"class": "Directory", "location": name});
+        let mut value = serde_json::json!([
+            {"class": "File", "location": "aruna://bucket/dir/my%20input.txt?version=v7&node=a/b"},
+            {"class": "File", "location": "https://host/input.txt?download=1#top"},
+            folder("aruna://bucket/dir/?version=v7"),
+            {"class": "File", "location": "/store/a?b#c%20d.txt"},
+        ]);
+        let (mut deliveries, mut places) = (Vec::new(), BTreeMap::new());
+        deliver(&mut value, Path::new("/out"), &mut deliveries, &mut places).expect("delivers");
+        let targets: Vec<&str> = deliveries.iter().map(|item| item.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            [
+                "/out/my input.txt",
+                "/out/input.txt",
+                "/out/dir",
+                "/out/a?b#c%20d.txt"
+            ]
+        );
     }
 
     #[test]

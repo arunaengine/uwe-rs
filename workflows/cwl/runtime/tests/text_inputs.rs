@@ -131,6 +131,64 @@ fn keeps_addresses() {
     assert_eq!(lanes[0].text("location"), Some("s3://bucket/b.txt"));
 }
 
+/// A file from an address is staged by the name of the file, and its index beside it.
+#[test]
+fn stages_address_names() {
+    let reads = "aruna://bucket/dir/my%20reads.bam?version=v7&node=a/b";
+    let root = folder(&json!({"reads": reads, "lanes": []}));
+    let tool = TOOL.replace("File\n", "{type: File, secondaryFiles: [.bai]}\n");
+    std::fs::write(root.path().join("main.cwl"), tool).expect("tool");
+    let launch = Launch {
+        simulated: true,
+        ..launch(root.path())
+    };
+    let mut driver = CwlDriver::new(&launch, Options::default()).expect("driver");
+    let mut executor = Simulator::new(root.path().join("scratch/simulator"));
+    let graph = execute("main.cwl", &mut driver, &mut executor)
+        .into_result()
+        .expect("runs");
+    let staged: Vec<(&str, &str)> = (graph.nodes[0].task.inputs.iter())
+        .map(|input| (input.path.as_str(), input.source.as_str()))
+        .collect();
+    assert_eq!(
+        staged,
+        [
+            ("/var/lib/cwl/inputs/0/my reads.bam", reads),
+            (
+                "/var/lib/cwl/inputs/0/my reads.bam.bai",
+                "aruna://bucket/dir/my%20reads.bam.bai"
+            )
+        ]
+    );
+}
+
+/// The listed files of a folder from an address have the paths that they are staged at.
+#[test]
+fn places_listed_files() {
+    let folder_address = "aruna://bucket/my%20dir";
+    let listed = format!("{folder_address}/my%20file.txt");
+    let extra = json!({
+        "class": "Directory", "location": folder_address,
+        "listing": [{"class": "File", "location": listed}]
+    });
+    let root = folder(&json!({"reads": "a.txt", "lanes": [], "extra": extra}));
+    let tool = TOOL.replace(
+        "echo\n",
+        "echo\narguments: ['$(inputs.extra.listing[0].path)']\n",
+    );
+    std::fs::write(root.path().join("main.cwl"), tool).expect("tool");
+    let mut driver = driver(root.path());
+    let mut executor = Simulator::new(root.path().join("scratch/simulator"));
+    let graph = execute("main.cwl", &mut driver, &mut executor)
+        .into_result()
+        .expect("runs");
+    let command = &graph.nodes[0].task.command;
+    assert_eq!(
+        command,
+        &["echo", "/var/lib/cwl/inputs/1/my dir/my file.txt"]
+    );
+}
+
 #[test]
 fn reports_missing_texts() {
     let root = folder(&json!({"reads": "missing.txt", "lanes": []}));

@@ -185,6 +185,11 @@ impl Cas {
                     order.push(alias.clone());
                 }
             }
+        } else if let Some(writable) = &options.writable
+            && !order.contains(writable)
+            && options.stores.iter().any(|(name, _)| name == writable)
+        {
+            order.push(writable.clone());
         }
         let mut members = Vec::new();
         for alias in order {
@@ -604,4 +609,48 @@ fn normalised(path: &str) -> String {
 fn read_only(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_unlisted_store() {
+        let shared = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let options = Options {
+            stores: vec![
+                (
+                    "shared".into(),
+                    shared.path().to_string_lossy().into_owned(),
+                ),
+                ("local".into(), local.path().to_string_lossy().into_owned()),
+            ],
+            resolve: vec!["shared".into()],
+            writable: Some("local".into()),
+        };
+        let cid = options
+            .put_block(&Node::Text("hello".into()))
+            .expect("writes block to configured writable store");
+        assert!(local.path().join(block_key(&cid)).is_file());
+        assert_eq!(
+            options.block(&cid).unwrap(),
+            Some(Node::Text("hello".into()))
+        );
+        options
+            .put_log("run", &cid)
+            .expect("writes log to configured writable store");
+        // An unknown writable alias still allows reads and fails only on writes.
+        let unknown = Options {
+            stores: vec![(
+                "shared".into(),
+                shared.path().to_string_lossy().into_owned(),
+            )],
+            resolve: vec!["shared".into()],
+            writable: Some("missing".into()),
+        };
+        assert_eq!(unknown.block(&cid).unwrap(), None);
+        assert!(unknown.put_block(&Node::Text("x".into())).is_err());
+    }
 }

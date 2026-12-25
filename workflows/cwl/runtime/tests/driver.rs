@@ -290,19 +290,25 @@ fn requires_docker_entries() {
 /// does, while the same file may be listed twice.
 #[test]
 fn refuses_listing_clash() {
-    let run = |second: &str| {
+    let run = |first: &str, second: &str| {
         let tool = format!(
             "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: cat\nrequirements:\n  \
              InitialWorkDirRequirement:\n    listing: $(inputs.all)\ninputs:\n  all:\n    \
              type: File[]\n    default:\n      \
-             - {{class: File, location: one.txt, basename: x.txt}}\n      \
-             - {{class: File, location: {second}, basename: x.txt}}\noutputs: []\n"
+             - {{class: File, {first}, basename: x.txt}}\n      \
+             - {{class: File, {second}, basename: x.txt}}\noutputs: []\n"
         );
         run(&[("main.cwl", &tool), ("one.txt", "1"), ("two.txt", "2")])
     };
-    assert_eq!(run("one.txt"), Ok(1));
-    let error = run("two.txt").expect_err("one file would be lost");
-    assert!(error.contains("both be staged as x.txt"), "{error}");
+    assert_eq!(run("location: one.txt", "location: one.txt"), Ok(1));
+    for (first, second) in [
+        ("location: one.txt", "location: two.txt"),
+        ("contents: one", "contents: two"),
+        ("location: one.txt", "contents: two"),
+    ] {
+        let error = run(first, second).expect_err("one file would be lost");
+        assert!(error.contains("both be staged as x.txt"), "{error}");
+    }
 }
 
 const FILE_WRITER: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: update\n\

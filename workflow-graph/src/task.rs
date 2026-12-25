@@ -227,14 +227,17 @@ pub struct Input {
 }
 
 impl Input {
-    /// Why this input and `other` cannot share their path: each comes from another place, so one
-    /// would be lost. Literal content may take the place of a file.
+    /// Why this input and `other` cannot share their path: they are not the same, so one would be
+    /// lost.
     pub fn clash(&self, other: &Input) -> Option<String> {
-        let (first, second) = (&self.source, &other.source);
-        (!first.is_empty() && !second.is_empty() && first != second).then(|| {
+        let shown = |input: &Input| match input.source.is_empty() {
+            true => "one that the workflow writes".to_owned(),
             // The query of an address may hold a signature.
-            let [first, second] = [first, second].map(|source| crate::files::address_path(source));
-            let path = &self.path;
+            false => crate::files::address_path(&input.source).to_owned(),
+        };
+        let same = self.source == other.source && self.content == other.content;
+        (!same).then(|| {
+            let (first, second, path) = (shown(self), shown(other), &self.path);
             format!("two different files, {first} and {second}, would both be staged as {path}")
         })
     }

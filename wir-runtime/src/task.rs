@@ -3117,9 +3117,10 @@ mod tests {
         let wir::Kind::Task(spec) = &op.kind else {
             panic!("a task op");
         };
-        let built = |second: &str| {
-            let file = |path: &str| json!({"class": "File", "location": path});
-            let all = json!([file("/a/x.txt"), file(second)]);
+        let file = |path: &str| json!({"class": "File", "location": path});
+        let text = |text: &str| json!({"class": "File", "basename": "x.txt", "contents": text});
+        let built = |first: Json, second: Json| {
+            let all = json!([first, second]);
             let bound = Map::from_iter([("all".into(), all)]);
             let settings = (&JavaScriptSettings::default(), true);
             build(
@@ -3132,9 +3133,15 @@ mod tests {
             )
             .map(|task| task.inputs.len())
         };
-        assert_eq!(built("/a/x.txt"), Ok(1));
-        let error = built("/b/x.txt").expect_err("one file would be lost");
-        assert!(error.contains("both be staged as x.txt"), "{error}");
+        assert_eq!(built(file("/a/x.txt"), file("/a/x.txt")), Ok(1));
+        for (first, second) in [
+            (file("/a/x.txt"), file("/b/x.txt")),
+            (text("one"), text("two")),
+            (file("/a/x.txt"), text("two")),
+        ] {
+            let error = built(first, second).expect_err("one file would be lost");
+            assert!(error.contains("both be staged as x.txt"), "{error}");
+        }
     }
 
     /// Only a folder that every executor picks itself is mounted by all of them. Arguments

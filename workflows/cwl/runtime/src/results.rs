@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use cwl_parser::iri;
-use storage::address;
 use workflow_graph::{Delivery, DeliveryMode};
 
 use crate::files;
@@ -87,14 +86,10 @@ fn relocate(
                 return Err("an output and its secondary files have duplicate basenames".into());
             }
             let mut selected = folder.to_owned();
-            if !grouped
-                && names
-                    .iter()
-                    .any(|name| used.contains(&join_name(folder, name)))
-            {
+            if !grouped && names.iter().any(|name| used.contains(&folder.join(name))) {
                 let mut number = 2;
                 loop {
-                    selected = join_name(folder, &format!("{}-{number}", names[0]));
+                    selected = folder.join(format!("{}-{number}", names[0]));
                     if !used.contains(&selected) {
                         break;
                     }
@@ -105,7 +100,7 @@ fn relocate(
             }
             let folder = selected.as_path();
             for name in &names {
-                let target = join_name(folder, name);
+                let target = folder.join(name);
                 destination(&target)?;
                 used.insert(target);
             }
@@ -121,7 +116,7 @@ fn relocate(
                 Some(name) => name.to_owned(),
                 None => files::basename_of(location.unwrap_or_default()),
             };
-            let target = join_name(folder, &basename);
+            let target = folder.join(&basename);
             deliveries.push(Delivery {
                 overwrite: true,
                 location: source.to_string_lossy().into_owned(),
@@ -251,31 +246,16 @@ fn name(map: &mut Map, source: &Path, target: &Path) {
         let Value::Map(entry) = entry else {
             continue;
         };
-        let Some(raw_location) = entry.get("location").and_then(Value::as_str) else {
+        let inner = entry.get("location").and_then(Value::as_str);
+        let Some(inner) = inner
+            .map(|location| files::local_path(location).unwrap_or_else(|| PathBuf::from(location)))
+        else {
             continue;
         };
-        let local_url = files::local_path(raw_location);
-        let remote_source = local_url.is_none() && address::scheme(raw_location).is_some();
-        let inner = local_url.unwrap_or_else(|| PathBuf::from(raw_location));
         if let Ok(relative) = inner.strip_prefix(source) {
-            let mut moved = target.to_owned();
-            for part in relative.components() {
-                let text = part.as_os_str().to_string_lossy();
-                let raw = match remote_source {
-                    true => address::decode(&text),
-                    false => text.into_owned(),
-                };
-                moved = join_name(&moved, &raw);
-            }
+            let moved = target.join(relative);
             name(entry, &inner, &moved);
         }
-    }
-}
-
-fn join_name(folder: &Path, name: &str) -> PathBuf {
-    match folder.to_string_lossy().contains("://") {
-        true => folder.join(address::encode(name)),
-        false => folder.join(name),
     }
 }
 

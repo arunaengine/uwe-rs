@@ -2167,19 +2167,9 @@ fn deliver(
             {
                 let local =
                     cwl_parser::iri::file_path(&location).unwrap_or(PathBuf::from(&location));
-                let inferred = location.rsplit('/').next().map(|last| {
-                    if cwl_parser::iri::file_path(&location).is_some()
-                        || storage::address::scheme(&location).is_some()
-                    {
-                        storage::address::decode(last)
-                    } else {
-                        last.to_owned()
-                    }
-                });
-                let name = object
-                    .get("basename")
-                    .and_then(Json::as_str)
-                    .or(inferred.as_deref())
+                let name = object.get("basename").and_then(Json::as_str);
+                let name = name
+                    .or_else(|| location.rsplit('/').next())
                     .unwrap_or("output");
                 let inside = local.starts_with(root);
                 let place = match inside {
@@ -2238,26 +2228,11 @@ fn deliver(
                 match &moved {
                     // The listed files are delivered with their folder.
                     Some((source, place)) if key == "listing" => {
-                        let remote_target = place.to_string_lossy().contains("://");
                         *item = crate::load::located(item.take(), &|location| {
-                            let local_url = cwl_parser::iri::file_path(location);
-                            let remote_source =
-                                local_url.is_none() && storage::address::scheme(location).is_some();
-                            let path = local_url.unwrap_or_else(|| PathBuf::from(location));
+                            let path = cwl_parser::iri::file_path(location);
+                            let path = path.unwrap_or(PathBuf::from(location));
                             let inner = path.strip_prefix(source).ok()?;
-                            let mut joined = place.clone();
-                            for part in inner.components() {
-                                let text = part.as_os_str().to_string_lossy();
-                                let raw = match remote_source {
-                                    true => storage::address::decode(&text),
-                                    false => text.into_owned(),
-                                };
-                                match remote_target {
-                                    true => joined.push(storage::address::encode(&raw)),
-                                    false => joined.push(raw),
-                                }
-                            }
-                            Some(joined.to_string_lossy().into_owned())
+                            Some(place.join(inner).to_string_lossy().into_owned())
                         });
                     }
                     _ => deliver(item, root, deliveries, places)?,
@@ -2538,82 +2513,5 @@ mod tests {
             .expect("check inputs")
             .expect("inputs schema");
         assert_eq!(checked.values["cfg"], file_like);
-    }
-
-    #[test]
-    fn encodes_remote_deliveries() {
-        let file = |path: &str, name: &str| serde_json::json!({"class": "File", "location": path, "basename": name});
-        let mut value = serde_json::json!([
-            file("/store/a b.txt", "a b.txt"),
-            file("/store/a%20b.txt", "a%20b.txt"),
-            file("/store/a?b.txt", "a?b.txt"),
-            file("/store/a#b.txt", "a#b.txt"),
-            file("/store/100%.txt", "100%.txt"),
-        ]);
-        let (mut deliveries, mut places) = (Vec::new(), BTreeMap::new());
-        deliver(
-            &mut value,
-            Path::new("s3://results"),
-            &mut deliveries,
-            &mut places,
-        )
-        .expect("delivers");
-        let targets: Vec<&str> = deliveries.iter().map(|item| item.target.as_str()).collect();
-        assert_eq!(
-            targets,
-            [
-                "s3://results/a%20b.txt",
-                "s3://results/a%2520b.txt",
-                "s3://results/a%3Fb.txt",
-                "s3://results/a%23b.txt",
-                "s3://results/100%25.txt",
-            ]
-        );
-
-        let mut remote_dir = serde_json::json!({
-            "class": "Directory",
-            "location": "s3://store/runs/1/d",
-            "listing": [
-                {"class": "File", "location": "s3://store/runs/1/d/a%20b.txt"},
-                {"class": "File", "location": "s3://store/runs/1/d/a%2520b.txt"},
-                {"class": "File", "location": "s3://store/runs/1/d/a%3Fb.txt"},
-            ]
-        });
-        let (mut deliveries, mut places) = (Vec::new(), BTreeMap::new());
-        deliver(
-            &mut remote_dir,
-            Path::new("/out"),
-            &mut deliveries,
-            &mut places,
-        )
-        .expect("delivers remote listing");
-        assert_eq!(remote_dir["listing"][0]["location"], "/out/d/a b.txt");
-        assert_eq!(remote_dir["listing"][1]["location"], "/out/d/a%20b.txt");
-        assert_eq!(remote_dir["listing"][2]["location"], "/out/d/a?b.txt");
-
-        let mut local_dir = serde_json::json!({
-            "class": "Directory",
-            "location": "/store/d",
-            "listing": [
-                {"class": "File", "location": "/store/d/a b.txt"},
-                {"class": "File", "location": "/store/d/a%20b.txt"},
-            ]
-        });
-        let (mut deliveries, mut places) = (Vec::new(), BTreeMap::new());
-        deliver(
-            &mut local_dir,
-            Path::new("s3://results"),
-            &mut deliveries,
-            &mut places,
-        )
-        .expect("delivers local listing to s3");
-        assert_eq!(
-            local_dir["listing"][0]["location"],
-            "s3://results/d/a%20b.txt"
-        );
-        assert_eq!(
-            local_dir["listing"][1]["location"],
-            "s3://results/d/a%2520b.txt"
-        );
     }
 }

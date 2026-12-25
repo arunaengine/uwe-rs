@@ -218,10 +218,7 @@ impl Store {
         }
         match (&self.root, &self.base) {
             (Some(root), _) => root.join(location).to_string_lossy().into_owned(),
-            (None, Some(base)) => {
-                let encoded = encode_path(location);
-                format!("{base}/{encoded}")
-            }
+            (None, Some(base)) => format!("{base}/{location}"),
             (None, None) => location.to_owned(),
         }
     }
@@ -1209,20 +1206,6 @@ async fn remove_read(path: &std::path::Path, read: &std::fs::Metadata) -> Result
         let _ = tokio::fs::hard_link(&aside, path).await;
     }
     tokio::fs::remove_file(&aside).await.map_err(at(&aside))
-}
-
-/// Percent-encodes path segments for remote object URLs while keeping `/` separators.
-fn encode_path(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                encoded.push(char::from(byte));
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
 }
 
 /// An error of a file operation on this machine, with the path of the file.

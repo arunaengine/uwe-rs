@@ -140,8 +140,14 @@ pub fn compile(pattern: &str, flags: i64) -> Result<Rc<Pattern>, Error> {
         )
     };
     let search = Regex::new(&body).map_err(error)?;
-    let start = Regex::new(&format!("\\A(?:{body})")).map_err(error)?;
-    let whole = Regex::new(&format!("\\A(?:{body})\\z")).map_err(error)?;
+    // If a trailing verbose `#` comment swallows `)`, a newline closes the comment.
+    let wrap = |end: &str| {
+        Regex::new(&format!("\\A(?:{body}){end}"))
+            .or_else(|first| Regex::new(&format!("\\A(?:{body}\n){end}")).map_err(|_| first))
+            .map_err(error)
+    };
+    let start = wrap("")?;
+    let whole = wrap("\\z")?;
     let names = search
         .capture_names()
         .map(|name| name.map(str::to_owned))
@@ -788,4 +794,28 @@ pub fn module() -> Vec<(&'static str, Value)> {
         ));
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::{Interpreter, LocalHost};
+
+    #[test]
+    fn compiles_verbose_comments() {
+        let host = Rc::new(LocalHost::new(std::env::temp_dir()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import re\n\
+                 print(re.search(r'\\d+ # id', '123', re.X).group(0))\n\
+                 print(re.match(r'(?x)\\d+ # id', '123').group(0))\n\
+                 print(re.fullmatch(r'\\d+ # id', '123', re.VERBOSE).group(0))\n\
+                 print(bool(re.fullmatch(r'(?-x:\\d+ # id)', '123 # id', re.VERBOSE)))\n",
+            )
+            .expect("evaluates");
+        assert_eq!(*host.output.borrow(), "123\n123\n123\nTrue\n");
+    }
 }

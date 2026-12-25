@@ -144,7 +144,7 @@ pub struct Session {
     /// The outcome of the task of a job whose CWL run ended, for a job that runs alone.
     cwl_ended: Option<Outcome>,
     cwl_jobs: HashMap<usize, crate::cwl::Job>,
-    cwl_engine: Option<(String, Option<PathBuf>, executor::CancellationToken)>,
+    cwl_javascript: Option<(cwl_runtime::JavaScriptSettings, executor::CancellationToken)>,
     cwl_worker: Option<PathBuf>,
     storage: Storage,
     /// Temporary files whose removal waits until no checkpoint is pending, with their jobs.
@@ -317,7 +317,7 @@ impl Session {
             cwl_tasks: HashMap::new(),
             cwl_ended: None,
             cwl_jobs: HashMap::new(),
-            cwl_engine: None,
+            cwl_javascript: None,
             cwl_worker: None,
             storage: storage.clone(),
             deferred: Vec::new(),
@@ -1168,11 +1168,9 @@ impl Session {
         if let Some(image) = self.state.borrow().default_image.clone() {
             options.image = image;
         }
-        if let Some((engine, journals, cancel)) = &self.cwl_engine {
-            options.javascript =
-                cwl_runtime::JavaScriptSettings::new(engine.clone(), cancel.clone());
-            options.javascript.journals = journals.clone();
-            options.javascript.worker = self.cwl_worker.clone();
+        if let Some((javascript, cancel)) = &self.cwl_javascript {
+            options.javascript = javascript.clone();
+            options.javascript.bind_cancel(cancel.clone());
         }
         let downloads = folder.join("downloads");
         let mut driver =
@@ -1316,8 +1314,11 @@ impl Session {
         cancel: executor::CancellationToken,
     ) {
         self.embedded.python_image = settings.image.clone();
-        let journals = settings.journals.clone();
-        self.cwl_engine = Some((settings.engine.clone(), journals, cancel.clone()));
+        let mut javascript =
+            cwl_runtime::JavaScriptSettings::new(settings.engine.clone(), cancel.clone());
+        javascript.journals = settings.journals.clone();
+        javascript.worker = self.cwl_worker.clone();
+        self.cwl_javascript = Some((javascript, cancel.clone()));
         let mut folders = vec![self.workdir.clone()];
         if let Some(folder) = self.snakefile.parent() {
             folders.push(folder.to_path_buf());

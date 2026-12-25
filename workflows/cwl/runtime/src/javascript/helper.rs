@@ -282,9 +282,13 @@ pub(crate) fn check_frame(text: &str, depth_limit: usize) -> Result<(), String> 
 }
 
 impl JavaScriptSettings {
-    pub(crate) fn bind_cancel(&mut self, cancel: CancellationToken) {
+    /// Makes these the settings of a part of a run, which ends with `cancel`. Parts share the
+    /// local worker of the run, since each takes memory and processes of this machine.
+    pub fn bind_cancel(&mut self, cancel: CancellationToken) {
         self.cancel = cancel;
-        self.helper = Arc::default();
+        if self.worker.is_none() {
+            self.helper = Arc::default();
+        }
     }
 
     pub fn new(engine: String, cancel: CancellationToken) -> Self {
@@ -373,6 +377,10 @@ impl JavaScriptSettings {
                 Err(error) => return Err(Failure::Boundary(error.to_string())),
             }
         };
+        // A helper that was stopped with the part that started it serves no other part.
+        if (helper.as_ref()).is_some_and(|helper| helper.cancel.is_cancelled()) {
+            helper.take();
+        }
         let cancel = helper
             .as_ref()
             .map(|helper| helper.cancel.clone())

@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cwl_runtime::{Evaluator, Value, Variables};
@@ -26,6 +26,40 @@ impl executor::Backend for NoTasks {
         _cancel: &executor::CancellationToken,
     ) -> Result<executor::Finished, executor::ExecutorError> {
         panic!("{} is a task", job.name);
+    }
+}
+
+/// A backend whose tasks only note how many workers of a program live while they run.
+struct CountsWorkers {
+    program: PathBuf,
+    scratch: PathBuf,
+    counts: Mutex<Vec<usize>>,
+}
+
+impl executor::Backend for CountsWorkers {
+    async fn pin(&self, _image: &str) -> Result<Option<String>, executor::ExecutorError> {
+        Ok(None)
+    }
+
+    async fn run(
+        &self,
+        job: executor::Job<'_>,
+        _cancel: &executor::CancellationToken,
+    ) -> Result<executor::Finished, executor::ExecutorError> {
+        let count = processes(&self.program).len();
+        self.counts.lock().unwrap().push(count);
+        let root = self.scratch.join(job.name);
+        std::fs::create_dir_all(root.join("work"))?;
+        std::fs::create_dir_all(root.join("control"))?;
+        std::fs::write(root.join("control/exit"), "0\n")?;
+        Ok(executor::Finished {
+            exit_code: Some(0),
+            files: Vec::new(),
+            root,
+            usage: None,
+            address: None,
+            receipts: Vec::new(),
+        })
     }
 }
 
@@ -163,6 +197,39 @@ async fn runs_snakemake_tools() {
     let run = request.run().await.unwrap();
     let nodes = format!("{:?} {:?}", run.execution.error, run.execution.graph.nodes);
     assert!(nodes.contains("42"), "{nodes}");
+}
+
+/// Many jobs wait at the same time here, each with a CWL run of its own.
+#[tokio::test]
+async fn jobs_share_worker() {
+    let tool = "class: CommandLineTool\nbaseCommand: echo\ninputs:\n  size:\n    type: int\n    \
+                inputBinding: {position: '${return 1 + 1;}'}\noutputs: []\n";
+    let steps = "cwlVersion: v1.2\nclass: Workflow\nrequirements: {ScatterFeatureRequirement: {}}\n\
+                 inputs: {sizes: {type: 'int[]', default: [1, 2, 3, 4]}}\noutputs: []\n\
+                 steps:\n  each:\n    run: main.cwl\n    scatter: size\n    \
+                 in: {size: sizes}\n    out: []\n";
+    let rules = "rule all:\n    input: [f'{n}.txt' for n in range(4)]\nrule each:\n    \
+                 output: '{n}.txt'\n    params: size=1\n    cwl: 'main.cwl'\n";
+    for (name, text) in [("steps.cwl", steps), ("Snakefile", rules)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut request = request(root.path(), tool);
+        let program = worker(root.path());
+        let backend = Arc::new(CountsWorkers {
+            program: program.clone(),
+            scratch: root.path().join("tasks"),
+            counts: Mutex::default(),
+        });
+        std::fs::write(root.path().join(name), text).unwrap();
+        request.policy = uwe::application::Policy::Relaxed;
+        request.settings.target = root.path().join(name);
+        request.settings.inputs = None;
+        request.settings.javascript_worker = Some(program.clone());
+        request.settings.host_executor = Some(uwe::run::HostExecutor::new(backend.clone()));
+        let run = request.run().await.unwrap();
+        let counts = backend.counts.lock().unwrap().clone();
+        assert_eq!(counts, [1; 4], "{name}: {:?}", run.execution.error);
+        assert_eq!(processes(&program), Vec::<PathBuf>::new());
+    }
 }
 
 #[tokio::test]

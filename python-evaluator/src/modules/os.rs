@@ -1063,6 +1063,11 @@ pub fn glob_regex(pattern: &str) -> String {
     regex
 }
 
+pub(crate) fn glob_matcher(pattern: &str) -> Result<fancy_regex::Regex, Error> {
+    fancy_regex::Regex::new(&format!("\\A{}", glob_regex(pattern)))
+        .map_err(|error| Error::value_error(error.to_string()))
+}
+
 fn has_magic(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
@@ -1125,8 +1130,7 @@ pub fn glob(
             let Ok(names) = interpreter.host.list(&base_resolved) else {
                 continue;
             };
-            let regex = fancy_regex::Regex::new(&glob_regex(part))
-                .map_err(|error| Error::value_error(error.to_string()))?;
+            let regex = glob_matcher(part)?;
             for name in names {
                 if name.starts_with('.') && !part.starts_with('.') {
                     continue;
@@ -1627,8 +1631,7 @@ impl Native for PathObject {
                 }
                 let tail = &parts[parts.len() - pattern_parts.len()..];
                 for (pattern, part) in pattern_parts.iter().zip(tail) {
-                    let regex = fancy_regex::Regex::new(&glob_regex(pattern))
-                        .map_err(|error| Error::value_error(error.to_string()))?;
+                    let regex = glob_matcher(pattern)?;
                     if !regex.is_match(part).unwrap_or(false) {
                         return Ok(Value::Bool(false));
                     }
@@ -1845,5 +1848,35 @@ impl Native for PathClass {
 impl std::fmt::Display for PathObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::{Interpreter, LocalHost};
+
+    #[test]
+    fn anchors_glob_patterns() {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("S1.fq"), "").expect("writes");
+        std::fs::write(folder.path().join("bad_S1.fq"), "").expect("writes");
+        let host = Rc::new(LocalHost::new(folder.path()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import fnmatch, glob\nfrom pathlib import Path\n\
+                 print(glob.glob('S?.fq'))\n\
+                 print([p.name for p in Path('.').glob('S?.fq')])\n\
+                 print(Path('d/bad_S1.fq').match('S?.fq'))\n\
+                 print(fnmatch.fnmatch('bad_S1.fq', 'S?.fq'))\n",
+            )
+            .expect("evaluates");
+        assert_eq!(
+            *host.output.borrow(),
+            "['S1.fq']\n['S1.fq']\nFalse\nFalse\n"
+        );
     }
 }

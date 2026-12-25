@@ -19,7 +19,7 @@ use nextflow_config::Config;
 use nextflow_evaluator::value::Value;
 
 use crate::catalogue::{Kind, Plugin, State};
-use crate::observer::{End, Event, Observer, Start, Task};
+use crate::observer::{End, Event, File, Observer, Start, Task};
 use crate::service::{redacted, secret};
 
 pub(crate) const PLUGIN: Plugin = Plugin {
@@ -268,15 +268,12 @@ impl Provenance {
         let mut params = redacted(&start.params);
         let mut private = HashSet::new();
         for (name, value) in start.params.as_object().into_iter().flatten() {
-            let path = value
-                .as_str()
-                .filter(|path| secret(name) && !path.is_empty());
-            let file = path.map(|path| Path::new(&start.launch_dir).join(path));
+            let files = private_files(value, secret(name), Path::new(&start.launch_dir));
             // The path of a private key is no credential, but its file is one.
-            if let Some(Ok(file)) = file.map(|file| file.canonicalize()) {
+            if value.is_string() && !files.is_empty() {
                 params[name.as_str()] = value.clone();
-                private.insert(file);
             }
+            private.extend(files);
         }
         let shown = Start {
             config: redacted(&start.config),
@@ -317,6 +314,23 @@ impl Provenance {
     }
 }
 
+/// The files that credential params name, also those of a nested scope.
+fn private_files(value: &serde_json::Value, named: bool, folder: &Path) -> Vec<PathBuf> {
+    use serde_json::Value as Json;
+    match value {
+        Json::Object(scope) => (scope.iter())
+            .flat_map(|(name, value)| private_files(value, named || secret(name), folder))
+            .collect(),
+        Json::Array(items) => (items.iter())
+            .flat_map(|item| private_files(item, named, folder))
+            .collect(),
+        Json::String(path) if named && !path.is_empty() => {
+            folder.join(path).canonicalize().into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// A path or address without the credentials that an address may hold.
 fn shown_path(path: &str) -> String {
     match redacted(&path.into()) {
@@ -330,28 +344,36 @@ fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
     let mut tasks = tasks.to_vec();
     for task in &mut tasks {
         for file in task.inputs.iter_mut().chain(&mut task.outputs) {
-            file.path = shown_path(&file.path);
+            show_file(file);
         }
     }
     tasks
 }
 
+/// Shows a file by [`shown_path`], also its name when that is the end of its address.
+fn show_file(file: &mut File) {
+    let shown = shown_path(&file.path);
+    if shown != file.path && file.path.ends_with(&file.name) {
+        file.name = file_name(&shown).to_owned();
+    }
+    file.path = shown;
+}
+
 /// A command line without the values of its credential options, as in `--api_key [secret]`
-/// or `aws.secretKey=[secret]`, and without the credentials of its addresses. A value may go
-/// on after a space.
+/// or `--config=aws.secretKey=[secret]`, and without the credentials of its addresses. A
+/// value may go on after a space.
 fn shown_command(line: &str) -> String {
     let mut hides = false;
     let words = line.split(' ').map(|word| {
-        let (name, value) = word.split_once('=').unwrap_or((word, ""));
-        if word.starts_with('-') {
-            hides = secret(name);
-        } else if hides {
+        let option = word.starts_with('-');
+        if hides && !option {
             return "[secret]".to_owned();
         }
-        match secret(name) && !value.is_empty() && !name.contains("://") {
-            true => format!("{name}=[secret]"),
-            false => shown_path(word),
-        }
+        let named = (word.match_indices('='))
+            .map(|(end, _)| &word[..end])
+            .find(|name| secret(name) && !name.contains("://"));
+        hides = named.is_some() || option && !word.contains('=') && secret(word);
+        named.map_or_else(|| shown_path(word), |name| format!("{name}=[secret]"))
     });
     words.collect::<Vec<_>>().join(" ")
 }
@@ -543,13 +565,39 @@ mod tests {
         );
     }
 
+    /// The name of a file staged from an address keeps the harmless part of its query only.
+    #[test]
+    fn hides_query_credentials() {
+        for (path, name, shown) in [
+            (
+                "https://host/get?id=1&token=up",
+                "get?id=1&token=up",
+                "get?id=1",
+            ),
+            ("https://host/get?id=2&sv=3&sig=u/p", "p", "get?id=2&sv=3"),
+            ("https://me:up@host/a?part=1#up", "b.fq", "b.fq"),
+            ("/data/a?key=1", "a?key=1", "a?key=1"),
+        ] {
+            let mut file = crate::observer::File {
+                name: name.into(),
+                path: path.into(),
+                digest: None,
+            };
+            show_file(&mut file);
+            assert_eq!(file.name, shown);
+            assert!(!file.path.contains("up"), "{}", file.path);
+            assert!(file.path.contains('?'), "{}", file.path);
+        }
+    }
+
     #[test]
     fn hides_command_values() {
         let line = "uwe run main.nf --api_key made up --greeting hello -with-token=made-up \
-                    --input https://me:made-up@host/a.txt?x=1 --config aws.secretKey=made-up a=b";
+                    --input https://me:made-up@host/a.txt?x=1 --config aws.secretKey=made up \
+                    --config=aws.secretKey=made-up --count 2";
         let shown = "uwe run main.nf --api_key [secret] [secret] --greeting hello \
-                     -with-token=[secret] --input https://host/a.txt --config \
-                     aws.secretKey=[secret] a=b";
+                     -with-token=[secret] --input https://host/a.txt?x=1 --config \
+                     aws.secretKey=[secret] [secret] --config=aws.secretKey=[secret] --count 2";
         assert_eq!(shown_command(line), shown);
     }
 

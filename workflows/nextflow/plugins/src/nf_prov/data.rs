@@ -59,7 +59,7 @@ impl Builder<'_> {
             let file = path.filter(|_| matches!(kind, Some("File" | "Dataset")) && !globbed);
             if let Some(path) = file {
                 let local = path.starts_with('/');
-                if local && Path::new(path).is_file() {
+                if local && Path::new(path).is_file() && !self.private(path) {
                     let relative = format!("{name}/{}", file_name(path));
                     self.copy(Path::new(path), &relative)?;
                     self.ids.insert(path.to_owned(), relative.clone());
@@ -123,7 +123,7 @@ impl Builder<'_> {
             let id = match self.ids.get(path) {
                 Some(id) => id.clone(),
                 None => match path.strip_prefix(&project) {
-                    Some(relative) if start.repository.is_none() => {
+                    Some(relative) if start.repository.is_none() && !self.private(path) => {
                         if self.copy(Path::new(path), relative).is_err() {
                             tracing::debug!(path, "an input was not copied into the crate");
                         }

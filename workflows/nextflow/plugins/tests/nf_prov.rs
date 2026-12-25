@@ -383,3 +383,46 @@ fn hides_credentials() {
         assert!(!text.contains("made-up"), "{text}");
     }
 }
+
+/// A file that a credential param names stays out of the crate, also inside a staged folder,
+/// and the crate names no file that it does not hold.
+#[test]
+fn copies_no_keys() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let folder = directory.path();
+    let data = folder.join("data");
+    std::fs::create_dir(&data).expect("makes the folder");
+    std::fs::write(data.join("a.txt"), "hello").expect("writes");
+    std::fs::write(data.join("id.pem"), "made-up-one").expect("writes");
+    std::fs::write(folder.join("own.pem"), "made-up-two").expect("writes");
+    let script = "process LIST {\n input:\n path data\n path key\n output:\n path 'n.txt'\n \
+                  script:\n 'ls > n.txt'\n}\n\
+                  workflow { LIST(file(\"${projectDir}/data\"), file(params.own_key)) }\n";
+    std::fs::write(folder.join("main.nf"), script).expect("writes");
+    let schema = r#"{"properties": {"own_key": {"type": "string", "format": "file-path"}}}"#;
+    std::fs::write(folder.join("nextflow_schema.json"), schema).expect("writes");
+    let results = folder.join("results");
+    let config = format!(
+        "plugins {{ id 'nf-prov@1.8.0' }}\nparams.own_key = '{}'\n\
+         params.login.private_key = '{}'\n\
+         prov.formats.wrroc.file = '{}/ro-crate-metadata.json'\n",
+        folder.join("own.pem").display(),
+        data.join("id.pem").display(),
+        results.display(),
+    );
+    std::fs::write(folder.join("nextflow.config"), &config).expect("writes");
+    let (execution, _) = common::run(folder, "sad_marconi");
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    assert!(results.join("data/a.txt").is_file());
+    assert!(!results.join("data/id.pem").exists());
+    let text = std::fs::read_to_string(results.join("ro-crate-metadata.json")).expect("the crate");
+    let metadata: Value = serde_json::from_str(&text).expect("JSON");
+    for entity in metadata["@graph"].as_array().expect("entities") {
+        let id = entity["@id"].as_str().unwrap_or_default();
+        let file = entity["@type"] == "File" && !id.contains(':') && !id.starts_with('#');
+        assert!(
+            !file || results.join(id).is_file(),
+            "{id} is not in the crate"
+        );
+    }
+}

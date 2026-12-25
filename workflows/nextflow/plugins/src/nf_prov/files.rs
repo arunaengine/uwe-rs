@@ -3,7 +3,8 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -108,24 +109,33 @@ impl Builder<'_> {
     /// Copies a file into the crate, unless it is already there or a credential.
     pub(super) fn copy(&self, source: &Path, relative: &str) -> std::io::Result<()> {
         let target = self.folder.join(relative);
-        let place = source.canonicalize().ok();
-        if (place.as_ref()).is_some_and(|place| self.run.private.contains(place)) {
-            return Ok(());
-        }
-        let same = place.zip(target.canonicalize().ok());
+        let same = source.canonicalize().ok().zip(target.canonicalize().ok());
         if same.is_some_and(|(source, target)| source == target) {
             return Ok(());
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        copy_tree(source, &target, &self.folder)
+        copy_tree(source, &target, &self.folder, &self.run.private)
+    }
+
+    /// Whether a credential param names the file, so that the crate does not hold it.
+    pub(super) fn private(&self, path: &str) -> bool {
+        (Path::new(path).canonicalize()).is_ok_and(|path| self.run.private.contains(&path))
     }
 }
 
-/// Copies a file, or a folder with all it holds, leaving out the crate folder `skip` and
-/// linked folders.
-fn copy_tree(source: &Path, target: &Path, skip: &Path) -> std::io::Result<()> {
+/// Copies a file, or a folder with all it holds, leaving out the crate folder `skip`, the
+/// `private` files and linked folders.
+fn copy_tree(
+    source: &Path,
+    target: &Path,
+    skip: &Path,
+    private: &HashSet<PathBuf>,
+) -> std::io::Result<()> {
+    if (source.canonicalize()).is_ok_and(|source| private.contains(&source)) {
+        return Ok(());
+    }
     if !source.is_dir() {
         return std::fs::copy(source, target).map(|_| ());
     }
@@ -137,7 +147,7 @@ fn copy_tree(source: &Path, target: &Path, skip: &Path) -> std::io::Result<()> {
         if linked_folder || path.canonicalize().ok() == skip.canonicalize().ok() {
             continue;
         }
-        copy_tree(&path, &target.join(entry.file_name()), skip)?;
+        copy_tree(&path, &target.join(entry.file_name()), skip, private)?;
     }
     Ok(())
 }
@@ -219,7 +229,7 @@ mod tests {
         let crate_folder = input.join("crate");
         std::fs::create_dir_all(&crate_folder).expect("makes the crate");
         let target = crate_folder.join("reads");
-        super::copy_tree(&input, &target, &crate_folder).expect("copies");
+        super::copy_tree(&input, &target, &crate_folder, &Default::default()).expect("copies");
         let copied = std::fs::read_to_string(target.join("lane/a.fq")).expect("the copy");
         assert_eq!(copied, "@a\n");
         assert!(!target.join("crate").exists());

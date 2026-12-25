@@ -210,10 +210,13 @@ pub(super) async fn repeat(
             let (store, id) = (backend.store()?, run.to_owned());
             let found = tokio::task::spawn_blocking(move || store.run(&id)).await;
             let found = found.map_err(|error| Refusal::failed(error.to_string()))?;
-            if let Some(run) = found.map_err(|error| Refusal::failed(error.to_string()))? {
-                same_commit(&run, Path::new(&run.workflow))?;
+            match found.map_err(|error| Refusal::failed(error.to_string()))? {
+                Some(run) => {
+                    same_commit(&run, Path::new(&run.workflow))?;
+                    at_commit(launched.request, &run)
+                }
+                None => launched.request,
             }
-            launched.request
         }
         None => recorded(backend, run).await?,
     };
@@ -369,6 +372,19 @@ fn same_commit(run: &run_database::Run, target: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The request with the commit that the run ran, as its branch may name another one by now. A
+/// local workflow takes no revision, and a preset names its own.
+fn at_commit(request: LaunchRequest, run: &run_database::Run) -> LaunchRequest {
+    let remote = given(&request.target).is_some_and(|target| !Path::new(target).exists());
+    match &run.revision {
+        Some(commit) if remote => LaunchRequest {
+            revision: Some(commit.clone()),
+            ..request
+        },
+        _ => request,
+    }
+}
+
 /// The first of the `parameters` that names a file from the folder `launch`, where a run started,
 /// or from that of this server, where the languages would look for it now.
 fn misplaced<'a>(parameters: &'a [(String, String)], launch: &Path) -> Option<&'a str> {
@@ -439,7 +455,7 @@ fn unkept(given: &Arguments, configured: &Defaults) -> Option<String> {
 mod tests {
     use std::sync::Arc;
 
-    use run_database::{Change, MemoryStore, RunStart, RunStore};
+    use run_database::{Change, MemoryStore, RunReader, RunStart, RunStore};
 
     use super::*;
     use crate::serve::Options;
@@ -516,6 +532,28 @@ mod tests {
             let status = refused.map(|refused| refused.status.as_u16());
             assert_eq!(status, Some(400), "{outside:?}");
         }
+    }
+
+    /// The branch of a remote workflow may have moved since the run.
+    #[test]
+    fn repeats_ran_commit() {
+        let store = MemoryStore::new().unwrap();
+        record(&store, "ran", &["run", "main.nf"]);
+        let mut run = store.run("ran").unwrap().unwrap();
+        run.revision = Some("a".repeat(40));
+        let revision = |target: Option<&str>| {
+            let request = LaunchRequest {
+                target: target.map(str::to_owned),
+                revision: Some("main".into()),
+                ..LaunchRequest::default()
+            };
+            at_commit(request, &run).revision.unwrap()
+        };
+        let remote = revision(Some("https://git.example.org/team/pipeline.git"));
+        assert_eq!(remote, "a".repeat(40));
+        let local = tempfile::tempdir().unwrap();
+        assert_eq!(revision(local.path().to_str()), "main");
+        assert_eq!(revision(None), "main", "a preset names its own");
     }
 
     #[test]

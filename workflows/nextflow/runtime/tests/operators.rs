@@ -1290,3 +1290,31 @@ fn splits_paired_reads() {
         assert!(error.contains(message), "{error}");
     }
 }
+
+#[test]
+fn collects_dynamic_seed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let closure_dir = dir.path().join("closure");
+    let map_dir = dir.path().join("map");
+    let body = format!(
+        "channel.of(['a.txt', '1\\n'], ['b.txt', '2\\n'])\
+            .collectFile(storeDir: '{0}', seed: {{ name -> \"# ${{name}}\\n\" }})\
+            .view {{ it.name + ':' + it.text.inspect() }}\n\
+         channel.of(['a.txt', '1\\n'], ['b.txt', '2\\n'])\
+            .collectFile(storeDir: '{1}', seed: ['a.txt': 'head\\n'])\
+            .view {{ it.name + ':' + it.text.inspect() }}",
+        closure_dir.display(),
+        map_dir.display(),
+    );
+    let mut got = lines(&body);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "a.txt:'# a.txt\\n1\\n'",
+            "a.txt:'head\\n1\\n'",
+            "b.txt:'# b.txt\\n2\\n'",
+            "b.txt:'2\\n'",
+        ]
+    );
+}

@@ -1402,7 +1402,7 @@ impl Builder<'_> {
                     sort,
                     skip,
                     keep_header,
-                    seed: option(&options, "seed").map(|seed| seed.to_string()),
+                    seed: option(&options, "seed").filter(|value| !matches!(value, Value::Null)),
                     files: Default::default(),
                 };
                 (vec![source], Box::new(node), Value::Channel(output))

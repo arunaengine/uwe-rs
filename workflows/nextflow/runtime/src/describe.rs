@@ -185,6 +185,13 @@ pub fn merge(node: &Merge) -> Result<Kind, String> {
 }
 
 pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
+    let seed = match &node.seed {
+        None | Some(Value::Null) => None,
+        Some(Value::Closure(_) | Value::Map(_) | Value::Path(_)) => {
+            return Err("collectFile with a dynamic seed".into());
+        }
+        Some(other) => Some(other.to_string()),
+    };
     Ok(Kind::CollectFile {
         callback: callback(&node.closure)?,
         name: node.name.clone(),
@@ -193,7 +200,7 @@ pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
         sort: order(&node.sort)?,
         skip: node.skip,
         keep_header: node.keep_header,
-        seed: node.seed.clone(),
+        seed,
     })
 }
 

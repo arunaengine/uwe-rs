@@ -234,6 +234,13 @@ pub fn recorded_arguments(database: &Database, run: &Run) -> Result<Arguments, F
 }
 
 pub(crate) fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
+    // The line of a replay holds the options of one task, not those of a workflow.
+    if let (Some(earlier), Some(task)) = (&run.replays, run.replays_task) {
+        return Err(failure(format!(
+            "uwe: run {} replays one task; repeat it with `uwe replay {earlier} {task}`",
+            run.id
+        )));
+    }
     let mut parsed = arguments::parse_recorded(&run.arguments).map_err(|message| {
         failure(format!(
             "uwe: the command line of run {} is not valid: {message}",
@@ -936,5 +943,50 @@ mod tests {
             let error = recorded_arguments(&database, &run).expect_err("unavailable ancestry");
             assert!(error.message.contains(diagnostic), "{}", error.message);
         }
+    }
+
+    /// A replay ran one task with options of its own, so it is no workflow to repeat.
+    #[test]
+    fn refuses_replay_arguments() {
+        let root = tempfile::tempdir().expect("a folder");
+        let path = root.path().join("runs.sqlite");
+        let start = run_database::RunStart {
+            id: "replayed".into(),
+            resumes: None,
+            workflow: "/work/main.nf".into(),
+            language: workflow_graph::Language::Nextflow,
+            revision: None,
+            arguments: vec![
+                "replay".into(),
+                "original".into(),
+                "4".into(),
+                "-executor".into(),
+                "local".into(),
+            ],
+            parameters: vec![("sample".into(), "x".into())],
+            executor: "local".into(),
+            simulated: false,
+            store: None,
+            program: None,
+            launch: Some("/work".into()),
+            workflow_folder: None,
+            repeats: None,
+        };
+        let mut recorder = Database::open(&path)
+            .expect("opens")
+            .record(&start)
+            .expect("records");
+        recorder.replays("original", 4);
+        recorder.ended(None);
+        recorder.close().expect("closes");
+        let database = Database::open(&path).expect("opens");
+        let run = database.run("replayed").expect("reads").expect("a run");
+        let error = recorded_arguments(&database, &run)
+            .expect_err("a replay is not a repeatable workflow run");
+        assert!(
+            error.message.contains("uwe replay original 4"),
+            "{}",
+            error.message
+        );
     }
 }

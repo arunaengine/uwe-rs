@@ -622,12 +622,8 @@ impl Session {
                 }
             }
         }
-        // `rerun-incomplete` cannot help where `allowed-rules` keeps the job from running.
-        let files: Vec<&str> = (incomplete.iter())
-            .filter(|(job, _)| !rerun || !runs(*job))
-            .map(|(_, file)| file.as_str())
-            .collect();
-        if !files.is_empty() {
+        if !rerun && !incomplete.is_empty() {
+            let files: Vec<&str> = incomplete.iter().map(|(_, file)| file.as_str()).collect();
             let message = format!(
                 "IncompleteFilesException: The files below seem to be incomplete. If you are \
                  sure that certain files are not incomplete, mark them as complete by \
@@ -639,7 +635,7 @@ impl Session {
             return Err(DriverError::new(message));
         }
         for (job, _) in incomplete {
-            self.needrun.insert(job, true);
+            self.needrun.insert(job, runs(job));
         }
         self.prepared.clear();
         if !self.launch.simulated {
@@ -894,6 +890,13 @@ impl Session {
             )
             .map_err(|error| driver_error(&error, &self.workdir))?,
         };
+        crate::pipes::components(
+            planner,
+            &self.order,
+            &mut self.needrun,
+            &mut self.components,
+        )
+        .map_err(DriverError::new)?;
         // An incomplete file stays so when its rule may not run or the input of its rule is
         // gone, so no job may start on it, and no target may ask for it.
         let marked = |file: &String| {
@@ -926,13 +929,6 @@ impl Session {
                 Vec::from_iter(unmade).join("\n")
             )));
         }
-        crate::pipes::components(
-            planner,
-            &self.order,
-            &mut self.needrun,
-            &mut self.components,
-        )
-        .map_err(DriverError::new)?;
         self.position = self
             .order
             .iter()

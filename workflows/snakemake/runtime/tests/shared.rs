@@ -1465,15 +1465,19 @@ fn half_aligned(marks: &str, settings: &str) -> tempfile::TempDir {
 }
 
 /// `rerun-incomplete` cannot make a file again whose rule `allowed-rules` excludes, so the file
-/// stops the run as without that setting, whether a job reads it or the target asks for it.
+/// stops the run when a job will read it or the target asks for it.
 #[test]
 fn stops_unmade_incomplete() {
     // The record of a job of Snakemake, and the one of uwe for a delivery that did not end.
     for marks in ["incomplete", "uwe-incomplete"] {
-        for (asked, allowed) in [
-            (r#""sorted.txt", "agg.txt""#, "all, sort, pick, agg"),
-            (r#""sorted.txt", "agg.txt""#, "all, pick, agg"),
-            (r#""aligned.txt""#, "all, pick, agg"),
+        for (asked, allowed, expected) in [
+            (
+                r#""sorted.txt", "agg.txt""#,
+                "all, sort, pick, agg",
+                "\naligned.txt",
+            ),
+            (r#""sorted.txt", "agg.txt""#, "all, pick, agg", "pick"),
+            (r#""aligned.txt""#, "all, pick, agg", "\naligned.txt"),
         ] {
             let snakefile = format!(
                 r#"
@@ -1496,8 +1500,8 @@ rule sort:
                 started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
             let stops = message.contains("IncompleteFilesException");
             assert!(
-                stops && message.ends_with("\naligned.txt"),
-                "{marks}, {asked}: {message}"
+                stops == (expected != "pick") && message.ends_with(expected),
+                "{marks}, {asked}, {allowed}: {message}"
             );
         }
     }
@@ -1599,6 +1603,34 @@ rule align:
         let ended = try_end(driver.as_mut(), &mut tasks, "pick", "aligned.txt");
         let message = ended.map_or_else(|error| error.message, |()| steps(&tasks).join(" "));
         assert!(message.starts_with(expected), "{marks}, {rerun}: {message}");
+    }
+}
+
+/// With `rerun-incomplete`, an incomplete file of an excluded rule stops nothing while no job
+/// will read it, as its reader has a newer result.
+#[test]
+fn passes_unread_incomplete() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "sorted.txt", "agg.txt"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+rule sort:
+    input: "aligned.txt"
+    output: "sorted.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    for marks in ["incomplete", "uwe-incomplete"] {
+        let settings = "rerun-incomplete: true\nallowed-rules: [all, sort, pick, agg]\n";
+        let folder = half_aligned(marks, settings);
+        aged(&folder.path().join("work"), "sorted.txt", "sorted", 0);
+        let started = shared_driver(folder.path(), &snakefile).start();
+        let message = started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+        assert_eq!(message, "pick", "{marks}");
     }
 }
 

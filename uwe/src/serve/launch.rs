@@ -13,6 +13,7 @@ use crate::Resume;
 use crate::application::Policy;
 use crate::arguments::Arguments;
 use crate::forms::Form;
+use crate::revision;
 use crate::run::{RunRequest, Settings};
 use crate::setup::Defaults;
 
@@ -315,6 +316,12 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
              in; repeat it with `uwe repeat {id}`"
         )));
     }
+    let local = Path::new(&target).exists();
+    if local && run.revision.is_some() && revision::revision(Path::new(&target)) != run.revision {
+        return Err(Refusal::failed(format!(
+            "the workflow of run {id} is at another Git commit now; repeat it with `uwe repeat {id}`"
+        )));
+    }
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -331,7 +338,8 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
     Ok(LaunchRequest {
         target: Some(target),
         language: Some(run.language),
-        revision: run.revision,
+        // A local workflow takes no revision.
+        revision: run.revision.filter(|_| !local),
         executor: (crate::setup::EXECUTORS.contains(&executor)).then(|| executor.to_owned()),
         profile: given.profiles.map(Profiles::List),
         entry: given.targets.into_iter().next(),

@@ -481,3 +481,23 @@ fn refuses_moved_files() {
     }
     studio.stop();
 }
+
+/// A workflow in a Git folder runs again while the folder is at the commit of the run.
+#[test]
+fn repeats_git_workflows() {
+    let studio = Studio::start();
+    std::fs::create_dir_all(studio.path("typed/.git")).unwrap();
+    std::fs::write(studio.path("typed/.git/HEAD"), "a".repeat(40)).unwrap();
+    let run = typed_run(&studio, TYPED[2]);
+    let repeat = format!("/api/runs/{run}/repeat");
+    let (code, again) = studio.post(&repeat, json!({}));
+    assert_eq!(code, 202, "{again}");
+    let status = studio.ended(again["run_id"].as_str().unwrap());
+    assert_eq!(status["state"], "COMPLETE");
+    std::fs::write(studio.path("typed/.git/HEAD"), "b".repeat(40)).unwrap();
+    let (code, refused) = studio.post(&repeat, json!({}));
+    assert_eq!(code, 422, "{refused}");
+    let refused = refused.to_string();
+    assert!(refused.contains(&format!("uwe repeat {run}")), "{refused}");
+    studio.stop();
+}

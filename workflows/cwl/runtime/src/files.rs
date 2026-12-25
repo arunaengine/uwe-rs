@@ -456,6 +456,7 @@ impl Access {
                     .list(location)
                     .map_err(|error| format!("cannot list {location}: {error}"))?;
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
+                let folder = workflow_graph::files::address_path(location);
                 entries
                     .into_iter()
                     .map(|entry| {
@@ -468,7 +469,7 @@ impl Access {
                         child.insert(
                             "location".into(),
                             Value::String(iri::join(
-                                &format!("{}/", location.trim_end_matches('/')),
+                                &format!("{}/", folder.trim_end_matches('/')),
                                 name.trim_start_matches("file://"),
                             )),
                         );

@@ -162,6 +162,33 @@ fn stages_address_names() {
     );
 }
 
+/// The listed files of a folder from an address have the paths that they are staged at.
+#[test]
+fn places_listed_files() {
+    let folder_address = "aruna://bucket/my%20dir";
+    let listed = format!("{folder_address}/my%20file.txt");
+    let extra = json!({
+        "class": "Directory", "location": folder_address,
+        "listing": [{"class": "File", "location": listed}]
+    });
+    let root = folder(&json!({"reads": "a.txt", "lanes": [], "extra": extra}));
+    let tool = TOOL.replace(
+        "echo\n",
+        "echo\narguments: ['$(inputs.extra.listing[0].path)']\n",
+    );
+    std::fs::write(root.path().join("main.cwl"), tool).expect("tool");
+    let mut driver = driver(root.path());
+    let mut executor = Simulator::new(root.path().join("scratch/simulator"));
+    let graph = execute("main.cwl", &mut driver, &mut executor)
+        .into_result()
+        .expect("runs");
+    let command = &graph.nodes[0].task.command;
+    assert_eq!(
+        command,
+        &["echo", "/var/lib/cwl/inputs/1/my dir/my file.txt"]
+    );
+}
+
 #[test]
 fn reports_missing_texts() {
     let root = folder(&json!({"reads": "missing.txt", "lanes": []}));

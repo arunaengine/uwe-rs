@@ -346,6 +346,34 @@ fn matches_remote_listings() {
 }
 
 #[test]
+fn lists_versioned_folders() {
+    let root = tempfile::tempdir().expect("provider folder");
+    std::fs::create_dir(root.path().join("my dir")).expect("folder");
+    std::fs::write(root.path().join("my dir/a.txt"), "text").expect("file");
+    let text = format!(
+        "[storage.mirror]\ntype = \"folder\"\nprefixes = [\"aruna://mirror/\"]\npath = \"{}\"\n",
+        root.path().display()
+    );
+    let config = config_file::ConfigFile::parse(&text, Path::new("config.toml")).expect("config");
+    let storage = storage::Storage::from_config(&config).expect("provider");
+    let access = Access {
+        remote: Remote::new(&storage, root.path().join("downloads")),
+        ..Access::default()
+    };
+    let text = "{class: Directory, location: 'aruna://mirror/my%20dir?version=v7'}";
+    let mut value = Value::parse(text).expect("a folder");
+    access.load_listings(&mut value, false).expect("lists");
+    let listed = &value
+        .get("listing")
+        .and_then(Value::as_list)
+        .expect("files")[0];
+    assert_eq!(
+        listed.text("location"),
+        Some("aruna://mirror/my%20dir/a.txt")
+    );
+}
+
+#[test]
 fn reports_missing_directories() {
     let root = tempfile::tempdir().expect("folder");
     let location = iri::file_url(&root.path().join("missing"));

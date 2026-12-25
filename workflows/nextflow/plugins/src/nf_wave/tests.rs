@@ -351,3 +351,31 @@ fn reports_refused_requests() {
     let url = wave.resolve(&sources("P", Some("docker://ubuntu"), None));
     assert!(url.is_err_and(|error| error.starts_with("Wave container request image cannot start")));
 }
+
+#[test]
+fn retries_status_errors() {
+    let pending =
+        json!({ "requestId": "req9", "buildId": "bd-9", "targetImage": "wave.example/x:1" });
+    let (base, heard) = service(vec![
+        (200, pending.to_string()),
+        (503, "temporarily unavailable".into()),
+        (
+            200,
+            json!({ "id": "req9", "status": "DONE", "succeeded": true }).to_string(),
+        ),
+    ]);
+    let text = format!(
+        "wave.enabled = true\nwave.endpoint = '{base}'\n\
+         wave.retryPolicy.delay = '1ms'\nwave.httpClient.maxRate = '100/sec'"
+    );
+    let none = |_: &str| None;
+    let mut wave = wave(&config(&text), &none, false)
+        .expect("settings")
+        .expect("on");
+    wave.poll = Duration::ZERO;
+    assert_eq!(
+        wave.resolve(&sources("P", Some("ubuntu:22.04"), None)),
+        Ok(Some("wave.example/x:1".into()))
+    );
+    assert_eq!(heard.lock().expect("the log").len(), 3);
+}

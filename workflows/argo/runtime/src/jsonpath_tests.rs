@@ -43,3 +43,18 @@ fn bounds_slice_steps() {
     assert_eq!(path("$.employees[1::9223372036854775807].name"), "[b]");
     assert_eq!(path("$.employees[1::-9223372036854775808].name"), "[b]");
 }
+
+#[test]
+fn filters_unicode_groups() {
+    let unicode = Value::parse_json(r#"{"items": [{"café": 1, "name": "ok"}]}"#).expect("JSON");
+    assert_eq!(
+        get("$.items[?(@.café == 1)].name", &unicode)
+            .expect("unicode key")
+            .to_go_string(),
+        "[ok]"
+    );
+    assert_eq!(
+        path("$.employees[?(@.age > 40) && (@.age < 50)].name"),
+        "[a]"
+    );
+}

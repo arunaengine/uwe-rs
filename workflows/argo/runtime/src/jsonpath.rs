@@ -242,10 +242,7 @@ fn bracket(characters: &[char], start: usize) -> Result<(Selector, usize)> {
         Selector::Wildcard
     } else if let Some(filter) = inner.strip_prefix('?') {
         let filter = filter.trim();
-        let filter = filter
-            .strip_prefix('(')
-            .and_then(|filter| filter.strip_suffix(')'))
-            .unwrap_or(filter);
+        let filter = strip_outer_parens(filter).unwrap_or(filter);
         Selector::Filter(Filter::parse(filter)?)
     } else {
         let parts = split_top(inner, ',');
@@ -350,11 +347,8 @@ impl Filter {
         if let Some(inner) = text.strip_prefix('!') {
             return Ok(Filter::Not(Box::new(Filter::parse(inner)?)));
         }
-        if text.starts_with('(')
-            && text.ends_with(')')
-            && split_top(&text[1..text.len() - 1], ',').len() == 1
-        {
-            return Filter::parse(&text[1..text.len() - 1]);
+        if let Some(inner) = strip_outer_parens(text) {
+            return Filter::parse(inner);
         }
         for operator in ["==", "!=", "<=", ">=", "=~", "<", ">"] {
             let parts = split_operator(text, operator);
@@ -424,16 +418,39 @@ fn fold(parts: &[String], join: fn(Box<Filter>, Box<Filter>) -> Filter) -> Resul
     Ok(result)
 }
 
+/// Removes one enclosing `(...)` pair when the opening `(` closes at the end of `text`.
+fn strip_outer_parens(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 1usize;
+    let mut quote = None;
+    for character in inner.chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None => match character {
+                '\'' | '"' => quote = Some(character),
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    (depth == 1 && quote.is_none()).then_some(inner)
+}
+
 /// Splits at `operator` outside quotes and brackets.
 fn split_operator(text: &str, operator: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0;
     let mut quote = None;
     let mut start = 0;
-    let bytes = text.as_bytes();
     let mut index = 0;
-    while index < bytes.len() {
-        let character = bytes[index] as char;
+    while let Some(character) = text[index..].chars().next() {
         match quote {
             Some(open) if character == open => quote = None,
             Some(_) => {}
@@ -446,9 +463,11 @@ fn split_operator(text: &str, operator: &str) -> Vec<String> {
                     let longer = ["<=", ">=", "==", "!=", "=~"]
                         .iter()
                         .any(|long| long.len() > operator.len() && text[index..].starts_with(long));
-                    let inside = index > 0
-                        && operator.len() == 1
-                        && matches!(bytes[index - 1] as char, '<' | '>' | '=' | '!');
+                    let inside = operator.len() == 1
+                        && matches!(
+                            text[..index].chars().next_back(),
+                            Some('<' | '>' | '=' | '!')
+                        );
                     if !longer && !inside {
                         parts.push(text[start..index].to_owned());
                         index += operator.len();
@@ -459,7 +478,7 @@ fn split_operator(text: &str, operator: &str) -> Vec<String> {
                 _ => {}
             },
         }
-        index += 1;
+        index += character.len_utf8();
     }
     parts.push(text[start..].to_owned());
     parts

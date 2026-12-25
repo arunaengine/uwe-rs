@@ -161,7 +161,7 @@ pub fn document(
     if let Some(recorded) = recorded(arguments, &folder)? {
         pruned(&folder, &recorded);
     }
-    // A resume runs the document of the run it continues, so it writes no other.
+    // A resume of the same pipeline runs the document of the run it continues.
     let (mut ran, resumes) = resumed(arguments, target, language, path.clone())?;
     let launch = match (language, resumes.clone()) {
         (Language::Snakemake, Some(earlier)) => Some(first_launch(arguments, earlier)?),
@@ -401,8 +401,10 @@ fn resumed(
         )));
     }
     // A Snakefile compiles into the same jobs again, in the launch folder of that run, with
-    // the options that pick them, like `-forcerun`, which its document does not have.
-    if language == Language::Snakemake {
+    // the options that pick them, like `-forcerun`, which its document does not have. Another
+    // `-entry` names other tasks than those of that document.
+    let given = crate::arguments::parse_recorded(&earlier.arguments).unwrap_or_default();
+    if language == Language::Snakemake || given.targets != arguments.targets {
         return Ok((compiled, Some(earlier.id)));
     }
     // A config file that held a secret was read where it was, and is gone with its run.

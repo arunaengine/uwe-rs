@@ -622,10 +622,13 @@ fn loop_items(
     items(&node, sequence.as_ref(), assume_inputs, &mut warn)
 }
 
-/// A bound of a sequence as Argo reads it: a text, or a number as its JSON text.
+/// A value as Argo puts it into a text: a text as it is, anything else as the JSON of Go.
 fn tag_text(value: &Json) -> String {
     match value {
         Json::String(text) => text.clone(),
+        Json::Number(number) if number.is_f64() => {
+            argo_parser::model::json_float(number.as_f64().unwrap_or_default())
+        }
         other => other.to_string(),
     }
 }

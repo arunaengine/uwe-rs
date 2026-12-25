@@ -364,8 +364,9 @@ async fn pull(
     let parsed = crate::registry::Reference::parse(reference);
     // Podman may be set up to take a short name from another registry than Docker Hub, which
     // must not get the login of Docker Hub.
-    let host = parsed.name.split('/').next().unwrap_or_default();
-    let short = parsed.registry == "registry-1.docker.io" && !host.ends_with("docker.io");
+    let host = parsed.name.split_once('/').map(|(host, _)| host);
+    let hosts = ["docker.io", "index.docker.io", "registry-1.docker.io"];
+    let short = parsed.registry == hosts[2] && !host.is_some_and(|host| hosts.contains(&host));
     let (found, lookup_error) = match crate::credentials::lookup(&parsed.registry) {
         Ok(found) if short && found.credential.is_some() && engine.kind == EngineKind::Podman => {
             let problem = "uwe sends the login of Docker Hub only for a name with `docker.io/`";
@@ -720,6 +721,7 @@ mod tests {
             ("{}", "team/tool:1", true),
             (podman, "docker.io/team/tool:1", true),
             (podman, "team/tool:1", false),
+            (podman, "tool.docker.io:1", false),
         ] {
             let folder = tempfile::tempdir().unwrap();
             let socket = folder.path().join("engine.sock");

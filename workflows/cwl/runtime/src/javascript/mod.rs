@@ -6,14 +6,17 @@
 mod budget;
 pub(crate) mod helper;
 mod image;
+pub(crate) mod local;
 mod thread;
 
 use std::future::Future;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use boa_engine::{Context, JsError, JsValue, Script, Source};
+use boa_engine::module::IdleModuleLoader;
+use boa_engine::{Context, JsError, JsResult, JsValue, Script, Source};
 
 use crate::javascript::helper::Failure;
 use crate::value::Value;
@@ -69,7 +72,7 @@ pub(crate) fn evaluate_literals(
         "var $uwe = (function(){{{body}\n}})();\n\
          $uwe === undefined ? {UNDEFINED:?} : JSON.stringify($uwe)"
     ));
-    let mut context = Context::default();
+    let mut context = context().map_err(|error| Failure::Boundary(error.to_string()))?;
     context
         .runtime_limits_mut()
         .set_loop_iteration_limit(LOOP_LIMIT);
@@ -86,6 +89,12 @@ pub(crate) fn evaluate_literals(
         .map_err(Failure::Boundary)?;
     Value::parse(&text)
         .map_err(|error| Failure::Language(format!("the result is not JSON: {error}")))
+}
+
+/// A context whose `import()` finds no module, as the default one loads them from files.
+fn context() -> JsResult<Context> {
+    let builder = Context::builder().module_loader(Rc::new(IdleModuleLoader));
+    builder.build()
 }
 
 /// Limits VM work and checks elapsed time between slices. Parsing, compilation and

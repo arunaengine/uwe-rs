@@ -24,5 +24,6 @@ pub mod value;
 pub use driver::{CwlDriver, driver, driver_with, driver_with_options, process_name};
 pub use expression::{Evaluator, Variables};
 pub use javascript::helper::{JavaScriptSettings, javascript_worker_main};
+pub use javascript::local::{WORKER_ARGUMENT, local_worker_main};
 pub use tool::Options;
 pub use value::{Map, Value};

@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-const MEMORY_LIMIT: u64 = 256 << 20;
+pub(crate) const MEMORY_LIMIT: u64 = 256 << 20;
 
 fn marker_allowed(marker: Option<&str>, container: bool) -> Result<(), String> {
     if marker != Some("1") || !container {

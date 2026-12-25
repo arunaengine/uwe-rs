@@ -206,6 +206,9 @@ pub struct Arguments {
     /// The static Linux binary of the CWL JavaScript helper, from
     /// `run::Settings.javascript_binary`.
     pub javascript_binary: Option<PathBuf>,
+    /// The program that runs CWL JavaScript without a container, from
+    /// `run::Settings.javascript_worker`.
+    pub javascript_worker: Option<PathBuf>,
     /// The backend of an embedding host that runs the tasks, from `run::Settings.host_executor`.
     pub host_executor: Option<crate::run::HostExecutor>,
     /// The run store of an embedding host, from `run::Settings.run_store`.

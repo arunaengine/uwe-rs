@@ -120,6 +120,10 @@ pub struct Settings {
     /// The static Linux binary of uwe that the image of the CWL JavaScript helper is made
     /// from, before `UWE_CWL_JS_BINARY` and the running binary, as a host is no uwe binary.
     pub javascript_binary: Option<PathBuf>,
+    /// The absolute path of a program that calls [`local_worker_main`](super::local_worker_main)
+    /// when its only argument is [`WORKER_ARGUMENT`](super::WORKER_ARGUMENT). On Linux it then
+    /// runs CWL JavaScript in a limited process of its own, which needs no container engine.
+    pub javascript_worker: Option<PathBuf>,
     /// Images as the workflow names them, like `debian:12`, pinned to a digest, like
     /// `debian@sha256:...`. Tasks run at these digests; the run resolves other images itself.
     pub pinned_images: HashMap<String, String>,
@@ -180,6 +184,7 @@ impl Default for Settings {
             print_sink: None,
             secrets: SecretValues::default(),
             javascript_binary: None,
+            javascript_worker: None,
             pinned_images: HashMap::new(),
             cli: None,
         }
@@ -292,6 +297,7 @@ impl Settings {
         arguments.secrets = self.secrets;
         arguments.print_sink = self.print_sink;
         arguments.javascript_binary = self.javascript_binary.or(arguments.javascript_binary);
+        arguments.javascript_worker = self.javascript_worker;
         arguments.embedded = !cli;
         let mut file = if !cli && (self.inputs.is_some() || !self.params.is_empty()) {
             let mut values = self.inputs.unwrap_or_else(|| Value::Object(Map::new()));

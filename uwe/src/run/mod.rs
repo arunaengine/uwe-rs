@@ -12,6 +12,7 @@ pub(crate) mod support;
 pub use backend::HostExecutor;
 pub use config_file::SecretValues;
 pub use context::{HostRuns, HostStorage, RunContext};
+pub use cwl_runtime::{WORKER_ARGUMENT, local_worker_main};
 pub use events::{Event, Listener, LogStream, PrintSink, TaskEvent, TaskState};
 pub use executor::orphans;
 pub use settings::Settings;

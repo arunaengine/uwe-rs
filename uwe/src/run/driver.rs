@@ -310,6 +310,7 @@ fn cwl_options(
                 cwl_runtime::JavaScriptSettings::from_binary(engine, cancel.clone());
             javascript.journals = Some(setup.journal_folder());
             javascript.binary = arguments.javascript_binary.clone();
+            javascript.worker = arguments.javascript_worker.clone();
             javascript
         },
         local_engine: (arguments.executor.as_deref().unwrap_or("local") == "local")

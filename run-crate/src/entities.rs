@@ -85,6 +85,7 @@ pub(crate) fn language(language: &str) -> Value {
         "cwl" => ("Common Workflow Language", "https://www.commonwl.org/"),
         "wdl" => ("Workflow Description Language", "https://openwdl.org/"),
         "wir" => ("wir", WIR),
+        "galaxy" => ("Galaxy", "https://galaxyproject.org/"),
         _ => ("Argo Workflows", "https://argoproj.github.io/workflows/"),
     };
     json!({
@@ -107,5 +108,17 @@ mod tests {
         assert_eq!(entity["@id"], WIR);
         assert_eq!(entity["url"]["@id"], WIR);
         assert_eq!(language("argo")["name"], "Argo Workflows");
+    }
+
+    #[test]
+    fn labels_galaxy_runs() {
+        let entity = language("galaxy");
+        assert_eq!(entity["name"], "Galaxy");
+        assert_eq!(
+            entity["@id"],
+            "https://w3id.org/workflowhub/workflow-ro-crate#galaxy"
+        );
+        assert_eq!(entity["url"]["@id"], "https://galaxyproject.org/");
+        assert_eq!(entity["identifier"]["@id"], "https://galaxyproject.org/");
     }
 }

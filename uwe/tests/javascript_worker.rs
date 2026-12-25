@@ -208,9 +208,21 @@ async fn jobs_share_worker() {
                  inputs: {sizes: {type: 'int[]', default: [1, 2, 3, 4]}}\noutputs: []\n\
                  steps:\n  each:\n    run: main.cwl\n    scatter: size\n    \
                  in: {size: sizes}\n    out: []\n";
+    let block = |name: &str| {
+        json!({"path": name, "kind": {"native": {"source": "rules", "language": "snakemake"}},
+            "inputs": [], "outputs": []})
+    };
+    let blocks = json!({"wir_version": "0.1", "entry": "main",
+        "sources": [{"id": "rules", "language": "snakemake", "location": "Snakefile"}],
+        "graphs": [{"name": "main", "inputs": [], "outputs": [], "edges": [],
+            "ops": [block("one"), block("two")]}]});
     let rules = "rule all:\n    input: [f'{n}.txt' for n in range(4)]\nrule each:\n    \
-                 output: '{n}.txt'\n    params: size=1\n    cwl: 'main.cwl'\n";
-    for (name, text) in [("steps.cwl", steps), ("Snakefile", rules)] {
+                 output: touch('{n}.txt')\n    params: size=1\n    cwl: 'main.cwl'\n";
+    for (name, text, jobs) in [
+        ("steps.cwl", steps, 4),
+        ("Snakefile", rules, 4),
+        ("blocks.wir.json", &blocks.to_string(), 8),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let mut request = request(root.path(), tool);
         let program = worker(root.path());
@@ -219,6 +231,7 @@ async fn jobs_share_worker() {
             scratch: root.path().join("tasks"),
             counts: Mutex::default(),
         });
+        std::fs::write(root.path().join("Snakefile"), rules).unwrap();
         std::fs::write(root.path().join(name), text).unwrap();
         request.policy = uwe::application::Policy::Relaxed;
         request.settings.target = root.path().join(name);
@@ -227,7 +240,8 @@ async fn jobs_share_worker() {
         request.settings.host_executor = Some(uwe::run::HostExecutor::new(backend.clone()));
         let run = request.run().await.unwrap();
         let counts = backend.counts.lock().unwrap().clone();
-        assert_eq!(counts, [1; 4], "{name}: {:?}", run.execution.error);
+        assert!(run.execution.error.is_none(), "{:?}", run.execution.error);
+        assert_eq!(counts, vec![1; jobs], "{name}");
         assert_eq!(processes(&program), Vec::<PathBuf>::new());
     }
 }
@@ -250,6 +264,25 @@ async fn cancel_ends_worker() {
     let error = format!("{:?}", run.execution.error);
     assert!(error.to_lowercase().contains("cancelled"), "{error}");
     assert_eq!(processes(&program), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn runs_share_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let program = worker(root.path());
+    let mut first = evaluator(&program, Duration::from_secs(20));
+    let cancel = executor::CancellationToken::new();
+    first.settings.bind_cancel(cancel.clone());
+    assert_eq!(evaluate(&first, "return 1;"), Ok(Value::Integer(1)));
+    let (mut part, mut other) = (first.clone(), first.clone());
+    part.settings.bind_cancel(cancel);
+    assert_eq!(evaluate(&part, "return 1;"), Ok(Value::Integer(1)));
+    assert_eq!(processes(&program).len(), 1);
+    other
+        .settings
+        .bind_cancel(executor::CancellationToken::new());
+    assert_eq!(evaluate(&other, "return 1;"), Ok(Value::Integer(1)));
+    assert_eq!(processes(&program).len(), 2);
 }
 
 #[test]

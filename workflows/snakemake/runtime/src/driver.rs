@@ -145,7 +145,7 @@ pub struct Session {
     cwl_ended: Option<Outcome>,
     cwl_jobs: HashMap<usize, crate::cwl::Job>,
     cwl_javascript: Option<(cwl_runtime::JavaScriptSettings, executor::CancellationToken)>,
-    cwl_worker: Option<PathBuf>,
+    cwl_worker: Option<cwl_runtime::JavaScriptSettings>,
     storage: Storage,
     /// Temporary files whose removal waits until no checkpoint is pending, with their jobs.
     deferred: Vec<(String, usize)>,
@@ -1314,10 +1314,10 @@ impl Session {
         cancel: executor::CancellationToken,
     ) {
         self.embedded.python_image = settings.image.clone();
-        let mut javascript =
-            cwl_runtime::JavaScriptSettings::new(settings.engine.clone(), cancel.clone());
+        let mut javascript = self.cwl_worker.clone().unwrap_or_else(|| {
+            cwl_runtime::JavaScriptSettings::new(settings.engine.clone(), cancel.clone())
+        });
         javascript.journals = settings.journals.clone();
-        javascript.worker = self.cwl_worker.clone();
         self.cwl_javascript = Some((javascript, cancel.clone()));
         let mut folders = vec![self.workdir.clone()];
         if let Some(folder) = self.snakefile.parent() {
@@ -3214,9 +3214,9 @@ pub struct Settings {
     /// from a private server; the built-in ones without it.
     pub storage: Storage,
     pub cancel: executor::CancellationToken,
-    /// The program that runs the JavaScript of `cwl:` jobs on this machine; `None` uses the
-    /// helper container.
-    pub javascript_worker: Option<PathBuf>,
+    /// The local worker for the JavaScript of `cwl:` jobs, which all blocks of a run share;
+    /// `None` uses the helper container.
+    pub javascript_worker: Option<cwl_runtime::JavaScriptSettings>,
     /// The Git client for Snakefiles of `gitfile(...)` in repositories on the web.
     pub git: Option<crate::gitfile::GitClient>,
     /// The environment that the workflow reads, like `os.environ` and the variables of

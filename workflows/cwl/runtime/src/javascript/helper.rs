@@ -282,13 +282,13 @@ pub(crate) fn check_frame(text: &str, depth_limit: usize) -> Result<(), String> 
 }
 
 impl JavaScriptSettings {
-    /// Makes these the settings of a part of a run, which ends with `cancel`. Parts share the
-    /// local worker of the run, since each takes memory and processes of this machine.
+    /// Makes these the settings of a part of the run that ends with `cancel`. Its parts share
+    /// one local worker, since each takes memory and processes of this machine.
     pub fn bind_cancel(&mut self, cancel: CancellationToken) {
-        self.cancel = cancel;
-        if self.worker.is_none() {
+        if self.worker.is_none() || self.cancel != cancel {
             self.helper = Arc::default();
         }
+        self.cancel = cancel;
     }
 
     pub fn new(engine: String, cancel: CancellationToken) -> Self {

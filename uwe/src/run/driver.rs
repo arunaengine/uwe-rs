@@ -404,7 +404,8 @@ pub(crate) fn snakemake(
         }),
         storage: setup.storage.clone(),
         cancel: cancel.clone(),
-        javascript_worker: arguments.javascript_worker.clone(),
+        javascript_worker: (arguments.javascript_worker.is_some())
+            .then(|| cwl_options(arguments, setup, cancel).javascript),
         git: Some(snakemake_git(setup)),
         environment: Some(arguments.secrets.environment()),
         roots: isolation.clone().map(|isolation| {

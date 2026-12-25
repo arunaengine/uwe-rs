@@ -85,11 +85,12 @@ const HANGING_SBATCH: &str = "#!/bin/bash\nexec sleep 30\n";
 /// refuses the option, as SLURM before 21.08 does.
 const SQUEUE: &str = r#"#!/bin/bash
 state="$(dirname "$0")/state"
-json=
+json= all=
 for argument in "$@"; do
     case $argument in
         --jobs=*) jobs=${argument#--jobs=} ;;
         --name=*) name=${argument#--name=} ;;
+        --all) all=yes ;;
         --format=%N) echo node-3; exit 0 ;;
         '--format=%i|%o') commands=yes ;;
         '--format=%i|%T|%j|%V|%o') identified=yes ;;
@@ -108,7 +109,8 @@ if [ -n "$identified" ] && [ -e "$(dirname "$0")/identity-fails" ]; then
 fi
 [ ! -e "$(dirname "$0")/slow" ] || sleep 6
 echo "${json:-text}" >> "$state/squeue"
-if [ -n "$name" ]; then
+# A search by name leaves out the jobs of hidden partitions, unlike one by the id.
+if [ -n "$name" ] && [ -n "$all" ]; then
     for file in "$state"/*.name; do
         [ "$(cat "$file" 2>/dev/null)" = "$name" ] && jobs="$jobs,$(basename "$file" .name)"
     done
@@ -1465,27 +1467,81 @@ esac
             },
             &cancel,
         );
+        let journal = backend.scratch.join("daemon/remote.json");
         let stop = async {
-            until(|| bin.join("state/ready").exists()).await;
+            until(|| bin.join("state/ready").exists() && submitted(&journal)).await;
             cancel.cancel();
         };
         let (result, ()) = tokio::join!(run, stop);
-        let journal = backend.scratch.join("daemon/remote.json");
         if refuses {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("container removal")
-            );
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("container removal"), "{error:?}");
             assert!(journal.exists());
             assert!(daemon.0.exists());
         } else {
-            assert!(matches!(result, Err(ExecutorError::Cancelled)));
+            assert!(
+                matches!(result, Err(ExecutorError::Cancelled)),
+                "{result:?}"
+            );
             assert!(!journal.exists());
             assert!(!daemon.0.exists());
         }
     }
+}
+
+#[tokio::test]
+async fn cancels_during_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = cluster(root.path(), APPTAINER);
+    let squeue = bin.join("squeue");
+    std::fs::rename(&squeue, bin.join("squeue-real")).unwrap();
+    let hook = r#"#!/bin/bash
+state="$(dirname "$0")/state"
+if [[ "$*" == *'--format=%i|%T|%j|%V|%o'* ]] && [ ! -e "$state/identifying" ]; then
+    mkdir -p "$state"
+    touch "$state/identifying"
+    exec sleep 30
+fi
+exec "$(dirname "$0")/squeue-real" "$@"
+"#;
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            hook,
+        ])
+        .arg(&squeue)
+        .status();
+    assert!(status.unwrap().success());
+    let backend = backend(
+        root.path(),
+        &bin,
+        Container::Apptainer(text(&bin.join("apptainer"))),
+    );
+    let mut spec = spec("sleep 30");
+    spec.image.as_mut().unwrap().reference = "/images/tool.sif".into();
+    let (staging, placement, cancel) = (Staging::default(), placement(), CancellationToken::new());
+    let job = Job {
+        name: "cancel-identity",
+        spec: &spec,
+        staging: &staging,
+        placement: &placement,
+    };
+    let stop = async {
+        until(|| bin.join("state/identifying").exists()).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(backend.run(job, &cancel), stop);
+    assert!(
+        matches!(result, Err(ExecutorError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(!backend.scratch.join("cancel-identity/remote.json").exists());
+    let calls = std::fs::read_to_string(bin.join("state/scancel.calls")).unwrap();
+    assert!(calls.contains("--name=uwe-cancel-identity"), "{calls}");
+    let exit = std::fs::read_to_string(bin.join("state/101.exit")).unwrap();
+    assert_ne!(exit.trim(), "0");
 }
 
 #[tokio::test]

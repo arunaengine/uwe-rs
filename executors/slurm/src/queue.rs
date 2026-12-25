@@ -18,10 +18,32 @@ pub const QUERY_GRACE: Duration = Duration::from_secs(60);
 /// The longest pause between two asks of a queue whose answers failed.
 const MOST_BACKOFF: Duration = Duration::from_secs(600);
 
+/// Settings of the user that hide jobs from `squeue` and `scancel`, or make `scancel` ask.
+const FILTERS: [&str; 15] = [
+    "SQUEUE_ACCOUNT",
+    "SQUEUE_LICENSES",
+    "SQUEUE_NAMES",
+    "SQUEUE_PARTITION",
+    "SQUEUE_QOS",
+    "SQUEUE_STATES",
+    "SQUEUE_USERS",
+    "SCANCEL_ACCOUNT",
+    "SCANCEL_INTERACTIVE",
+    "SCANCEL_NAME",
+    "SCANCEL_PARTITION",
+    "SCANCEL_QOS",
+    "SCANCEL_STATE",
+    "SCANCEL_USER",
+    "SCANCEL_WCKEY",
+];
+
 pub(crate) async fn output(
     command: &mut Command,
     grace: Duration,
 ) -> std::io::Result<std::process::Output> {
+    for name in FILTERS {
+        command.env_remove(name);
+    }
     tokio::time::timeout(grace, command.kill_on_drop(true).output())
         .await
         .map_err(|_| {
@@ -228,7 +250,7 @@ pub(crate) async fn named(
 ) -> Option<Vec<String>> {
     let mut command = Command::new(squeue);
     command
-        .args(["--noheader", "--states=all", "--format=%i|%o"])
+        .args(["--noheader", "--all", "--states=all", "--format=%i|%o"])
         .arg(format!("--name={name}"))
         .arg(format!("--user={user}"));
     if let Some(cluster) = cluster {
@@ -660,6 +682,23 @@ mod tests {
             .arg(path)
             .status();
         assert!(status.unwrap().success());
+    }
+
+    /// A filter of the user hides no job from uwe; a setting that shows more jobs stays.
+    #[tokio::test]
+    async fn drops_user_filters() {
+        let folder = tempfile::tempdir().unwrap();
+        let tool = folder.path().join("squeue");
+        write_tool(
+            &tool,
+            "#!/bin/sh\necho \"$SQUEUE_PARTITION|$SCANCEL_STATE|$SQUEUE_ALL\"",
+        );
+        let mut command = Command::new(&tool);
+        for name in ["SQUEUE_PARTITION", "SCANCEL_STATE", "SQUEUE_ALL"] {
+            command.env(name, "set");
+        }
+        let answer = output(&mut command, QUERY_GRACE).await.unwrap();
+        assert_eq!(answer.stdout, b"||set\n");
     }
 
     #[tokio::test]

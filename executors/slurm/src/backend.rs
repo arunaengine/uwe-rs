@@ -1212,8 +1212,9 @@ impl SlurmBackend {
         journal_at(root, &journal).map_err(|error| unresolved(root, error))?;
         let squeue = self.command("squeue");
         let (_, identity) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => (Look::Unknown, None),
             value = crate::queue::identified(&squeue, id, journal["cluster"].as_str(), self.query_grace) => value,
-            () = cancel.cancelled() => return Err(unresolved(root, "cancelled before scheduler identity was recorded")),
         };
         if let Some(identity) = identity {
             if identity["script"] != journal["script"] {

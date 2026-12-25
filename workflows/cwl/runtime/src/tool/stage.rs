@@ -27,6 +27,8 @@ pub(super) struct Stager {
     pub(super) writable: HashSet<String>,
     /// The writable entries that `InplaceUpdateRequirement` updates in place.
     pub(super) in_place: Vec<InPlace>,
+    /// Why two different files cannot be staged at one path.
+    pub(super) clash: Option<String>,
 }
 
 /// A writable entry that the tool updates in place: its path in the output directory, where
@@ -218,6 +220,7 @@ impl Stager {
             .iter_mut()
             .find(|existing| existing.path == input.path)
         {
+            self.clash = self.clash.take().or_else(|| existing.clash(&input));
             *existing = input;
         } else {
             self.inputs.push(input);

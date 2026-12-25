@@ -226,6 +226,20 @@ pub struct Input {
     pub executable: bool,
 }
 
+impl Input {
+    /// Why this input and `other` cannot share their path: each comes from another place, so one
+    /// would be lost. Literal content may take the place of a file.
+    pub fn clash(&self, other: &Input) -> Option<String> {
+        let (first, second) = (&self.source, &other.source);
+        (!first.is_empty() && !second.is_empty() && first != second).then(|| {
+            // The query of an address may hold a signature.
+            let [first, second] = [first, second].map(|source| crate::files::address_path(source));
+            let path = &self.path;
+            format!("two different files, {first} and {second}, would both be staged as {path}")
+        })
+    }
+}
+
 /// Whether and how a task may change an input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

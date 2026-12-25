@@ -98,6 +98,9 @@ pub fn build(
         let path = name(&staged.path, bound);
         staging.place(&value, path.as_deref(), staged.writable, workdir);
     }
+    if let Some(clash) = staging.clash.take() {
+        return Err(clash);
+    }
     // Each word, and whether a shell command takes it as it is.
     let mut words: Vec<(String, bool)> = Vec::new();
     for (index, argument) in spec.command.iter().enumerate() {
@@ -991,6 +994,8 @@ struct Staging {
     folders: usize,
     /// The folders of the files of a WDL task, by where the files come from.
     places: Option<Places>,
+    /// Why two different files cannot be staged at one path.
+    clash: Option<String>,
 }
 
 impl Staging {
@@ -1163,6 +1168,9 @@ impl Staging {
     /// Adds a task input in place of one at the same destination, as the later entry of the
     /// working folder wins in uwe's CWL driver.
     fn add(&mut self, input: Input) {
+        let known = self.inputs.iter().find(|known| known.path == input.path);
+        let clash = known.and_then(|known| known.clash(&input));
+        self.clash = self.clash.take().or(clash);
         self.inputs.retain(|known| known.path != input.path);
         self.inputs.push(input);
     }
@@ -3088,6 +3096,45 @@ mod tests {
             json!({"class": "Directory", "location": "/out/outdir", "basename": "outdir"});
         attach(&mut folder, &union_type, &outcome, &defs).unwrap();
         assert!(folder.get("secondary_files").is_none(), "{folder}");
+    }
+
+    /// One of two files of one name would be lost in the working folder.
+    #[test]
+    fn refuses_listing_clash() {
+        let op: Op = serde_json::from_value(json!({
+            "path": "cat",
+            "kind": {"task": {
+                "image": "debian:stable-slim",
+                "workdir": "/data",
+                "command": ["cat"],
+                "files": [{"value": {"input": "all"}}],
+                "captures": []
+            }},
+            "inputs": [{"name": "all", "type": {"array": {"items": {"file": {}}}}}],
+            "outputs": []
+        }))
+        .unwrap();
+        let wir::Kind::Task(spec) = &op.kind else {
+            panic!("a task op");
+        };
+        let built = |second: &str| {
+            let file = |path: &str| json!({"class": "File", "location": path});
+            let all = json!([file("/a/x.txt"), file(second)]);
+            let bound = Map::from_iter([("all".into(), all)]);
+            let settings = (&JavaScriptSettings::default(), true);
+            build(
+                TaskId(1),
+                ("cat", "cat"),
+                (&op, spec, &[]),
+                (&bound, &HashSet::new()),
+                settings,
+                None,
+            )
+            .map(|task| task.inputs.len())
+        };
+        assert_eq!(built("/a/x.txt"), Ok(1));
+        let error = built("/b/x.txt").expect_err("one file would be lost");
+        assert!(error.contains("both be staged as x.txt"), "{error}");
     }
 
     /// Only a folder that every executor picks itself is mounted by all of them. Arguments

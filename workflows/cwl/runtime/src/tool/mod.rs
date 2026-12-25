@@ -216,6 +216,9 @@ pub fn task(
     if tool.is_some() {
         initial_workdir(process, scope, &evaluator, &inputs, &runtime, &mut stager)?;
     }
+    if let Some(clash) = stager.clash.take() {
+        return Err(clash);
+    }
     adjust(&mut inputs, &stager.paths);
     let runtime_value = Value::Map(runtime.clone());
     let null = Value::Null;

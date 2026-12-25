@@ -126,10 +126,9 @@ impl Backend for NomadBackend {
         self.admit(job, &spec)?;
         executor::batch::admit("Nomad", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
-        if spec.arguments.is_empty() {
-            // Nomad runs the entrypoint of the image around the command of the job.
+        if !spec.replaces_entrypoint || spec.arguments.is_empty() {
             let config = self.configs.get(&image.reference).await?;
-            spec.arguments = config.cmd.clone();
+            spec.arguments = config.command(&job.spec.arguments);
         }
         if spec.arguments.is_empty() {
             return Err(ExecutorError::NoCommand(image.reference.clone()));

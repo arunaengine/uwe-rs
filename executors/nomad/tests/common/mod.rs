@@ -247,7 +247,15 @@ fn run(job: &Mutex<Job>, body: &Value) {
         std::fs::write(target, bytes).expect("writes the artifact");
     }
     let config = &task["Config"];
-    let mut words = vec![config["command"].as_str().unwrap_or_default().to_owned()];
+    let mut words: Vec<String> = config["entrypoint"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|word| word.as_str().map(str::to_owned))
+        .collect();
+    if let Some(command) = config["command"].as_str() {
+        words.push(command.to_owned());
+    }
     let args = config["args"].as_array().into_iter().flatten();
     words.extend(args.filter_map(|word| word.as_str().map(str::to_owned)));
     let start = (config["work_dir"].as_str()).map_or(folder.clone(), PathBuf::from);

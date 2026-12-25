@@ -29,7 +29,7 @@ pub struct Shape<'a> {
     /// The name of the attempt, which goes into `Meta`.
     pub attempt: &'a str,
     pub image: &'a str,
-    /// The command of the container: its first word is the docker `command`, the others `args`.
+    /// The command of the container: its first word overrides `entrypoint`, the others `args`.
     pub command: Vec<String>,
     /// Where the container starts, and the user it runs as, like `1000:100`.
     pub work_dir: Option<String>,
@@ -190,7 +190,7 @@ pub fn body(shape: &Shape<'_>, settings: &Settings) -> Result<Value, String> {
 fn config(shape: &Shape<'_>, settings: &Settings, driver: &str) -> Value {
     let mut config = json!({"image": shape.image, "privileged": false});
     if let Some((first, rest)) = shape.command.split_first() {
-        config["command"] = json!(first);
+        config["entrypoint"] = json!([first]);
         config["args"] = json!(rest);
     }
     let start = if driver == "podman" {
@@ -312,8 +312,39 @@ mod tests {
         let config = &job["TaskGroups"][0]["Tasks"][0]["Config"];
         assert_eq!(config["network_mode"], "none");
         assert_eq!(
-            (config["command"].as_str(), config["privileged"].as_bool()),
-            (Some("sh"), Some(false))
+            (&config["entrypoint"], config["privileged"].as_bool()),
+            (&json!(["sh"]), Some(false))
         );
+    }
+
+    #[test]
+    fn overrides_image_entrypoint() {
+        let placement = Placement::default();
+        let shape = Shape {
+            id: "uwe-a",
+            attempt: "a",
+            image: "quay.io/biocontainers/samtools:1.21",
+            command: vec!["sh".into(), "/scratch/control/wrapper.sh".into()],
+            work_dir: None,
+            user: None,
+            mounts: Vec::new(),
+            artifact: None,
+            placement: &placement,
+        };
+        for driver in ["docker", "podman"] {
+            let settings = Settings {
+                driver: driver.into(),
+                ..Settings::default()
+            };
+            let job = body(&shape, &settings).expect("a body");
+            let config = &job["TaskGroups"][0]["Tasks"][0]["Config"];
+            assert_eq!(config["entrypoint"], json!(["sh"]), "{driver}");
+            assert_eq!(
+                config["args"],
+                json!(["/scratch/control/wrapper.sh"]),
+                "{driver}"
+            );
+            assert!(config.get("command").is_none(), "{driver}");
+        }
     }
 }

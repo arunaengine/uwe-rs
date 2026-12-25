@@ -699,3 +699,45 @@ fn resumes_given_values() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A resume writes its results where the user asks for them now, also from another folder.
+#[test]
+fn resumes_other_places() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path().canonicalize().expect("a path");
+    let script = "process SHOW {\n    output:\n    path 'out.txt'\n    script:\n    'echo shown > out.txt'\n}\n\nworkflow {\n    main:\n    SHOW()\n    publish:\n    shown = SHOW.out\n}\n\noutput {\n    shown { path '.' }\n}\n";
+    std::fs::write(root.join("main.nf"), script).expect("writes the pipeline");
+    let mut wrong = Vec::new();
+    for (launch, options, expected) in [
+        ("one", &["-output-dir", "first"][..], "one/first"),
+        ("one", &["-output-dir", "second"], "one/second"),
+        ("two", &["-output-dir", "second"], "two/second"),
+        ("one", &[], "one/results"),
+        ("two", &[], "two/results"),
+    ] {
+        std::fs::create_dir_all(root.join(launch)).expect("makes the folder");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "-resume"])
+            .arg(root.join("main.nf"))
+            .args(options)
+            .current_dir(root.join(launch))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&root.join("cache/uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0);
+        let document = std::fs::read_to_string(run.document.expect("a document")).expect("reads");
+        let document: Json = serde_json::from_str(&document).expect("holds JSON");
+        let ops = document["graphs"][0]["ops"].as_array().expect("ops");
+        let published = ops
+            .iter()
+            .find_map(|op| op["effects"][0]["publish"].as_str());
+        if published != root.join(expected).to_str() {
+            wrong.push(format!("{expected}: {published:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

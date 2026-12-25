@@ -414,6 +414,13 @@ fn resumed(
         let bytes = std::fs::read(path).unwrap_or_default();
         task_model::Digest::sha256(&bytes).to_string()
     });
+    // The document holds the whole path of the results, which start in the launch folder.
+    let place = |launch: &Path, folder: &Option<PathBuf>| match folder {
+        Some(folder) if crate::arguments::is_address(folder) => folder.clone(),
+        _ => launch.join(folder.as_deref().unwrap_or(Path::new("results"))),
+    };
+    let launch = PathBuf::from(earlier.launch.clone().unwrap_or_default());
+    let here = std::env::current_dir().unwrap_or_default();
     // The source `run` pins values that may hold the time; every other one is a file.
     let files = |document: &wir::Document| -> Vec<_> {
         let files = document.sources.iter().filter(|source| source.id != "run");
@@ -423,6 +430,7 @@ fn resumed(
         && given.profiles == arguments.profiles
         && earlier.parameters == arguments.params
         && named.eq(named_now)
+        && place(&launch, &given.output_dir) == place(&here, &arguments.output_dir)
         && files(&document) == files(new);
     if language != Language::Nextflow || !same {
         return Ok((compiled, Some(earlier.id)));

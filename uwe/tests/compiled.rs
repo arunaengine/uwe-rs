@@ -714,8 +714,14 @@ fn resumes_other_places() {
         ("two", &["-output-dir", "second"], "two/second"),
         ("one", &[], "one/results"),
         ("two", &[], "two/results"),
+        ("three", &[], "three/archive"),
+        ("three", &["-output-dir", "results"], "three/results"),
     ] {
         std::fs::create_dir_all(root.join(launch)).expect("makes the folder");
+        if launch == "three" {
+            let config = root.join("three/nextflow.config");
+            std::fs::write(config, "outputDir = 'archive'\n").expect("writes the config");
+        }
         let output = common::command()
             .args(["run", "-executor", "simulator", "-resume"])
             .arg(root.join("main.nf"))
@@ -740,4 +746,53 @@ fn resumes_other_places() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A resumed pipeline runs with the profile that its preset names now.
+#[test]
+fn resumes_changed_presets() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    let revision = "a".repeat(40);
+    let project = root
+        .join("cache/uwe/pipelines/github.com/team/pipeline")
+        .join(&revision);
+    std::fs::create_dir_all(&project).expect("makes the folder");
+    for (name, text) in [
+        (".uwe-revision", revision.as_str()),
+        (
+            "nextflow.config",
+            "params.which = 'plain'\nprofiles { lab { params.which = 'lab' } }\n",
+        ),
+        (
+            "main.nf",
+            "process SHOW {\n    script:\n    \"echo ${params.which}\"\n}\n\nworkflow {\n    SHOW()\n}\n",
+        ),
+    ] {
+        std::fs::write(project.join(name), text).expect("writes the pipeline");
+    }
+    for (profiles, expected) in [("profiles=['lab']\n", "echo lab"), ("", "echo plain")] {
+        let preset =
+            format!("[workflows.demo]\nsource='team/pipeline'\nrevision='{revision}'\n{profiles}");
+        std::fs::write(root.join("lab.toml"), preset).expect("writes the preset");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "-resume"])
+            .args(["-preset", "demo", "-uwe-config", "lab.toml"])
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&root.join("cache/uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0);
+        let row = database.tasks(&run.id).expect("lists the tasks").remove(0);
+        let task = database
+            .task(&run.id, row.id)
+            .expect("reads")
+            .expect("a task");
+        let script = task.description.script.unwrap_or_default();
+        assert!(script.contains(expected), "{expected}: {script}");
+    }
 }

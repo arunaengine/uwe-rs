@@ -414,23 +414,31 @@ fn resumed(
         let bytes = std::fs::read(path).unwrap_or_default();
         task_model::Digest::sha256(&bytes).to_string()
     });
-    // The document holds the whole path of the results, which start in the launch folder.
+    // The document holds the whole path of the results. A relative one, and the one of the
+    // config, start in the launch folder, and every embedded run has its own.
     let place = |launch: &Path, folder: &Option<PathBuf>| match folder {
-        Some(folder) if crate::arguments::is_address(folder) => folder.clone(),
-        _ => launch.join(folder.as_deref().unwrap_or(Path::new("results"))),
+        Some(folder) if crate::arguments::is_address(folder) => Some((true, folder.clone())),
+        Some(folder) if folder.is_absolute() => Some((true, folder.clone())),
+        _ if arguments.embedded => None,
+        Some(folder) => Some((true, launch.join(folder))),
+        None => Some((false, launch.to_owned())),
     };
     let launch = PathBuf::from(earlier.launch.clone().unwrap_or_default());
     let here = std::env::current_dir().unwrap_or_default();
+    let now = place(&here, &arguments.output_dir);
     // The source `run` pins values that may hold the time; every other one is a file.
     let files = |document: &wir::Document| -> Vec<_> {
         let files = document.sources.iter().filter(|source| source.id != "run");
         files.cloned().collect()
     };
-    let same = given.targets == arguments.targets
+    // What a preset gave the earlier run is not known.
+    let same = given.preset.is_none()
+        && given.targets == arguments.targets
         && given.profiles == arguments.profiles
         && earlier.parameters == arguments.params
         && named.eq(named_now)
-        && place(&launch, &given.output_dir) == place(&here, &arguments.output_dir)
+        && now.is_some()
+        && place(&launch, &given.output_dir) == now
         && files(&document) == files(new);
     if language != Language::Nextflow || !same {
         return Ok((compiled, Some(earlier.id)));

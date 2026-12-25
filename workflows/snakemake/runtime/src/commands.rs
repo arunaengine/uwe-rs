@@ -166,6 +166,7 @@ impl CommandRunner {
             replaces_entrypoint: false,
             reuse: workflow_graph::Reuse::Allowed,
             mounts: Vec::new(),
+            zero_fails: false,
         }
     }
 

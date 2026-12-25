@@ -599,6 +599,11 @@ pub fn task(
             .flat_map(|tool| &tool.success_codes)
             .filter_map(|code| i32::try_from(*code).ok().filter(|code| *code != 0))
             .collect(),
+        zero_fails: tool.as_ref().is_some_and(|tool| {
+            !tool.success_codes.contains(&0)
+                && (tool.temporary_fail_codes.contains(&0)
+                    || tool.permanent_fail_codes.contains(&0))
+        }),
         mounts: Vec::new(),
     };
     // Outputs at the path of an input file get its location back, as with cwltool's path

@@ -981,6 +981,7 @@ pub fn build(
             replaces_entrypoint: false,
             reuse: workflow_graph::Reuse::Allowed,
             mounts: Vec::new(),
+            zero_fails: false,
         },
         signature,
         usage,

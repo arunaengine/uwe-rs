@@ -231,6 +231,7 @@ fn made(task: &Task, paths: &[String], run: &str) -> String {
         name: String::new(),
         resources: Resources::default(),
         after: Vec::new(),
+        zero_fails: false,
         ..task.clone()
     };
     for input in &mut described.inputs {

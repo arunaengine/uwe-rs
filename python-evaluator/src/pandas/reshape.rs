@@ -262,7 +262,11 @@ fn repeated_rows(
             Value::tuple(
                 columns
                     .iter()
-                    .map(|column| data.data[*column][row].clone())
+                    .map(|column| match &data.data[*column][row] {
+                        // Missing values are alike here, also `None` and NaN.
+                        value if is_missing(value) => Value::None,
+                        value => value.clone(),
+                    })
                     .collect(),
             )
         })
@@ -535,9 +539,11 @@ mod tests {
                  two = pd.DataFrame({'a': [1, 1, 2], 'b': [None, None, 3.0]})\n\
                  print(two.drop_duplicates(keep='first').index.tolist(), two.drop_duplicates(keep=False).index.tolist())\n\
                  mixed = pd.DataFrame({'a': [1, 1], 'b': [None, float('nan')]})\n\
-                 print(mixed.drop_duplicates(keep='first').index.tolist())\n",
+                 print(mixed.drop_duplicates(keep='first').index.tolist())\n\
+                 held = pd.DataFrame({'k': [('S', None), ('S', float('nan'))]})\n\
+                 print(len(held.groupby('k', sort=False)))\n",
             )
             .expect("evaluates");
-        assert_eq!(*host.output.borrow(), "[0]\n[0, 1]\n[0, 2] [2]\n[0]\n");
+        assert_eq!(*host.output.borrow(), "[0]\n[0, 1]\n[0, 2] [2]\n[0]\n2\n");
     }
 }

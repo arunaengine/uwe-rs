@@ -1079,7 +1079,8 @@ fn load_config(
         tree::deep_merge(&values, &params(&bare, typed)?);
     }
     let project = std::path::absolute(project).unwrap_or_else(|_| project.to_owned());
-    let files = nextflow_config::files(&project, &launch_dir, &launch.configs);
+    let folder = launch.config_folder.as_deref().unwrap_or(&launch_dir);
+    let files = nextflow_config::files(&project, folder, &launch.configs);
     let options = nextflow_config::Options {
         profiles: (!launch.profiles.is_empty()).then(|| launch.profiles.clone()),
         params: values,

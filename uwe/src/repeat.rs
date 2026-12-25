@@ -202,6 +202,12 @@ fn restore(
         let copy = workflow.join(place.strip_prefix(&root).ok()?);
         copy.is_file().then_some(copy)
     };
+    repeated.config_folder = (run.launch.as_ref()).and_then(|launch| {
+        real(Path::new(launch))
+            .strip_prefix(&root)
+            .ok()
+            .map(|at| workflow.join(at))
+    });
     let configs = repeated.configs.iter();
     repeated.configs = configs
         .map(|path| restored(path).unwrap_or_else(|| moved(path)))
@@ -658,7 +664,7 @@ mod tests {
                 simulated: false,
                 store: Some(root.path().join("store").to_string_lossy().into_owned()),
                 program: None,
-                launch: None,
+                launch: Some(project.to_string_lossy().into_owned()),
                 workflow_folder: Some(sources.folder.to_string_lossy().into_owned()),
                 repeats: None,
             };
@@ -674,6 +680,8 @@ mod tests {
             let restored = root.path().join("restored");
             restore(&database, &run, Some(&store), &restored, &mut repeated)
                 .unwrap_or_else(|error| panic!("{}", error.message));
+            // The run started in the project, whose config is the restored one, too.
+            assert_eq!(repeated.config_folder, Some(restored.join("workflow")));
             let _scope = crate::run::support::CacheScope::new(false);
             crate::use_cache_folder(root.path().join("cache"));
             let mut setup = Setup::default();

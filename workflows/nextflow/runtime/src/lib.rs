@@ -458,7 +458,8 @@ pub fn export(
         .then(|| inputs::from_file(&schema, project).ok())
         .flatten();
     exported.launch = launch;
-    exported.reads = reads;
+    exported.reads = export::config_reads(&options.config);
+    exported.reads.extend(reads);
     exported.scripts = scripts(module, project);
     exported.plugin_end = nextflow_plugins::finishes(&options.config);
     for on_error in [false, true] {

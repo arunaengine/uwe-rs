@@ -655,3 +655,89 @@ fn resumes_edited_pipelines() {
     let other = run(&second, &["-resume", "--word", "b"]);
     assert_eq!(other, [step("ONE", true), step("TWO", false)]);
 }
+
+/// A resume runs what the user gives now, by its content: the values of a params file, the
+/// profiles, and a config with the file it includes. A value of the time changes nothing.
+#[test]
+fn resumes_given_values() {
+    let which = |value: &str| format!("params.which = '{value}'\n");
+    let values = |value: &str| format!("{{\"which\": \"{value}\"}}");
+    let config = "params.stamp = new Date().getTime()\nincludeConfig 'more.config'\nprofiles {\n    one { params.which = 'one' }\n    two { params.which = 'two' }\n}\n";
+    let script = "process SHOW {\n    input:\n    val which\n    val stamp\n    output:\n    stdout\n    script:\n    \"echo ${which} ${stamp}\"\n}\n\nworkflow {\n    SHOW(params.which, params.stamp)\n}\n";
+    // A build that deletes a file keeps the pipeline one native op.
+    let native = script.replace("    SHOW(p", "    file('old.txt').delete()\n    SHOW(p");
+    let mut wrong = Vec::new();
+    for (kind, script) in [("compiled", script), ("native", &native)] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        let write = |name: &str, text: &str| {
+            std::fs::write(root.join(name), text).expect("writes a file");
+        };
+        write("main.nf", script);
+        write("nextflow.config", config);
+        write("more.config", &which("more"));
+        let given = |file: &'static str| ["-params-file", file];
+        for (name, text, options, expected, reused) in [
+            ("a.json", values("a"), &given("a.json")[..], "a", false),
+            ("b.json", values("a"), &given("b.json"), "a", true),
+            ("b.json", values("b"), &given("b.json"), "b", false),
+            ("b.json", values("b"), &["-profile", "one"], "one", false),
+            ("b.json", values("b"), &["-profile", "one"], "one", true),
+            ("b.json", values("b"), &["-profile", "two"], "two", false),
+            ("more.config", which("more"), &[], "more", false),
+            ("more.config", which("less"), &[], "less", false),
+            ("more.config", which("less"), &[], "less", true),
+        ] {
+            write(name, &text);
+            let (words, taken) = last_task(root, &[&["main.nf", "-resume"], options].concat());
+            if !words.contains(&format!("echo {expected} ")) || taken != reused {
+                wrong.push(format!(
+                    "{kind}, {expected}, {options:?}: {words:?}, reused: {taken}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A resume writes its results where the user asks for them now, also from another folder.
+#[test]
+fn resumes_other_places() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path().canonicalize().expect("a path");
+    let script = "process SHOW {\n    output:\n    path 'out.txt'\n    script:\n    'echo shown > out.txt'\n}\n\nworkflow {\n    main:\n    SHOW()\n    publish:\n    shown = SHOW.out\n}\n\noutput {\n    shown { path '.' }\n}\n";
+    std::fs::write(root.join("main.nf"), script).expect("writes the pipeline");
+    let mut wrong = Vec::new();
+    for (launch, options, expected) in [
+        ("one", &["-output-dir", "first"][..], "one/first"),
+        ("one", &["-output-dir", "second"], "one/second"),
+        ("two", &["-output-dir", "second"], "two/second"),
+        ("one", &[], "one/results"),
+        ("two", &[], "two/results"),
+    ] {
+        std::fs::create_dir_all(root.join(launch)).expect("makes the folder");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "-resume"])
+            .arg(root.join("main.nf"))
+            .args(options)
+            .current_dir(root.join(launch))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&root.join("cache/uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0);
+        let document = std::fs::read_to_string(run.document.expect("a document")).expect("reads");
+        let document: Json = serde_json::from_str(&document).expect("holds JSON");
+        let ops = document["graphs"][0]["ops"].as_array().expect("ops");
+        let published = ops
+            .iter()
+            .find_map(|op| op["effects"][0]["publish"].as_str());
+        if published != root.join(expected).to_str() {
+            wrong.push(format!("{expected}: {published:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

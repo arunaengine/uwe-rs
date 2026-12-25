@@ -12,7 +12,6 @@ use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, OutputOptions};
 use nextflow_evaluator::lowered::{Expression, ExpressionKind, Input, Module, Process};
 use nextflow_evaluator::split::{Splitter, positive};
 use nextflow_evaluator::value::{ChannelId, ChannelOut, ListKind, PathValue, Value};
-use sha2::Digest;
 
 use crate::files::CollectFile;
 use crate::keyed::{Combine, Cross, GroupTuple, Join};
@@ -915,9 +914,7 @@ impl Builder<'_> {
     /// a file, or the metadata or listing of one, at `#metadata` or `#listing` after it.
     fn keep_digest(&mut self, location: String, bytes: &[u8]) {
         if !self.reads.iter().any(|(known, _)| *known == location) {
-            let digest = sha2::Sha256::digest(bytes);
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            self.reads.push((location, format!("sha256:{hex}")));
+            self.reads.push((location, crate::export::digest(bytes)));
         }
     }
 

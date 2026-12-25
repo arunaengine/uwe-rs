@@ -206,7 +206,15 @@ pub(super) async fn repeat(
     changes: LaunchRequest,
 ) -> Result<RunStarted, Refusal> {
     let request = match backend.registry.launched(run) {
-        Some(launched) => launched.request,
+        Some(launched) => {
+            let (store, id) = (backend.store()?, run.to_owned());
+            let found = tokio::task::spawn_blocking(move || store.run(&id)).await;
+            let found = found.map_err(|error| Refusal::failed(error.to_string()))?;
+            if let Some(run) = found.map_err(|error| Refusal::failed(error.to_string()))? {
+                same_commit(&run, Path::new(&run.workflow))?;
+            }
+            launched.request
+        }
         None => recorded(backend, run).await?,
     };
     let request = LaunchRequest {
@@ -281,7 +289,8 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "run {id} did not record its options; repeat it with `uwe repeat {id}`"
         )));
     }
-    let given = crate::changes::parsed_arguments(&run)
+    let given = crate::changes::repeatable(&run)
+        .and_then(|()| crate::changes::parsed_arguments(&run))
         .map_err(|failure| Refusal::failed(failure.message))?;
     if let Some(preset) = &given.preset {
         return Err(Refusal::failed(format!(
@@ -317,11 +326,7 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         )));
     }
     let local = Path::new(&target).exists();
-    if local && run.revision.is_some() && revision::revision(Path::new(&target)) != run.revision {
-        return Err(Refusal::failed(format!(
-            "the workflow of run {id} is at another Git commit now; repeat it with `uwe repeat {id}`"
-        )));
-    }
+    same_commit(&run, Path::new(&target))?;
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -351,6 +356,17 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         output_dir: output_dir.map(|folder| folder.to_string_lossy().into_owned()),
         ..LaunchRequest::default()
     })
+}
+
+/// Refuses a workflow on this machine that is at another Git commit than when `run` ran it.
+fn same_commit(run: &run_database::Run, target: &Path) -> Result<(), Refusal> {
+    let id = &run.id;
+    if target.exists() && run.revision.is_some() && revision::revision(target) != run.revision {
+        return Err(Refusal::failed(format!(
+            "the workflow of run {id} is at another Git commit now; repeat it with `uwe repeat {id}`"
+        )));
+    }
+    Ok(())
 }
 
 /// The first of the `parameters` that names a file from the folder `launch`, where a run started,
@@ -567,8 +583,8 @@ mod tests {
             ],
         ];
         // A line that does not read, one that names only the run it repeats, one whose
-        // parameters are in a file, and options that a request has no field for.
-        let refused: [&[&str]; 8] = [
+        // parameters are in a file, options that a request has no field for, and a replay.
+        let refused: [&[&str]; 9] = [
             &["run", "main.nf", "-no-network", "-gone"],
             &["repeat", "offline"],
             &["run", "main.nf", "-inputs", "params.json"],
@@ -577,10 +593,15 @@ mod tests {
             &["run", "main.nf", "-strict-provenance"],
             &["run", "-preset", "demo", "-inputs", "params.json"],
             &["run", "Snakefile", "one.txt", "two.txt"],
+            &["replay", "original", "4", "-executor", "local"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {
             record(&store, &format!("run-{index}"), words);
         }
+        let (run, task) = ("original", 4);
+        store
+            .apply("run-12", Change::Replays { run, task })
+            .unwrap();
         let backend = backend(root.path(), store);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

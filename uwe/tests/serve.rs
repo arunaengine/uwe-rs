@@ -492,12 +492,15 @@ fn repeats_git_workflows() {
     let repeat = format!("/api/runs/{run}/repeat");
     let (code, again) = studio.post(&repeat, json!({}));
     assert_eq!(code, 202, "{again}");
-    let status = studio.ended(again["run_id"].as_str().unwrap());
-    assert_eq!(status["state"], "COMPLETE");
+    // The page started this one, so the server still has its request.
+    let again = again["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(studio.ended(&again)["state"], "COMPLETE");
     std::fs::write(studio.path("typed/.git/HEAD"), "b".repeat(40)).unwrap();
-    let (code, refused) = studio.post(&repeat, json!({}));
-    assert_eq!(code, 422, "{refused}");
-    let refused = refused.to_string();
-    assert!(refused.contains(&format!("uwe repeat {run}")), "{refused}");
+    for run in [run, again] {
+        let (code, refused) = studio.post(&format!("/api/runs/{run}/repeat"), json!({}));
+        assert_eq!(code, 422, "{refused}");
+        let refused = refused.to_string();
+        assert!(refused.contains(&format!("uwe repeat {run}")), "{refused}");
+    }
     studio.stop();
 }

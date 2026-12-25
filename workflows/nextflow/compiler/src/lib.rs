@@ -155,9 +155,7 @@ pub fn compile_network(network: &Network, context: &Context) -> Result<Compilati
         sources.script(config);
     }
     sources.run(&network.params, &network.config);
-    for (location, digest) in &network.reads {
-        sources.data(location, digest);
-    }
+    pin(network, &mut sources);
     for script in &network.scripts {
         sources.script(script);
     }
@@ -204,6 +202,13 @@ pub fn compile_network(network: &Network, context: &Context) -> Result<Compilati
     }
 }
 
+/// Pins the files that made the network, which are sources only once.
+fn pin(network: &Network, sources: &mut Sources) {
+    for (location, digest) in &network.reads {
+        sources.data(location, digest);
+    }
+}
+
 /// The pipeline as one native op, which runs it with the native driver; the params of the
 /// run are inputs of the graph and of the op.
 fn native(
@@ -212,6 +217,7 @@ fn native(
     sources: &mut Sources,
     kept: Vec<Kept>,
 ) -> Result<Compilation, String> {
+    pin(network, sources);
     let emits = &network.emits;
     let schema = network.schema.as_ref();
     // A native op takes typed params only: a type with `dynamic` in it, like the optional

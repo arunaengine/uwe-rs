@@ -323,3 +323,40 @@ rule side:
         }
     }
 }
+
+/// Without the cache every task runs, also when the run continues an earlier one.
+#[test]
+fn resumes_without_cache() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    std::fs::write(
+        root.join("Snakefile"),
+        "rule a:\n    output: \"a.txt\"\n    shell: \"echo a > {output}\"\n",
+    )
+    .unwrap();
+    let run = |options: &[&str]| {
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "Snakefile"])
+            .args(options)
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&root.join("cache/uwe/runs.sqlite")).unwrap();
+        let run = database.runs(1).unwrap().remove(0).id;
+        let reused = (database.tasks(&run).unwrap().iter()).any(|task| task.reused.is_some());
+        (database.run(&run).unwrap().unwrap(), reused)
+    };
+    let (first, _) = run(&[]);
+    for (options, taken) in [
+        (&["-resume", &first.id][..], true),
+        (&["-resume", &first.id, "-no-cache"], false),
+        (&["-resume", &first.id, "-no-cache-steps", "a"], false),
+    ] {
+        let (resumed, reused) = run(options);
+        assert_eq!(reused, taken, "{options:?}");
+        assert_eq!(resumed.resumes.as_ref(), Some(&first.id), "{options:?}");
+    }
+}

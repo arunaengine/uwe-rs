@@ -3,10 +3,12 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use nextflow_config::Config;
 use nextflow_evaluator::secrets::holds_read;
 use nextflow_evaluator::split::Splitter;
 use nextflow_evaluator::value::{Closure, Value};
 use serde_json::{Value as Json, json};
+use sha2::Digest;
 
 use crate::adapter::Call;
 pub use nextflow_plugins::observer::Process;
@@ -35,8 +37,9 @@ pub struct Network {
     pub launch: String,
     /// The processes of the run as observers see them, with the processes that each feeds.
     pub processes: Vec<Process>,
-    /// The files that the build read, as Nextflow reads them while it builds the workflow, by
-    /// location with their `sha256:` digests; the compiler pins them as sources.
+    /// The files of the config with those they include, and the files that the build read, as
+    /// Nextflow reads them while it builds the workflow, by location with their `sha256:`
+    /// digests; the compiler pins them as sources.
     pub reads: Vec<(String, String)>,
     /// Every script that the run loads: the main script, the scripts it includes, and the
     /// Groovy classes of `lib/`, which the compiler pins as sources.
@@ -358,6 +361,21 @@ impl Callback {
             captures,
         })
     }
+}
+
+/// The digest of a file that the compiler pins, like `sha256:<hex>`.
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    let digest = sha2::Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// The files that a config came from, by location with their digests.
+pub(crate) fn config_reads(config: &Config) -> Vec<(String, String)> {
+    let files = config.files.iter();
+    files
+        .map(|(path, text)| (path.to_string_lossy().into_owned(), digest(text.as_bytes())))
+        .collect()
 }
 
 /// Whether a value holds a value of the environment: in a text or a key, at any depth.

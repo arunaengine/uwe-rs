@@ -100,6 +100,29 @@ async fn runs_compiled_snakefiles() {
     );
 }
 
+/// A resumed embedded Nextflow run takes the inputs that the host gives now.
+#[tokio::test]
+async fn resumes_new_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let script = "params.which = 'script'\n\nprocess SHOW {\n    input:\n    val which\n    output:\n    stdout\n    script:\n    \"echo ${which}\"\n}\n\nworkflow {\n    SHOW(params.which)\n}\n";
+    let target = root.path().join("main.nf");
+    std::fs::write(&target, script).unwrap();
+    for (which, reused) in [("a", false), ("b", false), ("b", true)] {
+        let mut request = request(root.path());
+        request.settings.target.clone_from(&target);
+        request.settings.inputs = Some(json!({"which": which}));
+        request.settings.cache = true;
+        request.settings.resume = Some(Resume::Last);
+        request.policy = uwe::application::Policy::Relaxed;
+        let run = request.run().await.unwrap();
+        assert!(run.execution.error.is_none(), "{:?}", run.execution.error);
+        let node = &run.execution.graph.nodes[0];
+        let script = node.task.script.clone().unwrap_or_default();
+        let found = (script.contains(&format!("echo {which}")), node.reused);
+        assert_eq!(found, (true, reused), "{which}: {script}");
+    }
+}
+
 /// A resumed embedded Snakemake run starts in the launch folder of the run it continues, so
 /// its tasks are those of that run, which it takes from there.
 #[tokio::test]

@@ -195,6 +195,42 @@ fn keeps_linked_files() {
     }
 }
 
+/// A task that misses an output saves none, as the next run would take them with the older
+/// files of the store.
+#[test]
+fn saves_complete_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("index.txt"), "old").unwrap();
+    let source = format!(
+        "process P {{\n storeDir '{}'\n output:\n path 'data.txt'\n path 'index.txt'\n script:\n 'true'\n}}\nworkflow {{ P() }}",
+        store.display()
+    );
+    let parsed = parse_script(&source);
+    let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+    let mut output = Output::default();
+    let (mut run, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+    let made = root.path().join("data.txt");
+    std::fs::write(&made, "new").unwrap();
+    let outcome = TaskOutcome {
+        id: requests[0].id,
+        files: vec![(
+            "data.txt".into(),
+            PathValue::parse(&made.to_string_lossy(), "/"),
+        )],
+        ..TaskOutcome::default()
+    };
+    let error = run.complete(outcome, &mut output).unwrap_err().to_string();
+    assert!(
+        error.contains("Missing output file(s) `index.txt`"),
+        "{error}"
+    );
+    let (_, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+    assert_eq!(requests.len(), 1, "the next run makes both files");
+    assert!(!store.join("data.txt").exists());
+}
+
 #[test]
 fn knows_stored_folders() {
     let root = tempfile::tempdir().unwrap();

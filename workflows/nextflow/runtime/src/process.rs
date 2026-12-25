@@ -870,6 +870,13 @@ impl Binding {
             simulated,
         };
         if !simulated && let Some(directory) = &flight.store {
+            // The next run takes what the store holds, so nothing goes there without the rest.
+            for output in outputs {
+                if let Err(error) = Self::output_value(output, outcome, task, &mut 0, &mut bound) {
+                    return Ok(Collected::Missing(error));
+                }
+            }
+            bound.files.clear();
             let mut kept = Vec::new();
             for part in outputs.iter().flat_map(|output| &output.parts) {
                 if let RenderedPart::Path { patterns, options } = part {

@@ -188,9 +188,10 @@ fn side_by_side(frames: &[FrameData]) -> Result<FrameData, Error> {
                     .iter()
                     .map(|row| {
                         index
-                            .find(row)
-                            .first()
-                            .map_or_else(nan, |found| frame.data[position][*found].clone())
+                            .values
+                            .iter()
+                            .position(|known| same_label(known, row))
+                            .map_or_else(nan, |found| frame.data[position][found].clone())
                     })
                     .collect(),
             );
@@ -429,4 +430,31 @@ fn suffixed(interpreter: &mut Interpreter, label: &Value, suffix: &str) -> Resul
         "{}{suffix}",
         interpreter.to_str(label)?
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::{Interpreter, LocalHost};
+
+    #[test]
+    fn matches_missing_labels() {
+        let host = Rc::new(LocalHost::new(std::env::temp_dir()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import pandas as pd\n\
+                 df = pd.DataFrame({'a': [7, 9], 'b': [8, 0]}, index=[float('nan'), 1])\n\
+                 out = df.apply(lambda c: c[c > 0])\n\
+                 print(out['a'].isna().tolist(), [int(x) for x in out['a'].tolist()])\n\
+                 print(out['b'].isna().tolist(), int(out['b'].iloc[1]))\n",
+            )
+            .expect("evaluates");
+        assert_eq!(
+            *host.output.borrow(),
+            "[False, False] [9, 7]\n[True, False] 8\n"
+        );
+    }
 }

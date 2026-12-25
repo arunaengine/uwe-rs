@@ -79,6 +79,14 @@ fn processes(program: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The time on a processor that a process used, in ticks of the kernel.
+fn used_ticks(process: &Path) -> u64 {
+    let text = std::fs::read_to_string(process.join("stat")).unwrap_or_default();
+    let fields = text.rsplit(')').next().unwrap_or_default();
+    let ticks = fields.split_whitespace().nth(11);
+    ticks.and_then(|ticks| ticks.parse().ok()).unwrap_or(0)
+}
+
 /// An evaluator whose worker runs, with the time limit for what follows.
 fn evaluator(program: &Path, limit: Duration) -> Evaluator {
     let mut evaluator = Evaluator::with_javascript(Vec::new());
@@ -115,12 +123,15 @@ async fn runs_tool_expressions() {
         );
         let mut request = request(root.path(), &body);
         request.settings.executor = Some("simulator".into());
+        let program = worker(root.path());
+        request.settings.javascript_worker = Some(program.clone());
         let report = self::request(root.path(), &body).support().await.unwrap();
         assert_eq!(report.parts[0].support, support);
         let run = request.run().await.unwrap();
         assert!(run.execution.error.is_none(), "{:?}", run.execution.error);
         let task = format!("{:?}", run.execution.graph.nodes[0].task);
         assert!(task.contains("42"), "{task}");
+        assert_eq!(processes(&program), Vec::<PathBuf>::new());
     }
 }
 
@@ -134,6 +145,85 @@ async fn runs_expression_tools() {
     assert!(run.execution.error.is_none(), "{:?}", run.execution.error);
     assert_eq!(run.outputs, Some(json!({"total": 42})));
     assert_eq!(processes(&program), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn cancel_ends_worker() {
+    let root = tempfile::tempdir().unwrap();
+    let mut request = expression(root.path(), "${while (true) {}}");
+    let program = worker(root.path());
+    request.settings.javascript_worker = Some(program.clone());
+    let cancel = request.settings.cancel.clone();
+    let run = tokio::spawn(request.run());
+    // More time than a start takes, so that the evaluation is what the cancel meets.
+    while !run.is_finished() && !processes(&program).iter().any(|it| used_ticks(it) > 20) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(processes(&program).len(), 1);
+    cancel.cancel();
+    let run = run.await.unwrap().unwrap();
+    let error = format!("{:?}", run.execution.error);
+    assert!(error.to_lowercase().contains("cancelled"), "{error}");
+    assert_eq!(processes(&program), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn time_limit_kills() {
+    let root = tempfile::tempdir().unwrap();
+    let program = worker(root.path());
+    let mut evaluator = evaluator(&program, Duration::from_millis(500));
+    // The engine checks no limit inside the match of a regular expression.
+    for body in [
+        "while (true) {}",
+        "return /(a+)+$/.test('a'.repeat(60) + '!');",
+    ] {
+        let error = evaluate(&evaluator, body).unwrap_err();
+        assert!(error.contains("longer than its limit of 500ms"), "{error}");
+        assert_eq!(processes(&program), Vec::<PathBuf>::new());
+    }
+    evaluator.settings.limit = Duration::from_secs(20);
+    assert_eq!(evaluate(&evaluator, "return 2;"), Ok(Value::Integer(2)));
+}
+
+#[test]
+fn memory_limit_kills() {
+    let root = tempfile::tempdir().unwrap();
+    let evaluator = evaluator(&worker(root.path()), Duration::from_secs(20));
+    let body = "var a = [], x = 'x'.repeat(1024); while (true) a.push(x.repeat(8192));";
+    let error = evaluate(&evaluator, body).unwrap_err();
+    assert!(error.contains("limit of 256 MiB of memory"), "{error}");
+    assert_eq!(evaluate(&evaluator, "return 2;"), Ok(Value::Integer(2)));
+    // What an evaluation leaves behind takes nothing from the limit of the next one.
+    let body = "leaked = 'x'.repeat(1024).repeat(150 << 10); return leaked.length;";
+    for _ in 0..4 {
+        let length = evaluate(&evaluator, body);
+        assert_eq!(length, Ok(Value::Integer(150 << 20)));
+    }
+    let left = evaluate(&evaluator, "return typeof leaked;");
+    assert_eq!(left, Ok(Value::string("undefined")));
+}
+
+#[test]
+fn refuses_oversized_values() {
+    let root = tempfile::tempdir().unwrap();
+    let evaluator = evaluator(&worker(root.path()), Duration::from_secs(20));
+    let nested = |levels: usize| {
+        format!("var x = null; for (var i = 0; i < {levels}; i++) x = [x]; return x;")
+    };
+    let source = format!("return {}{};", "[".repeat(100_000), "]".repeat(100_000));
+    for (body, limit) in [
+        (nested(80), "nesting exceeds 64"),
+        (nested(100_000), "nested too deeply for its limit of 8 MiB"),
+        (source, "nested too deeply for its limit of 8 MiB"),
+        (
+            "return 'x'.repeat(1024).repeat(20 << 10);".into(),
+            "exceeded 16 MiB",
+        ),
+    ] {
+        let error = evaluate(&evaluator, &body).unwrap_err();
+        assert!(error.contains(limit), "{limit}: {error}");
+        assert_eq!(evaluate(&evaluator, "return 2;"), Ok(Value::Integer(2)));
+    }
 }
 
 #[test]
@@ -166,4 +256,13 @@ fn worker_inherits_nothing() {
         let values: Vec<_> = line.split_whitespace().take(2).collect();
         assert_eq!(values, [limit, limit], "{name}");
     }
+}
+
+#[test]
+fn closed_input_ends() {
+    let status = std::process::Command::new(crate::common::BINARY)
+        .arg(uwe::run::WORKER_ARGUMENT)
+        .stdin(std::process::Stdio::null())
+        .status();
+    assert!(status.unwrap().success());
 }

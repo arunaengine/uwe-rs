@@ -608,9 +608,6 @@ impl Session {
         let rerun = self.state.borrow().profile.rerun_incomplete;
         let mut incomplete = Vec::new();
         for job in self.order.iter().filter(|job| !started(job)) {
-            if runs(*job) && !rerun && !self.tasks.is_empty() {
-                continue;
-            }
             let outputs = (planner.jobs[*job].output.values.iter())
                 .filter(|value| value.tag("service").is_none())
                 .filter_map(Value::as_str);

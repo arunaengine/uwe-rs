@@ -1574,6 +1574,34 @@ rule sort:
     }
 }
 
+/// A job that only a checkpoint shows is checked as the jobs of the first plan are.
+#[test]
+fn checks_revealed_jobs() {
+    let snakefile = format!(
+        r#"
+rule all:
+    input: "agg.txt"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+{PICK}"#
+    );
+    for (marks, rerun, expected) in [
+        ("incomplete", false, "IncompleteFilesException"),
+        ("incomplete", true, "align"),
+        ("uwe-incomplete", false, "align"),
+    ] {
+        let folder = half_aligned(marks, &format!("rerun-incomplete: {rerun}\n"));
+        let mut driver = shared_driver(folder.path(), &snakefile);
+        let mut tasks = driver.start().unwrap();
+        assert_eq!(steps(&tasks), ["pick"]);
+        let ended = try_end(driver.as_mut(), &mut tasks, "pick", "aligned.txt");
+        let message = ended.map_or_else(|error| error.message, |()| steps(&tasks).join(" "));
+        assert!(message.starts_with(expected), "{marks}, {rerun}: {message}");
+    }
+}
+
 /// The incomplete file of a checkpoint that `allowed-rules` excludes stops the run as well,
 /// though only the input function of a job reads it.
 #[test]

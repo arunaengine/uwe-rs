@@ -109,14 +109,14 @@ pub(crate) fn save(
     Ok(())
 }
 
-/// Copies a file or directory output into the store. A local directory is copied whole into
+/// Copies a file or directory output into the store. Into a local store it is copied whole into
 /// a hidden temporary sibling first and renamed into place, so that a crash never leaves a
-/// partial entry that a later run takes as stored.
+/// partial entry that a later run takes as stored, and no link in the store is written through.
 fn copy(source: &PathValue, target: &PathValue, host: &mut dyn Host) -> Result<(), Error> {
     let directory = host
         .metadata(source)?
         .is_some_and(|metadata| metadata.directory);
-    if !directory || target.prefix.is_some() {
+    if target.prefix.is_some() {
         return copy_tree(source, target, host);
     }
     let failed = |error: std::io::Error| {
@@ -139,10 +139,14 @@ fn copy(source: &PathValue, target: &PathValue, host: &mut dyn Host) -> Result<(
         &PathValue::parse(&staged.to_string_lossy(), "/"),
         host,
     )?;
-    // An older or partial entry moves aside, and goes with the temporary folder.
-    match std::fs::rename(path, ready.path().join("old")) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
-        _ => {}
+    // An older or partial entry moves aside for a folder, and goes with the temporary folder.
+    if directory {
+        match std::fs::rename(path, ready.path().join("old")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(error));
+            }
+            _ => {}
+        }
     }
     std::fs::rename(&staged, path).map_err(failed)
 }
@@ -301,6 +305,7 @@ mod tests {
         fn print(&mut self, _: &str) {}
         fn copy_file(&mut self, source: &PathValue, target: &PathValue) -> Result<(), Error> {
             if source.name() == self.0 {
+                std::fs::write(&target.path, "half").unwrap();
                 return Err(Error::Unsupported {
                     message: "stopped".into(),
                     span: Default::default(),
@@ -339,5 +344,26 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(names.len(), 1, "no temporary folder is left");
+    }
+
+    /// A file appears in the store only whole too, and takes no place of a folder.
+    #[test]
+    fn stores_whole_files() {
+        let root = tempfile::tempdir().unwrap();
+        let text = |path: &std::path::Path| PathValue::parse(&path.to_string_lossy(), "/");
+        let output = root.path().join("out.txt");
+        std::fs::write(&output, "whole").unwrap();
+        let store = root.path().join("store");
+        let mut produced = vec![("out.txt".to_owned(), text(&output))];
+        assert!(save(&mut produced, &text(&store), &mut Failing("out.txt")).is_err());
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+        std::fs::create_dir(store.join("out.txt")).unwrap();
+        std::fs::write(store.join("out.txt/notes"), "mine").unwrap();
+        assert!(save(&mut produced, &text(&store), &mut Failing("none")).is_err());
+        assert!(store.join("out.txt/notes").exists());
+        std::fs::remove_dir_all(store.join("out.txt")).unwrap();
+        save(&mut produced, &text(&store), &mut Failing("none")).unwrap();
+        let stored = std::fs::read_to_string(store.join("out.txt")).unwrap();
+        assert_eq!(stored, "whole");
     }
 }

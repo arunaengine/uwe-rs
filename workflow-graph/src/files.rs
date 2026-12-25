@@ -219,6 +219,20 @@ fn replace_delivery(source: &Path, target: &Path, mode: DeliveryMode) -> io::Res
     let swap =
         |flags| rustix::fs::renameat_with(rustix::fs::CWD, &staged, rustix::fs::CWD, target, flags);
     let exists = match std::fs::symlink_metadata(target) {
+        // Nothing tells who made the files of a folder, so a file does not remove them.
+        Ok(found)
+            if found.is_dir()
+                && !source.is_dir()
+                && std::fs::read_dir(target)?.next().is_some() =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is a folder, which a file does not replace",
+                    target.display()
+                ),
+            ));
+        }
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
@@ -460,6 +474,52 @@ mod tests {
             assert_eq!(std::fs::read(target.join("good")).unwrap(), b"new");
             let left = std::fs::read_dir(folder.path().join("results")).unwrap();
             assert_eq!(left.count(), 1, "the previous result is gone");
+        }
+    }
+
+    /// A file does not replace a folder that holds files, as nothing tells who made them.
+    #[test]
+    fn keeps_filled_folders() {
+        for mode in [
+            DeliveryMode::Copy,
+            DeliveryMode::Link,
+            DeliveryMode::RelativeLink,
+            DeliveryMode::HardLink,
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let source = folder.path().join("report");
+            let target = folder.path().join("results/report");
+            std::fs::write(&source, "new").unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("notes.txt"), "mine").unwrap();
+            let delivery = Delivery {
+                location: source.to_string_lossy().into_owned(),
+                target: target.to_string_lossy().into_owned(),
+                mode,
+                overwrite: true,
+            };
+            let delivered = LocalFiles.deliver(&delivery);
+            let notes = std::fs::read_to_string(target.join("notes.txt"));
+            assert_eq!(notes.expect("the notes stay"), "mine", "{mode:?}");
+            let error = delivered.expect_err("a folder is in the way").to_string();
+            assert!(
+                error.contains("is a folder, which a file does not replace"),
+                "{error}"
+            );
+            let left = std::fs::read_dir(folder.path().join("results")).unwrap();
+            assert_eq!(left.count(), 1, "no staging folder stays");
+            // An empty folder and a link to a folder hold nothing that would be lost.
+            std::fs::remove_file(target.join("notes.txt")).unwrap();
+            LocalFiles.deliver(&delivery).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+            std::fs::remove_file(&target).unwrap();
+            let other = folder.path().join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("notes.txt"), "mine").unwrap();
+            std::os::unix::fs::symlink(&other, &target).unwrap();
+            LocalFiles.deliver(&delivery).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+            assert!(other.join("notes.txt").exists());
         }
     }
 

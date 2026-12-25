@@ -687,7 +687,7 @@ impl Binding {
             && let Some(directory) = &store
             && let Ok(Some(probe)) = interpreter.render_probe(&mut frame, &self.process, &task)
             && let Some(files) = crate::store::files(&probe.outputs, directory, interpreter.host())?
-            && self.stored_outputs(&probe.outputs, &files, &self.name)
+            && self.stored_outputs(&probe.outputs, &files, &self.name, &frame.staged)
         {
             reused = Some((probe, files));
         }
@@ -777,8 +777,9 @@ impl Binding {
             publish,
             store,
         };
-        let stored =
-            stored.filter(|files| self.stored_outputs(&flight.outputs, files, &flight.name));
+        let stored = stored.filter(|files| {
+            self.stored_outputs(&flight.outputs, files, &flight.name, &flight.frame.staged)
+        });
         Ok(Some(Asked {
             request,
             flight,
@@ -798,9 +799,10 @@ impl Binding {
         outputs: &[RenderedOutput],
         outcome: &TaskOutcome,
         name: &str,
+        staged: &[(PathValue, String)],
     ) -> bool {
         let mut bound = Bound {
-            staged: Vec::new(),
+            staged: staged.iter().map(|(_, name)| name.as_str()).collect(),
             files: Vec::new(),
             simulated: false,
         };

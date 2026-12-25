@@ -312,3 +312,29 @@ fn refuses_store_after() {
             .contains("output transfer before the hook")
     );
 }
+
+#[test]
+fn ignores_staged_input() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir(&store).unwrap();
+    let input = root.path().join("input.txt");
+    std::fs::write(&input, "in").unwrap();
+    // Only a file matching the staged input name sits in storeDir.
+    std::fs::write(store.join("input.txt"), "in").unwrap();
+    let source = format!(
+        "process P {{\n storeDir '{}'\n input:\n path 'input.txt'\n output:\n path '*'\n script:\n 'echo out > out.txt'\n}}\nworkflow {{ P(file('{}')) }}",
+        store.display(),
+        input.display()
+    );
+    let parsed = parse_script(&source);
+    let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+    let mut output = Output::default();
+    let (_run, requests) = Run::start(&module, &Options::default(), &mut output)
+        .expect("does not fail with missing outputs");
+    assert_eq!(
+        requests.len(),
+        1,
+        "task must run when storeDir only holds the input name"
+    );
+}

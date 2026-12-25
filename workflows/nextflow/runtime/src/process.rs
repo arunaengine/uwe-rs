@@ -1478,10 +1478,15 @@ pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool
 
 /// Whether an output pattern can take hidden files or files in hidden folders.
 pub(crate) fn names_hidden(pattern: &str, options: &Value) -> bool {
-    // A dot may be written as `[.]` or `\.` too.
-    let plain = pattern.replace(['[', ']', '\\'], "");
+    // A dot may be written as `\.` or stand in brackets too, like `[.]`, `[_.]` or `[+-9]`.
+    let named = |part: &str| {
+        let part = part.strip_prefix('\\').unwrap_or(part);
+        let set = part.split_inclusive(']').next().unwrap_or(part);
+        part.starts_with('.')
+            || set.starts_with('[') && glob_matches(set, ".") && !glob_matches(set, "\u{1}")
+    };
     option(options, "hidden").is_some_and(|value| value.truth())
-        || (alternatives(&plain).iter()).any(|pattern| format!("/{pattern}").contains("/."))
+        || (alternatives(pattern).iter()).any(|pattern| pattern.split('/').any(named))
 }
 
 /// The patterns that a glob with choices like `{a,b}.txt` stands for.

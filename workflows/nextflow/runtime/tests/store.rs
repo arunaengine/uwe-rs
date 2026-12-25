@@ -281,6 +281,32 @@ fn reuses_named_hidden() {
     }
 }
 
+/// The store gives the hidden files back that a pattern with a dot in brackets took.
+#[test]
+fn reuses_bracket_dots() {
+    for pattern in [
+        "'[_.]meta.txt'",
+        "'{[_.]meta,x}.txt'",
+        "'[+-9_]meta.txt'",
+        "'*/[_.]meta.txt'",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let body = format!(
+            "storeDir '{}'\n input:\n path text\n output:\n path {pattern}",
+            root.path().join("stored").display()
+        );
+        let made = match pattern.contains("*/") {
+            true => &["out/", "out/.meta.txt", "out/_meta.txt"][..],
+            false => &[".meta.txt", "_meta.txt"],
+        };
+        let expected = "[.meta.txt, _meta.txt]\n";
+        assert_eq!(ended(root.path(), &body, made, false), expected);
+        // No task runs now, so one that ends without files would fail.
+        let reused = ended(root.path(), &body, &[], false);
+        assert_eq!(reused, expected, "{pattern}");
+    }
+}
+
 /// The simulator may give only an input or another kind than a pattern takes. The run then goes
 /// on with the input, or with the other kind when there is nothing else.
 #[test]

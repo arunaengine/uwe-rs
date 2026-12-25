@@ -548,10 +548,6 @@ fn artifact_of(name: &str, value: &Json) -> Result<Option<ArtifactValue>, Driver
 /// The tags that a value of a compiled text gives: text as it is, the outputs of a loop as the
 /// JSON list Argo aggregates them to, and an item with its fields.
 fn tag_values(name: &str, value: &Json) -> Result<Vec<(String, String)>, String> {
-    let text = |value: &Json| match value {
-        Json::String(text) => text.clone(),
-        other => Value::from_json(other).to_go_string(),
-    };
     Ok(match value {
         Json::Null => Vec::new(),
         // An item is one item of the loop, also a list, as the native run gives it.
@@ -563,13 +559,13 @@ fn tag_values(name: &str, value: &Json) -> Result<Vec<(String, String)>, String>
             let results = name.ends_with(".outputs.result");
             let items = (list.iter().filter(|item| !item.is_null()))
                 .map(|item| match results {
-                    true => json_or_text(&text(item)),
-                    false => Value::string(text(item)),
+                    true => json_or_text(&tag_text(item)),
+                    false => Value::string(tag_text(item)),
                 })
                 .collect();
             vec![(name.to_owned(), Value::Array(items).to_json())]
         }
-        other => vec![(name.to_owned(), text(other))],
+        other => vec![(name.to_owned(), tag_text(other))],
     })
 }
 

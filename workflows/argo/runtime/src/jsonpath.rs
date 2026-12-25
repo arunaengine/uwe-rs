@@ -375,6 +375,9 @@ impl Filter {
                 };
                 let order = match (&left, &right) {
                     (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+                    (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+                    (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
+                    (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
                     (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
                     _ => None,
                 };

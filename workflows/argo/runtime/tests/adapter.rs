@@ -570,3 +570,31 @@ fn tagged_item_keys() {
     let items = adapter.evaluate(code, form, "[0].make", &values);
     assert_eq!(items.unwrap(), json!([{"x": "v"}]));
 }
+
+#[test]
+fn prints_composed_numbers() {
+    let folder = tempfile::tempdir().unwrap();
+    let launch = launch(folder.path(), STEPS);
+    let mut adapter = Adapter::load(&launch, Services::default()).unwrap();
+    let form = argo_runtime::adapter::Form::Text;
+    let values = serde_json::Map::from_iter([
+        ("inputs.parameters.count".to_owned(), json!(5000000)),
+        (
+            "steps.make.outputs.parameters.n".to_owned(),
+            json!([5000000]),
+        ),
+    ]);
+    let single = adapter
+        .evaluate("{{inputs.parameters.count}}", form, "[0].make", &values)
+        .unwrap();
+    assert_eq!(single, json!("5000000"));
+    let list = adapter
+        .evaluate(
+            "{{steps.make.outputs.parameters.n}}",
+            form,
+            "[1].use",
+            &values,
+        )
+        .unwrap();
+    assert_eq!(list, json!(r#"["5000000"]"#));
+}

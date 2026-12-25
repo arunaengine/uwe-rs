@@ -33,7 +33,8 @@ impl HostExecutor {
     }
 
     /// Lets Nextflow processes name secrets, which a task lists in [`super::SECRET_NAMES`] as JSON.
-    /// The backend sets a variable for each one instead, and refuses a task when it lacks one.
+    /// The backend sets a variable for each one instead, or refuses the task, and may keep back the
+    /// standard output of such tasks.
     pub fn with_secrets(mut self) -> HostExecutor {
         self.secrets = true;
         self

@@ -608,7 +608,13 @@ impl Binding {
         if !self.conda_enabled {
             directives.retain(|directive| &*directive.name != "conda");
         }
-        crate::task::secrets(&directives)?;
+        // The interpreter runs an `exec:` section, where no secret is set.
+        if !crate::task::secrets(&directives)?.is_empty() && self.runs_exec() {
+            return Err(Error::Unsupported {
+                message: "process directive `secret` with an `exec:` section".into(),
+                span: self.process.span,
+            });
+        }
         Ok(directives)
     }
 

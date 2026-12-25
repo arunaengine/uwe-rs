@@ -1139,43 +1139,84 @@ impl executor::Backend for TellingBackend {
     }
 }
 
+/// Runs the pipeline `script` with a backend of the host that refuses every task, and gives the
+/// error of the run and what the backend heard.
+async fn told(root: &std::path::Path, script: &str, secrets: bool) -> (String, String) {
+    std::fs::write(root.join("main.nf"), script).unwrap();
+    let backend = std::sync::Arc::new(TellingBackend::default());
+    let mut host = uwe::run::HostExecutor::new(backend.clone());
+    if secrets {
+        host = host.with_secrets();
+    }
+    let mut settings = Settings::new(root.join("main.nf"));
+    settings.host_executor = Some(host);
+    settings.database = Some(root.join("runs.sqlite"));
+    settings.store = Some(root.join("store").to_string_lossy().into_owned());
+    settings.cache_folder = Some(root.join("cache"));
+    settings.print = false;
+    let mut request = RunRequest::new(settings);
+    request.policy = uwe::application::Policy::Relaxed;
+    let failed = match request.run().await {
+        Ok(run) => run.execution.error.map(|error| error.to_string()),
+        Err(failure) => Some(failure.message),
+    };
+    let told = backend.0.lock().unwrap().join("\n");
+    (failed.expect("no task succeeds"), told)
+}
+
+fn process(head: &str, body: &str) -> String {
+    format!("process USE {{\n    container 'tool:1'\n{head}\n{body}\n}}\n\nworkflow {{ USE() }}\n")
+}
+
 /// The backend of a host gets the names of the secrets that a process asks for, when it says that
 /// it sets them, and no script of the task reads a file of values.
 #[tokio::test]
 async fn names_process_secrets() {
     let root = tempfile::tempdir().unwrap();
-    let script = "process USE {\n    container 'tool:1'\n    secret 'TOKEN'\n\n    script:\n    \
-                  'test -n \"$TOKEN\"'\n}\n\nworkflow { USE() }\n";
-    std::fs::write(root.path().join("main.nf"), script).unwrap();
-    for sets in [false, true] {
-        let backend = std::sync::Arc::new(TellingBackend::default());
-        let mut host = uwe::run::HostExecutor::new(backend.clone());
-        if sets {
-            host = host.with_secrets();
-        }
-        let mut settings = Settings::new(root.path().join("main.nf"));
-        settings.host_executor = Some(host);
-        settings.database = Some(root.path().join("runs.sqlite"));
-        settings.store = Some(root.path().join("store").to_string_lossy().into_owned());
-        settings.cache_folder = Some(root.path().join("cache"));
-        settings.print = false;
-        let mut request = RunRequest::new(settings);
-        request.policy = uwe::application::Policy::Relaxed;
-        let failed = match request.run().await {
-            Ok(run) => run.execution.error.map(|error| error.to_string()),
-            Err(failure) => Some(failure.message),
-        };
-        let failed = failed.expect("the backend refuses every task");
-        let told = backend.0.lock().unwrap().join("\n");
-        if !sets {
-            assert!(failed.contains("requires the local executor"), "{failed}");
-            assert_eq!(told, "");
-            continue;
-        }
-        assert!(told.contains(uwe::run::SECRET_NAMES), "{failed}: {told}");
-        assert!(told.contains("TOKEN"), "{told}");
-        assert!(!told.contains("/run/uwe/secrets"), "{told}");
+    let named = process(
+        "    secret 'TOKEN'\n    secret 'TOKEN'\n",
+        "    script:\n    'test -n \"$TOKEN\"'",
+    );
+    let (failed, heard) = told(root.path(), &named, false).await;
+    assert!(failed.contains("requires the local executor"), "{failed}");
+    assert_eq!(heard, "");
+    let (failed, heard) = told(root.path(), &named, true).await;
+    assert!(heard.contains(uwe::run::SECRET_NAMES), "{failed}: {heard}");
+    assert!(heard.contains("[\\\"TOKEN\\\"]"), "{heard}");
+    // Without hooks nothing needs a script around the command, which may run in any shell.
+    assert!(!heard.contains(".command.hooks"), "{heard}");
+    assert!(!heard.contains("/run/uwe/secrets"), "{heard}");
+    // The hook of a user stays as it is, whatever it holds.
+    for head in ["", "    secret 'TOKEN'\n"] {
+        let hook = format!("{head}    beforeScript 'source /run/uwe/secrets'\n");
+        let hooked = process(&hook, "    script:\n    'true'");
+        let (_, heard) = told(root.path(), &hooked, true).await;
+        assert_eq!(
+            heard.matches("source /run/uwe/secrets").count(),
+            1,
+            "{heard}"
+        );
     }
+}
+
+/// A secret does not reach an `exec:` section, and the output of its task is kept back, so a
+/// process that needs either is refused before it does anything.
+#[tokio::test]
+async fn refuses_lost_secrets() {
+    let root = tempfile::tempdir().unwrap();
+    let made = root.path().join("made.txt");
+    let body = format!(
+        "    exec:\n    new File('{}').text = 'made'",
+        made.display()
+    );
+    let (failed, heard) = told(root.path(), &process("    secret 'TOKEN'\n", &body), true).await;
+    assert!(failed.contains("`exec:` section"), "{failed}");
+    assert!(!made.exists() && heard.is_empty(), "{heard}");
+    let head = "    secret 'TOKEN'\n\n    output:\n    stdout\n";
+    let printing = process(head, "    script:\n    'echo done'");
+    let (failed, heard) = told(root.path(), &printing, true).await;
+    assert!(failed.contains("write it to a file"), "{failed}");
+    assert!(heard.is_empty(), "{heard}");
 }
 
 /// A run takes the digests that the host pins images to; it resolves the other images itself

@@ -90,9 +90,6 @@ impl Default for Settings {
     }
 }
 
-/// The script that runs the hooks of a task around its own script.
-const LAUNCHER: &str = ".command.hooks";
-
 /// A host that prints to standard output and reads local files only.
 struct Console;
 
@@ -388,13 +385,15 @@ impl Nextflow {
                         message: "process secret injection requires the local executor".into(),
                     });
                 }
-                let mut task = task(&request, &self.environment)?;
-                if self.settings.secret_variables {
-                    for input in task.inputs.iter_mut().filter(|input| input.path == LAUNCHER) {
-                        let script = input.content.take().unwrap_or_default();
-                        input.content = Some(script.replacen(crate::task::SECRET_SOURCE, "", 1));
-                    }
+                let hosted = self.settings.secret_variables;
+                if hosted && !names.is_empty() && request.stdout {
+                    return Err(DriverError::new(format!(
+                        "the process {} asks for a secret, so its standard output is kept back and \
+                         cannot be an output; write it to a file",
+                        request.process
+                    )));
                 }
+                let mut task = task_for(&request, &self.environment, !hosted)?;
                 // The simulator makes up a file per pattern, and its `**` crosses folders.
                 if !self.launch.simulated {
                     let nested: Vec<_> = task.outputs.iter().flat_map(nested_patterns).collect();
@@ -1268,6 +1267,16 @@ pub fn task(
     request: &TaskRequest,
     environment: &BTreeMap<String, String>,
 ) -> Result<Task, DriverError> {
+    task_for(request, environment, true)
+}
+
+/// Like [`task`], with a file of secrets or, without `secret_file`, with variables that the
+/// executor sets.
+fn task_for(
+    request: &TaskRequest,
+    environment: &BTreeMap<String, String>,
+    secret_file: bool,
+) -> Result<Task, DriverError> {
     let reuse = match request
         .directives
         .iter()
@@ -1309,7 +1318,7 @@ pub fn task(
         true => workflow_graph::Writable::Copy,
         false => workflow_graph::Writable::No,
     };
-    let launcher = launcher(request);
+    let launcher = launcher(request, secret_file);
     for (source, name) in &request.staged {
         let (source, directory) = match source.prefix {
             None => (source.path.clone(), Path::new(&source.path).is_dir()),
@@ -1335,11 +1344,11 @@ pub fn task(
     let mut command = command(request);
     if let Some(launcher) = launcher {
         inputs.push(Input {
-            path: LAUNCHER.into(),
+            path: ".command.hooks".into(),
             content: Some(launcher),
             ..Default::default()
         });
-        command.splice(0..0, ["/bin/bash".into(), LAUNCHER.into()]);
+        command.splice(0..0, ["/bin/bash".into(), ".command.hooks".into()]);
     }
     Ok(Task {
         output_manifest: None,

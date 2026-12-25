@@ -38,6 +38,7 @@ pub fn command(arguments: &Arguments) -> Result<(), Failure> {
             run.id
         )));
     }
+    changes::repeatable(&run)?;
     let setup = Setup::load(arguments)?;
     let registry = setup.registry.enter().map_err(Failure::setup)?;
     let changes = changes::found(&database, run.clone(), &setup.storage, &changes::registry)?;

@@ -233,14 +233,19 @@ pub fn recorded_arguments(database: &Database, run: &Run) -> Result<Arguments, F
     Ok(parsed)
 }
 
-pub(crate) fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
-    // The line of a replay holds the options of one task, not those of a workflow.
-    if let (Some(earlier), Some(task)) = (&run.replays, run.replays_task) {
-        return Err(failure(format!(
+/// Refuses to start a replay again as a run: its line holds the options of one task, not those
+/// of a workflow.
+pub(crate) fn repeatable(run: &Run) -> Result<(), Failure> {
+    match (&run.replays, run.replays_task) {
+        (Some(earlier), Some(task)) => Err(failure(format!(
             "uwe: run {} replays one task; repeat it with `uwe replay {earlier} {task}`",
             run.id
-        )));
+        ))),
+        _ => Ok(()),
     }
+}
+
+pub(crate) fn parsed_arguments(run: &Run) -> Result<Arguments, Failure> {
     let mut parsed = arguments::parse_recorded(&run.arguments).map_err(|message| {
         failure(format!(
             "uwe: the command line of run {} is not valid: {message}",
@@ -981,8 +986,7 @@ mod tests {
         recorder.close().expect("closes");
         let database = Database::open(&path).expect("opens");
         let run = database.run("replayed").expect("reads").expect("a run");
-        let error = recorded_arguments(&database, &run)
-            .expect_err("a replay is not a repeatable workflow run");
+        let error = repeatable(&run).expect_err("a replay is not a repeatable workflow run");
         assert!(
             error.message.contains("uwe replay original 4"),
             "{}",

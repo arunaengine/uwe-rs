@@ -281,7 +281,8 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
             "run {id} did not record its options; repeat it with `uwe repeat {id}`"
         )));
     }
-    let given = crate::changes::parsed_arguments(&run)
+    let given = crate::changes::repeatable(&run)
+        .and_then(|()| crate::changes::parsed_arguments(&run))
         .map_err(|failure| Refusal::failed(failure.message))?;
     if let Some(preset) = &given.preset {
         return Err(Refusal::failed(format!(
@@ -567,8 +568,8 @@ mod tests {
             ],
         ];
         // A line that does not read, one that names only the run it repeats, one whose
-        // parameters are in a file, and options that a request has no field for.
-        let refused: [&[&str]; 8] = [
+        // parameters are in a file, options that a request has no field for, and a replay.
+        let refused: [&[&str]; 9] = [
             &["run", "main.nf", "-no-network", "-gone"],
             &["repeat", "offline"],
             &["run", "main.nf", "-inputs", "params.json"],
@@ -577,10 +578,15 @@ mod tests {
             &["run", "main.nf", "-strict-provenance"],
             &["run", "-preset", "demo", "-inputs", "params.json"],
             &["run", "Snakefile", "one.txt", "two.txt"],
+            &["replay", "original", "4", "-executor", "local"],
         ];
         for (index, words) in lines.iter().chain(&refused).enumerate() {
             record(&store, &format!("run-{index}"), words);
         }
+        let (run, task) = ("original", 4);
+        store
+            .apply("run-12", Change::Replays { run, task })
+            .unwrap();
         let backend = backend(root.path(), store);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

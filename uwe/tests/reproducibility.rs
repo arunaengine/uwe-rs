@@ -307,6 +307,44 @@ fn repeats_posix_options() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// `uwe changes` shows a replay of one task, which `uwe repeat` cannot run as a workflow.
+#[test]
+fn shows_replay_changes() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let cache = root.path().join("cache");
+    let workflow = root.path().join("main.nf");
+    std::fs::write(&workflow, "workflow {}\n").expect("writes the workflow");
+    let start = run_database::RunStart {
+        id: "replayed".into(),
+        resumes: None,
+        workflow: workflow.to_string_lossy().into_owned(),
+        language: workflow_graph::Language::Nextflow,
+        revision: None,
+        arguments: ["replay", "original", "4", "-executor", "local"]
+            .map(Into::into)
+            .into(),
+        parameters: Vec::new(),
+        executor: "local".into(),
+        simulated: false,
+        store: None,
+        program: None,
+        launch: Some(root.path().to_string_lossy().into_owned()),
+        workflow_folder: Some(root.path().to_string_lossy().into_owned()),
+        repeats: None,
+    };
+    std::fs::create_dir_all(cache.join("uwe")).expect("makes the cache folder");
+    let mut recorder = database(&cache).record(&start).expect("records");
+    recorder.replays("original", 4);
+    recorder.ended(None);
+    recorder.close().expect("closes");
+    let (code, output) = uwe(root.path(), &cache, &["repeat", "replayed"]);
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("uwe replay original 4"), "{output}");
+    let (code, output) = uwe(root.path(), &cache, &["changes", "replayed"]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("files of the workflow"), "{output}");
+}
+
 #[test]
 fn identifies_order_dependence() {
     let root = tempfile::tempdir().expect("a temporary directory");

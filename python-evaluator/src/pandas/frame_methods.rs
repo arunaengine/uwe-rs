@@ -232,6 +232,33 @@ pub fn apply(
             .filter_map(|result| result.as_native::<Series>())
             .map(Series::data)
             .collect();
+        if !by_rows {
+            let same = rows[1..].iter().all(|column| {
+                column.index.len() == rows[0].index.len()
+                    && column
+                        .index
+                        .values
+                        .iter()
+                        .zip(&rows[0].index.values)
+                        .all(|(a, b)| super::same_label(a, b))
+            });
+            let joined = super::combine::concat(
+                interpreter,
+                Args::new(vec![Value::list(results), Value::Int(1)]),
+            )?;
+            let mut combined = joined
+                .as_native::<DataFrame>()
+                .ok_or_else(|| Error::type_error("apply() concat did not return a DataFrame"))?
+                .data();
+            combined.columns = labels;
+            if !same
+                && let Ok(order) =
+                    super::sorted_positions(interpreter, &combined.index().values, false)
+            {
+                combined = combined.take_rows(&order);
+            }
+            return Ok(DataFrame::from_data(combined));
+        }
         let columns = rows[0].index.clone();
         let values = (0..columns.len())
             .map(|column| {
@@ -573,4 +600,38 @@ pub fn reduce_columns(
         });
     }
     Ok(Series::value(results, data.columns.clone(), Value::None))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::{Interpreter, LocalHost};
+
+    #[test]
+    fn preserves_apply_axis() {
+        let host = Rc::new(LocalHost::new(std::env::temp_dir()));
+        let mut interpreter = Interpreter::new(host.clone());
+        interpreter
+            .run_text(
+                "<test>",
+                "import pandas as pd\n\
+                 df = pd.DataFrame({'a': [' x ', ' y '], 'b': [' p ', ' q ']})\n\
+                 col = df.apply(lambda c: c.str.strip())\n\
+                 row = df.apply(lambda r: r.str.strip(), axis=1)\n\
+                 print(col.columns.tolist(), col['a'].tolist(), row.columns.tolist(), row['b'].tolist())\n\
+                 d = pd.DataFrame({'k': [1, 1, 2], 'v': [10, 20, 30]})\n\
+                 filtered = d.apply(lambda c: c[c > 1])\n\
+                 print(filtered.columns.tolist(), filtered.index.tolist(), filtered['k'].isna().tolist(), filtered['k'].iloc[2], filtered['v'].tolist())\n\
+                 stats = d.apply(lambda c: pd.Series({'min': c.min(), 'max': c.max()}))\n\
+                 print(stats.index.tolist(), stats.to_dict())\n",
+            )
+            .expect("evaluates");
+        assert_eq!(
+            *host.output.borrow(),
+            "['a', 'b'] ['x', 'y'] ['a', 'b'] ['p', 'q']\n\
+             ['k', 'v'] [0, 1, 2] [True, True, False] 2 [10, 20, 30]\n\
+             ['min', 'max'] {'k': {'min': 1, 'max': 2}, 'v': {'min': 10, 'max': 30}}\n"
+        );
+    }
 }

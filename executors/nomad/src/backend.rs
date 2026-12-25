@@ -127,8 +127,18 @@ impl Backend for NomadBackend {
         executor::batch::admit("Nomad", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
         if !spec.replaces_entrypoint || spec.arguments.is_empty() {
-            let config = self.configs.get(&image.reference).await?;
-            spec.arguments = config.command(&job.spec.arguments);
+            match self.configs.get(&image.reference).await {
+                Ok(config) => {
+                    spec.arguments = config.command(&job.spec.arguments);
+                    spec.replaces_entrypoint = true;
+                }
+                // The nodes may read a registry that this machine cannot. The image then keeps
+                // its entrypoint, which runs the wrapper of the task.
+                Err(error) if !spec.arguments.is_empty() => {
+                    tracing::debug!(%error, "the entrypoint of the image is not known");
+                }
+                Err(error) => return Err(error),
+            }
         }
         if spec.arguments.is_empty() {
             return Err(ExecutorError::NoCommand(image.reference.clone()));
@@ -240,6 +250,7 @@ impl NomadBackend {
             attempt: job.name,
             image: &image.reference,
             command,
+            replaces_entrypoint: spec.replaces_entrypoint,
             work_dir: run.start(),
             user: Some(format!("{}:{}", owner.uid(), owner.gid())),
             mounts: binds,
@@ -354,6 +365,7 @@ impl NomadBackend {
             attempt: job.name,
             image: &image.reference,
             command,
+            replaces_entrypoint: spec.replaces_entrypoint,
             work_dir: None,
             user: None,
             mounts,

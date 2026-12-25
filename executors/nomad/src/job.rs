@@ -29,8 +29,10 @@ pub struct Shape<'a> {
     /// The name of the attempt, which goes into `Meta`.
     pub attempt: &'a str,
     pub image: &'a str,
-    /// The command of the container: its first word overrides `entrypoint`, the others `args`.
+    /// The command of the container: its first word is the `entrypoint`, the others `args`.
     pub command: Vec<String>,
+    /// Whether the command replaces the entrypoint of the image, and is no argument of it.
+    pub replaces_entrypoint: bool,
     /// Where the container starts, and the user it runs as, like `1000:100`.
     pub work_dir: Option<String>,
     pub user: Option<String>,
@@ -190,7 +192,10 @@ pub fn body(shape: &Shape<'_>, settings: &Settings) -> Result<Value, String> {
 fn config(shape: &Shape<'_>, settings: &Settings, driver: &str) -> Value {
     let mut config = json!({"image": shape.image, "privileged": false});
     if let Some((first, rest)) = shape.command.split_first() {
-        config["entrypoint"] = json!([first]);
+        match shape.replaces_entrypoint {
+            true => config["entrypoint"] = json!([first]),
+            false => config["command"] = json!(first),
+        }
         config["args"] = json!(rest);
     }
     let start = if driver == "podman" {
@@ -298,6 +303,7 @@ mod tests {
             attempt: "a",
             image: "ubuntu",
             command: vec!["sh".into(), "-c".into(), "true".into()],
+            replaces_entrypoint: true,
             work_dir: None,
             user: None,
             mounts: Vec::new(),
@@ -320,11 +326,12 @@ mod tests {
     #[test]
     fn overrides_image_entrypoint() {
         let placement = Placement::default();
-        let shape = Shape {
+        let mut shape = Shape {
             id: "uwe-a",
             attempt: "a",
             image: "quay.io/biocontainers/samtools:1.21",
             command: vec!["sh".into(), "/scratch/control/wrapper.sh".into()],
+            replaces_entrypoint: true,
             work_dir: None,
             user: None,
             mounts: Vec::new(),
@@ -346,5 +353,10 @@ mod tests {
             );
             assert!(config.get("command").is_none(), "{driver}");
         }
+        shape.replaces_entrypoint = false;
+        let job = body(&shape, &Settings::default()).expect("a body");
+        let config = &job["TaskGroups"][0]["Tasks"][0]["Config"];
+        assert_eq!(config["command"], "sh");
+        assert!(config.get("entrypoint").is_none());
     }
 }

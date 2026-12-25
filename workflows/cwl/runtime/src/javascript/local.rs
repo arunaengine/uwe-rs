@@ -5,7 +5,8 @@
 use std::hint::black_box;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -35,6 +36,15 @@ pub(crate) struct LocalProcess {
 impl LocalProcess {
     pub(crate) fn start(program: &Path, cancel: CancellationToken) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let cancelled = cancel.clone();
+        // The thread comes first, so that no process is without one that waits for it.
+        let (started, start) = mpsc::channel::<Child>();
+        let reaper = thread::Builder::new().spawn(move || {
+            let mut child = start.recv().map_err(io::Error::other)?;
+            runtime.block_on(cancelled.cancelled());
+            let _ = child.kill();
+            child.wait()
+        })?;
         let mut child = Command::new(program)
             .arg(WORKER_ARGUMENT)
             .env_clear()
@@ -44,12 +54,7 @@ impl LocalProcess {
             .stderr(Stdio::piped())
             .spawn()?;
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let cancelled = cancel.clone();
-        let reaper = thread::spawn(move || {
-            runtime.block_on(cancelled.cancelled());
-            let _ = child.kill();
-            child.wait()
-        });
+        started.send(child).map_err(io::Error::other)?;
         let (Some(input), Some(output), Some(errors)) = pipes else {
             return Err(io::Error::other("the JavaScript worker has no pipes"));
         };

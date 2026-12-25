@@ -125,16 +125,20 @@ pub(crate) fn secret(name: &str) -> bool {
     words.iter().any(|word| name.contains(word))
 }
 
-/// A config as JSON with the values of credential settings replaced by `[secret]`.
+/// A config as JSON with the values of credential settings replaced by `[secret]`, also those
+/// of a scope like `api_keys`.
 pub(crate) fn redacted(config: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value as Json;
     match config {
         Json::Object(map) => Json::Object(
             (map.iter())
                 .map(|(key, value)| match value {
-                    Json::Object(_) => (key.clone(), redacted(value)),
-                    _ if secret(key) => (key.clone(), Json::String("[secret]".into())),
-                    _ => (key.clone(), redacted(value)),
+                    _ if !secret(key) => (key.clone(), redacted(value)),
+                    Json::Object(scope) => {
+                        let hidden = scope.keys().map(|name| (name.clone(), "[secret]".into()));
+                        (key.clone(), Json::Object(hidden.collect()))
+                    }
+                    _ => (key.clone(), Json::String("[secret]".into())),
                 })
                 .collect(),
         ),

@@ -355,11 +355,14 @@ fn hides_credentials() {
         folder,
         &["main.nf", "input.txt"],
     );
+    std::fs::write(folder.join("id.pem"), "made-up-key").expect("writes");
     let results = folder.join("results");
     let config = format!(
         "plugins {{ id 'nf-prov@1.8.0' }}\n\
          params.input = '{}'\nparams.greeting = 'hello'\nparams.count = 2\n\
          params.api_token = 'made-up-one'\naws.secretKey = 'made-up-two'\n\
+         params.private_key = 'id.pem'\nservice.api_keys.first = 'made-up-four'\n\
+         params.reads = 'https://host/a.fq?X-Amz-Security-Token=made-up-five'\n\
          sql.db.default.url = 'jdbc:postgresql://db/app?password=made-up-three'\n\
          prov.formats.wrroc.file = '{1}/ro-crate-metadata.json'\n\
          prov.formats.bco.file = '{1}/bco.json'\n",
@@ -373,5 +376,10 @@ fn hides_credentials() {
         let text = std::fs::read_to_string(results.join(name)).expect(name);
         assert!(!text.contains("made-up"), "{name}: {text}");
         assert!(text.contains("hello"), "{name}: {text}");
+    }
+    let copies = std::fs::read_dir(&results).expect("the crate").flatten();
+    for copy in copies.flat_map(|entry| std::fs::read_dir(entry.path()).into_iter().flatten()) {
+        let text = std::fs::read_to_string(copy.expect("a file").path()).unwrap_or_default();
+        assert!(!text.contains("made-up"), "{text}");
     }
 }

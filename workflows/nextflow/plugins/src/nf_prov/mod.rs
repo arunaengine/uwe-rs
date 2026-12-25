@@ -131,7 +131,15 @@ fn activate(
     let variables = match config.get(&names) {
         Some(Value::List(list)) => (list.borrow().items.iter())
             .map(Value::to_string)
-            .filter_map(|name| Some((name.clone(), environment(&name)?)))
+            .filter_map(|name| {
+                let value = environment(&name)?;
+                let value = if secret(&name) {
+                    "[secret]".into()
+                } else {
+                    shown_path(&value)
+                };
+                Some((name, value))
+            })
             .collect(),
         _ => BTreeMap::new(),
     };
@@ -238,8 +246,8 @@ impl Provenance {
         let mut outputs = Vec::new();
         for output in &end.outputs {
             let files: Vec<String> = match &output.index {
-                Some(index) => vec![index.clone()],
-                None => output.files.clone(),
+                Some(index) => vec![shown_path(index)],
+                None => output.files.iter().map(|file| shown_path(file)).collect(),
             };
             if files.is_empty() {
                 tracing::warn!(
@@ -251,18 +259,37 @@ impl Provenance {
             }
             outputs.push((output.name.clone(), files));
         }
-        // Reports are made to be shared, so they show none of the credentials of the run.
+        // Reports are made to be shared, so they show none of the credentials of the run. The
+        // paths of tasks, params and outputs change alike and still name each other.
+        let tasks = shown_tasks(&self.tasks);
+        let published: Vec<_> = (self.published.iter())
+            .map(|(target, source)| (shown_path(target), shown_path(source)))
+            .collect();
+        let mut params = redacted(&start.params);
+        let mut private = HashSet::new();
+        for (name, value) in start.params.as_object().into_iter().flatten() {
+            let path = value
+                .as_str()
+                .filter(|path| secret(name) && !path.is_empty());
+            let file = path.map(|path| Path::new(&start.launch_dir).join(path));
+            // The path of a private key is no credential, but its file is one.
+            if let Some(Ok(file)) = file.map(|file| file.canonicalize()) {
+                params[name.as_str()] = value.clone();
+                private.insert(file);
+            }
+        }
         let shown = Start {
             config: redacted(&start.config),
-            params: redacted(&start.params),
+            params,
             command_line: shown_command(&start.command_line),
             ..Start::clone(start)
         };
         let run = Run {
             start: &shown,
             end,
-            tasks: &self.tasks,
-            published: &self.published,
+            tasks: &tasks,
+            published: &published,
+            private,
             outputs,
             output_dir: &self.output_dir,
             steps: steps(start),
@@ -290,8 +317,28 @@ impl Provenance {
     }
 }
 
-/// A command line without the values of its credential options, as in `--api_key [secret]`,
-/// and without the credentials of its addresses. A value may go on after a space.
+/// A path or address without the credentials that an address may hold.
+fn shown_path(path: &str) -> String {
+    match redacted(&path.into()) {
+        serde_json::Value::String(shown) => shown,
+        _ => path.to_owned(),
+    }
+}
+
+/// The tasks with their files as [`shown_path`] shows them.
+fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
+    let mut tasks = tasks.to_vec();
+    for task in &mut tasks {
+        for file in task.inputs.iter_mut().chain(&mut task.outputs) {
+            file.path = shown_path(&file.path);
+        }
+    }
+    tasks
+}
+
+/// A command line without the values of its credential options, as in `--api_key [secret]`
+/// or `aws.secretKey=[secret]`, and without the credentials of its addresses. A value may go
+/// on after a space.
 fn shown_command(line: &str) -> String {
     let mut hides = false;
     let words = line.split(' ').map(|word| {
@@ -301,10 +348,9 @@ fn shown_command(line: &str) -> String {
         } else if hides {
             return "[secret]".to_owned();
         }
-        match redacted(&word.into()) {
-            _ if hides && !value.is_empty() => format!("{name}=[secret]"),
-            serde_json::Value::String(text) => text,
-            _ => word.to_owned(),
+        match secret(name) && !value.is_empty() && !name.contains("://") {
+            true => format!("{name}=[secret]"),
+            false => shown_path(word),
         }
     });
     words.collect::<Vec<_>>().join(" ")
@@ -316,6 +362,8 @@ struct Run<'a> {
     end: &'a End,
     tasks: &'a [Task],
     published: &'a [(String, String)],
+    /// The files that credential params name, which no report copies.
+    private: HashSet<PathBuf>,
     /// Each workflow output with files, by name: its index file, else its files.
     outputs: Vec<(String, Vec<String>)>,
     output_dir: &'a Path,
@@ -467,11 +515,41 @@ mod tests {
     use crate::observer::Process;
 
     #[test]
+    fn hides_file_credentials() {
+        let file = |path: &str| crate::observer::File {
+            name: "a.fq".into(),
+            path: path.into(),
+            digest: None,
+        };
+        let task = Task {
+            record: Default::default(),
+            process_id: None,
+            hash: String::new(),
+            executor: String::new(),
+            inputs: vec![file("https://host/a.fq?token=made-up"), file("/data/a.fq")],
+            outputs: vec![file("s3://me:made-up@bucket/a.fq")],
+            values: Vec::new(),
+            declared: Vec::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let [shown] = shown_tasks(&[task]).try_into().unwrap();
+        let paths: Vec<_> = (shown.inputs.iter().chain(&shown.outputs))
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["https://host/a.fq", "/data/a.fq", "s3://bucket/a.fq"]
+        );
+    }
+
+    #[test]
     fn hides_command_values() {
         let line = "uwe run main.nf --api_key made up --greeting hello -with-token=made-up \
-                    --input https://me:made-up@host/a.txt?x=1 --count 2";
+                    --input https://me:made-up@host/a.txt?x=1 --config aws.secretKey=made-up a=b";
         let shown = "uwe run main.nf --api_key [secret] [secret] --greeting hello \
-                     -with-token=[secret] --input https://host/a.txt --count 2";
+                     -with-token=[secret] --input https://host/a.txt --config \
+                     aws.secretKey=[secret] a=b";
         assert_eq!(shown_command(line), shown);
     }
 

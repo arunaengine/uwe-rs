@@ -105,10 +105,14 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Copies a file into the crate, unless it is already there.
+    /// Copies a file into the crate, unless it is already there or a credential.
     pub(super) fn copy(&self, source: &Path, relative: &str) -> std::io::Result<()> {
         let target = self.folder.join(relative);
-        let same = (source.canonicalize().ok()).zip(target.canonicalize().ok());
+        let place = source.canonicalize().ok();
+        if (place.as_ref()).is_some_and(|place| self.run.private.contains(place)) {
+            return Ok(());
+        }
+        let same = place.zip(target.canonicalize().ok());
         if same.is_some_and(|(source, target)| source == target) {
             return Ok(());
         }

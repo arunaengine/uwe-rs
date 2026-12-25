@@ -101,3 +101,30 @@ fn names_nextflow_inputs() {
         assert!(script.trim_end().ends_with(command), "{script}");
     }
 }
+
+/// Snakemake's storage plugins leave the query of an address out of the local path.
+#[test]
+fn names_snakemake_inputs() {
+    let address = "http://127.0.0.1:9/dir/reads.fastq?download=1";
+    let snakefile = format!(
+        "rule show:\n    input: storage.http(\"{address}\")\n    output: \"out.txt\"\n    \
+         shell: \"cat {{input}} > {{output}}\"\n"
+    );
+    let task = first_task(("Snakefile", &snakefile), &json!({}), &[]);
+    let place = ".snakemake/storage/http/127.0.0.1:9/dir/reads.fastq";
+    assert_eq!(staged(&task), [(place, address)]);
+}
+
+/// Argo gives each artifact the path that its template names.
+#[test]
+fn names_argo_inputs() {
+    let address = "https://host/dir/my%20reads.fastq?download=1";
+    let workflow = format!(
+        "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {{name: show}}\nspec:\n  \
+         entrypoint: main\n  templates:\n  - name: main\n    inputs:\n      artifacts:\n      \
+         - {{name: reads, path: /data/reads.fastq, http: {{url: '{address}'}}}}\n    \
+         container: {{image: alpine:3.20, command: [cat, /data/reads.fastq]}}\n"
+    );
+    let task = first_task(("workflow.yaml", &workflow), &json!({}), &[]);
+    assert_eq!(staged(&task), [("/data/reads.fastq", address)]);
+}

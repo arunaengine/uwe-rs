@@ -51,7 +51,10 @@ impl Backend {
         settings
             .targets
             .extend(given(&request.entry).map(str::to_owned));
-        settings.inputs = request.values.clone().map(Value::Object);
+        match request.parameters.is_empty() {
+            true => settings.inputs = request.values.clone().map(Value::Object),
+            false => settings.parameters.clone_from(&request.parameters),
+        }
         if let Some(executor) = given(&request.executor) {
             if !crate::setup::EXECUTORS.contains(&executor) {
                 return Err(Refusal::invalid(format!("uwe has no executor {executor}")));
@@ -300,7 +303,18 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         .filter(|launch| std::env::current_dir().is_ok_and(|here| here != *launch));
     // Results that no language and no option gives a place went there, not to the server.
     let placed = ["nextflow", "snakemake"].contains(&run.language.as_str());
-    let output_dir = (given.output_dir).or_else(|| elsewhere.filter(|_| !placed));
+    let output_dir = (given.output_dir).or_else(|| elsewhere.clone().filter(|_| !placed));
+    // Without typed values the language reads the words of the command line again.
+    let parameters = match &inputs {
+        Some(_) => Vec::new(),
+        None => given.params,
+    };
+    if let Some(name) = (elsewhere.as_ref()).and_then(|launch| misplaced(&parameters, launch)) {
+        return Err(Refusal::failed(format!(
+            "the parameter `{name}` of run {id} names a file from the folder that the run started \
+             in; repeat it with `uwe repeat {id}`"
+        )));
+    }
     let executor = match run.simulated {
         true => "simulator",
         false => run.executor.as_str(),
@@ -308,7 +322,6 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
     let values = match inputs.map(|inputs| inputs.values) {
         Some(Value::Object(values)) => values,
         Some(_) => Map::new(),
-        // Without typed values the parameters of the command line are texts.
         None => (run.parameters.into_iter())
             .map(|(name, value)| (name, Value::String(value)))
             .collect(),
@@ -323,12 +336,22 @@ async fn recorded(backend: &Backend, id: &str) -> Result<LaunchRequest, Refusal>
         profile: given.profiles.map(Profiles::List),
         entry: given.targets.into_iter().next(),
         values: Some(values),
+        parameters,
         no_network: Some(given.no_network),
         no_cache: Some(given.no_cache),
         default_image: given.default_image,
         output_dir: output_dir.map(|folder| folder.to_string_lossy().into_owned()),
         ..LaunchRequest::default()
     })
+}
+
+/// The first of the `parameters` that names a file from the folder `launch`, where a run started,
+/// or from that of this server, where the languages would look for it now.
+fn misplaced<'a>(parameters: &'a [(String, String)], launch: &Path) -> Option<&'a str> {
+    let found = |text: &str| launch.join(text).exists() || Path::new(text).exists();
+    (parameters.iter())
+        .find(|(_, text)| !text.is_empty() && Path::new(text).is_relative() && found(text))
+        .map(|(name, _)| name.as_str())
 }
 
 /// The defaults that the config files of the server give each of its runs.

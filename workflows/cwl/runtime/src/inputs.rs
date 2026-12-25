@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashSet;
+use std::path::Path;
 
+use cwl_parser::iri;
 use cwl_parser::model::{
     Expression, InputParameter, LoadListing, Process, SecondaryFile, Type, short_name,
 };
-use storage::address;
 
 use crate::expression::{Evaluator, Variables};
 use crate::files::{self, Access};
@@ -424,7 +425,7 @@ impl Walk<'_, '_> {
                 let (folder, last) = path.split_at(path.rfind('/').map_or(path.len(), |at| at + 1));
                 // Beside a name with escapes, the name needs its own in the address too.
                 let beside = match last.contains('%') {
-                    true => address::encode(&name).replace("%2F", "/"),
+                    true => iri::file_url(Path::new(&name)).replacen("file://", "", 1),
                     false => name.clone(),
                 };
                 let mut entry = Map::new();

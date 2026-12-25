@@ -41,6 +41,33 @@ fn normalizes_file_literals() {
 }
 
 #[test]
+fn names_web_files() {
+    let mut value = Value::parse(
+        "[{class: File, location: 'aruna://bucket/dir/my%20reads.fastq?version=v7&node=a/b'}, \
+         {class: File, location: 'https://host/reads.fastq?download=1#top'}, \
+         {class: Directory, location: 'aruna://bucket/my%20dir/?version=v7'}, \
+         {class: File, location: 'file:///data/a%3Fb%23c%2520d.txt'}]",
+    )
+    .expect("YAML");
+    normalize(&mut value).expect("valid files");
+    let files = value.as_list().expect("a list");
+    let names: Vec<_> = files.iter().map(|file| file.text("basename")).collect();
+    assert_eq!(
+        names,
+        [
+            Some("my reads.fastq"),
+            Some("reads.fastq"),
+            Some("my dir"),
+            Some("a?b#c%20d.txt")
+        ]
+    );
+    assert_eq!(files[0].text("nameroot"), Some("my reads"));
+    assert_eq!(files[0].text("nameext"), Some(".fastq"));
+    let location = "aruna://bucket/dir/my%20reads.fastq?version=v7&node=a/b";
+    assert_eq!(files[0].text("location"), Some(location));
+}
+
+#[test]
 fn resolves_job_locations() {
     let mut value = Value::parse("{f: {class: File, path: sub/x.txt}}").expect("YAML");
     resolve_locations(&mut value, "file:///work/job.yml");

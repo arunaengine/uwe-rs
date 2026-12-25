@@ -1224,10 +1224,7 @@ pub(crate) fn basename(value: &Json) -> Option<String> {
     let location = value.get("location").and_then(Json::as_str)?;
     let path = cwl_parser::iri::file_path(location).map(|path| path.to_string_lossy().into_owned());
     let path = path.unwrap_or_else(|| location.to_owned());
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .map(str::to_owned)
+    Some(workflow_graph::files::basename(&path))
 }
 
 fn join(folder: &str, name: &str) -> String {

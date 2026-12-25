@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use cwl_parser::model::{
     Expression, InputParameter, LoadListing, Process, SecondaryFile, Type, short_name,
 };
+use storage::address;
 
 use crate::expression::{Evaluator, Variables};
 use crate::files::{self, Access};
@@ -419,12 +420,18 @@ impl Walk<'_, '_> {
         let (entry, basename, given) = match name {
             Value::String(name) if name.is_empty() => return Ok(()),
             Value::String(name) => {
-                let folder = match location.rfind('/') {
-                    Some(slash) => &location[..=slash],
-                    None => location.as_str(),
+                let path = workflow_graph::files::address_path(&location);
+                let (folder, last) = path.split_at(path.rfind('/').map_or(path.len(), |at| at + 1));
+                // Beside a name with escapes, the name needs its own in the address too.
+                let beside = match last.contains('%') {
+                    true => address::encode(&name).replace("%2F", "/"),
+                    false => name.clone(),
                 };
                 let mut entry = Map::new();
-                entry.insert("location".into(), Value::String(format!("{folder}{name}")));
+                entry.insert(
+                    "location".into(),
+                    Value::String(format!("{folder}{beside}")),
+                );
                 entry.insert("basename".into(), Value::String(name.clone()));
                 entry.insert("class".into(), Value::string("File"));
                 (entry, name, false)

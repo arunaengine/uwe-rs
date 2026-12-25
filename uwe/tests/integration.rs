@@ -5,6 +5,8 @@
 mod common;
 mod targets;
 
+#[path = "addresses.rs"]
+mod addresses;
 #[path = "application.rs"]
 mod application;
 #[path = "argo_compiled.rs"]

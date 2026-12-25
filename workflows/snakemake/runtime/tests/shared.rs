@@ -1503,7 +1503,8 @@ rule sort:
     }
 }
 
-/// The same file stops the run when only a checkpoint brings its job into the plan.
+/// The same file stops the run when only a checkpoint brings its job into the plan, or shows
+/// that a job reads it while the input of its own rule is gone.
 #[test]
 fn stops_picked_incomplete() {
     let snakefile = format!(
@@ -1517,16 +1518,58 @@ rule align:
 {PICK}"#
     );
     for marks in ["incomplete", "uwe-incomplete"] {
-        for rerun in [false, true] {
+        for (rerun, gone) in [(false, false), (true, false), (false, true), (true, true)] {
             let settings = format!("rerun-incomplete: {rerun}\nallowed-rules: [all, pick, agg]\n");
             let folder = half_aligned(marks, &settings);
+            if gone {
+                std::fs::remove_file(folder.path().join("work/raw.txt")).unwrap();
+            }
             let mut driver = shared_driver(folder.path(), &snakefile);
             let mut tasks = driver.start().unwrap();
             assert_eq!(steps(&tasks), ["pick"]);
             let ended = try_end(driver.as_mut(), &mut tasks, "pick", "aligned.txt");
             let message = ended.map_or_else(|error| error.message, |()| steps(&tasks).join(" "));
             let stops = message.contains("IncompleteFilesException");
-            assert!(stops, "{marks}, {rerun}: {message}");
+            assert!(stops, "{marks}, {rerun}, {gone}: {message}");
+        }
+    }
+}
+
+/// An incomplete file that no job can make again, as the input of its rule is gone, stops the
+/// run when a job will read it or the target asks for it, and only then.
+#[test]
+fn stops_orphaned_incomplete() {
+    for (asked, sorted, stops) in [
+        ("sorted.txt", false, true),
+        ("sorted.txt", true, false),
+        ("aligned.txt", false, true),
+    ] {
+        let snakefile = format!(
+            r#"
+rule all:
+    input: "{asked}"
+rule align:
+    input: "raw.txt"
+    output: "aligned.txt"
+    shell: "unused"
+rule sort:
+    input: "aligned.txt"
+    output: "sorted.txt"
+    shell: "unused"
+"#
+        );
+        for marks in ["incomplete", "uwe-incomplete"] {
+            let folder = half_aligned(marks, "rerun-incomplete: true\n");
+            let work = folder.path().join("work");
+            std::fs::remove_file(work.join("raw.txt")).unwrap();
+            if sorted {
+                aged(&work, "sorted.txt", "sorted", 0);
+            }
+            let started = shared_driver(folder.path(), &snakefile).start();
+            let message =
+                started.map_or_else(|error| error.message, |tasks| steps(&tasks).join(" "));
+            let stopped = message.contains("IncompleteFilesException");
+            assert_eq!(stopped, stops, "{marks}, {asked}, {sorted}: {message}");
         }
     }
 }

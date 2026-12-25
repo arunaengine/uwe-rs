@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -897,6 +897,38 @@ impl Session {
             )
             .map_err(|error| driver_error(&error, &self.workdir))?,
         };
+        // An incomplete file stays so when its rule may not run or the input of its rule is
+        // gone, so no job may start on it, and no target may ask for it.
+        let marked = |file: &String| {
+            let path = self.interpreter.host.resolve(file.trim_end_matches('/'));
+            (crate::metadata::snakemake_incomplete(&self.workdir, file).is_file()
+                || crate::metadata::incomplete_path(&self.workdir, file).is_file())
+                && std::fs::symlink_metadata(path).is_ok()
+        };
+        let made = |file: &String| {
+            let mut jobs = self.order.iter().map(|job| &planner.jobs[*job]);
+            jobs.any(|job| planner.runs(job.rule) && job.output_files().contains(file))
+        };
+        let unmade: BTreeSet<String> = (self.order.iter())
+            .filter(|job| self.needrun.get(job).copied().unwrap_or(false) && !started(job))
+            .flat_map(|job| {
+                // An input function reads the files of its checkpoints.
+                let read = planner.jobs[*job].checkpoints.iter().cloned();
+                planner.jobs[*job].input_files().into_iter().chain(read)
+            })
+            .chain(self.kept.iter().cloned())
+            .filter(|file| marked(file) && !made(file))
+            .collect();
+        if !unmade.is_empty() {
+            return Err(DriverError::new(format!(
+                "IncompleteFilesException: The files below seem to be incomplete, and no job can \
+                 make them again, as `allowed-rules` excludes their rules or the inputs of their \
+                 rules are gone. If you are sure that certain files are not incomplete, remove \
+                 their records in .snakemake/incomplete and .snakemake/uwe-incomplete.\n\
+                 Incomplete files:\n{}",
+                Vec::from_iter(unmade).join("\n")
+            )));
+        }
         crate::pipes::components(
             planner,
             &self.order,

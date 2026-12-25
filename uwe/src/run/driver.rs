@@ -185,6 +185,11 @@ pub(crate) fn driver(
                     })
                 },
             };
+            // Snakemake blocks share the local JavaScript worker of the CWL blocks.
+            if settings.cwl.javascript.worker.is_some() {
+                let shared = settings.cwl.javascript.clone();
+                settings.snakemake.settings.javascript_worker = Some(shared);
+            }
             wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
             wir_runtime::nextflow::register(&mut settings.adapters, settings.nextflow.clone());
             let downloads = setup.cache_directory().join("downloads");

@@ -1318,6 +1318,7 @@ impl Session {
             cwl_runtime::JavaScriptSettings::new(settings.engine.clone(), cancel.clone())
         });
         javascript.journals = settings.journals.clone();
+        javascript.bind_cancel(cancel.clone());
         self.cwl_javascript = Some((javascript, cancel.clone()));
         let mut folders = vec![self.workdir.clone()];
         if let Some(folder) = self.snakefile.parent() {

@@ -208,20 +208,22 @@ async fn jobs_share_worker() {
                  inputs: {sizes: {type: 'int[]', default: [1, 2, 3, 4]}}\noutputs: []\n\
                  steps:\n  each:\n    run: main.cwl\n    scatter: size\n    \
                  in: {size: sizes}\n    out: []\n";
-    let block = |name: &str| {
-        json!({"path": name, "kind": {"native": {"source": "rules", "language": "snakemake"}},
+    let block = |name: &str, source: &str, language: &str| {
+        json!({"path": name, "kind": {"native": {"source": source, "language": language}},
             "inputs": [], "outputs": []})
     };
     let blocks = json!({"wir_version": "0.1", "entry": "main",
-        "sources": [{"id": "rules", "language": "snakemake", "location": "Snakefile"}],
+        "sources": [{"id": "rules", "language": "snakemake", "location": "Snakefile"},
+            {"id": "steps", "language": "cwl", "location": "steps.cwl"}],
         "graphs": [{"name": "main", "inputs": [], "outputs": [], "edges": [],
-            "ops": [block("one"), block("two")]}]});
+            "ops": [block("one", "rules", "snakemake"), block("two", "rules", "snakemake"),
+                block("three", "steps", "cwl")]}]});
     let rules = "rule all:\n    input: [f'{n}.txt' for n in range(4)]\nrule each:\n    \
                  output: touch('{n}.txt')\n    params: size=1\n    cwl: 'main.cwl'\n";
     for (name, text, jobs) in [
         ("steps.cwl", steps, 4),
         ("Snakefile", rules, 4),
-        ("blocks.wir.json", &blocks.to_string(), 8),
+        ("blocks.wir.json", &blocks.to_string(), 12),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut request = request(root.path(), tool);
@@ -232,6 +234,7 @@ async fn jobs_share_worker() {
             counts: Mutex::default(),
         });
         std::fs::write(root.path().join("Snakefile"), rules).unwrap();
+        std::fs::write(root.path().join("steps.cwl"), steps).unwrap();
         std::fs::write(root.path().join(name), text).unwrap();
         request.policy = uwe::application::Policy::Relaxed;
         request.settings.target = root.path().join(name);

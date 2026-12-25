@@ -609,3 +609,49 @@ fn resumes_other_entry() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A resume of an edited pipeline, or one with another parameter, runs what it asks for and
+/// takes the tasks that stayed the same.
+#[test]
+fn resumes_edited_pipelines() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    input:\n    val word\n    output:\n    stdout\n    script:\n    \
+             \"echo {name} ${{word}}\"\n}}\n"
+        )
+    };
+    let (one, two) = (process("ONE"), process("TWO"));
+    let first = format!("params.word = 'a'\n{one}workflow {{ ONE(params.word) }}\n");
+    let second =
+        format!("params.word = 'a'\n{one}{two}workflow {{ ONE('a')\n TWO(params.word) }}\n");
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let (root, cache) = (folder.path(), folder.path().join("cache"));
+    let run = |text: &str, more: &[&str]| -> Vec<(String, bool)> {
+        std::fs::write(root.join("main.nf"), text).expect("writes the pipeline");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", "main.nf"])
+            .args(more)
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .expect("runs uwe");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let database = run_database::Database::open(&cache.join("uwe/runs.sqlite"))
+            .expect("opens the run database");
+        let run = database.runs(1).expect("lists the runs").remove(0).id;
+        let tasks = database.tasks(&run).expect("reads the tasks");
+        (tasks.into_iter())
+            .map(|task| (task.step, task.reused.is_some()))
+            .collect()
+    };
+    let step = |name: &str, reused: bool| (name.to_owned(), reused);
+    assert_eq!(run(&first, &[]), [step("ONE", false)]);
+    assert_eq!(run(&first, &["-resume"]), [step("ONE", true)]);
+    assert_eq!(
+        run(&second, &["-resume"]),
+        [step("ONE", true), step("TWO", false)]
+    );
+    let other = run(&second, &["-resume", "--word", "b"]);
+    assert_eq!(other, [step("ONE", true), step("TWO", false)]);
+}

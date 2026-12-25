@@ -162,7 +162,7 @@ pub fn document(
         pruned(&folder, &recorded);
     }
     // A resume of the same pipeline runs the document of the run it continues.
-    let (mut ran, resumes) = resumed(arguments, target, language, path.clone())?;
+    let (mut ran, resumes) = resumed(arguments, target, language, (path.clone(), &document))?;
     let launch = match (language, resumes.clone()) {
         (Language::Snakemake, Some(earlier)) => Some(first_launch(arguments, earlier)?),
         (_, earlier) => earlier,
@@ -369,7 +369,7 @@ fn resumed(
     arguments: &Arguments,
     target: &Path,
     language: Language,
-    compiled: PathBuf,
+    (compiled, new): (PathBuf, &wir::Document),
 ) -> Result<(PathBuf, Option<String>), Failure> {
     // Without an earlier compiled run of this workflow, the run checks the resume itself.
     let Some((earlier, ran)) = continued(arguments, target, language)? else {
@@ -403,7 +403,15 @@ fn resumed(
     // Only a Nextflow pipeline may compile into another document for the same request, as with
     // the time. Any other new document is what this run asks for, like the memory it may use.
     let given = crate::arguments::parse_recorded(&earlier.arguments).unwrap_or_default();
-    if language != Language::Nextflow || given.targets != arguments.targets {
+    // The source `run` pins values that may hold the time; every other one is a file.
+    let files = |document: &wir::Document| -> Vec<_> {
+        let files = document.sources.iter().filter(|source| source.id != "run");
+        files.cloned().collect()
+    };
+    let same = given.targets == arguments.targets
+        && earlier.parameters == arguments.params
+        && files(&document) == files(new);
+    if language != Language::Nextflow || !same {
         return Ok((compiled, Some(earlier.id)));
     }
     // A config file that held a secret was read where it was, and is gone with its run.

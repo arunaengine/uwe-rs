@@ -4,6 +4,7 @@
 
 use indexmap::IndexMap;
 use wdl_analysis::types::Type;
+use workflow_graph::files::basename;
 
 use crate::expression::{Environment, Error, Stream, equal};
 use crate::value::Value;
@@ -46,12 +47,16 @@ pub fn call(name: &str, arguments: Vec<Value>, env: &mut dyn Environment) -> Res
             regex(&text(pattern)?)?.is_match(&text(input)?),
         )),
         ("basename", [path, rest @ ..]) if rest.len() <= 1 => {
-            let path = text(path)?;
-            let mut name = path
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or_default();
+            let named = match path {
+                Value::File(file) | Value::Directory(file) => basename(file),
+                // A text is no address of a file, so it keeps what looks like a query.
+                other => {
+                    let path = text(other)?;
+                    let name = path.trim_end_matches('/').rsplit('/').next();
+                    name.unwrap_or_default().to_owned()
+                }
+            };
+            let mut name = named.as_str();
             if let [suffix] = rest {
                 let suffix = text(suffix)?;
                 name = name.strip_suffix(suffix.as_str()).unwrap_or(name);

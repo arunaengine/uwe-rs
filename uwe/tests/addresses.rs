@@ -59,3 +59,29 @@ fn names_cwl_inputs() {
     let command = json!(["echo", "my reads.fastq", "my reads", ".fastq", place]);
     assert_eq!(task["command"], command);
 }
+
+#[test]
+fn names_wdl_inputs() {
+    let workflow = "version 1.1\nworkflow check {\n  input { File reads File index }\n  \
+                    call show { input: reads = reads, index = index, \
+                    name = basename(reads, \".fastq\") }\n}\n\
+                    task show {\n  input { File reads File index String name }\n  \
+                    command <<< echo '~{name}' '~{basename(reads)}' '~{reads}' >>>\n}\n";
+    let index = "aruna://bucket/dir/my%20reads.fastq.idx?version=v8";
+    let inputs = json!({"check.reads": READS, "check.index": index});
+    let task = first_task(("main.wdl", workflow), &inputs, &["inputs.json"]);
+    let mut places = staged(&task);
+    places.sort_unstable();
+    assert_eq!(
+        places,
+        [
+            ("inputs/0/my reads.fastq", READS),
+            ("inputs/0/my reads.fastq.idx", index)
+        ]
+    );
+    let words = task["command"].to_string();
+    assert!(
+        words.contains("'my reads' 'my reads.fastq' '/@uwe@/inputs/0/my reads.fastq'"),
+        "{words}"
+    );
+}

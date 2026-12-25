@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use workflow_graph::files::address_path;
+
 /// Stands for the work folder in the paths that a task sees, as each executor picks its own.
 /// The task puts the real path in its place as it starts, so its cache key stays the same.
 /// Nobody writes this path by chance, it needs no quotes, and it is short for long commands.
@@ -57,7 +59,8 @@ fn plain(source: &str) -> String {
 /// The folder that a file comes from. The runner of a lowered task copies outputs to
 /// `.wdl/out/<output>/<number>`, with `-<checksum>` for a folder below the work folder.
 fn parent(source: &str) -> String {
-    let folder = source.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let path = address_path(source);
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
     match folder.rsplit_once("/.wdl/out/") {
         Some((work, copy)) => match copy.rsplit_once('-') {
             Some((_, checksum)) => format!("{work}-{checksum}"),
@@ -91,6 +94,18 @@ mod tests {
         );
         let remote = folders(&["s3://b/a/x.bam", "s3://b/x.bam", "s3://b/a/x.bai"]);
         assert_eq!(remote, ["inputs/0", "inputs/1", "inputs/0"]);
+    }
+
+    #[test]
+    fn versions_stay_apart() {
+        let mut places = Places::default();
+        let mut folder = |source: &str, name: &str| places.folder(source, name);
+        assert_eq!(
+            folder("s3://b/x.bam?version=1&node=p/q", "x.bam"),
+            "inputs/0"
+        );
+        assert_eq!(folder("s3://b/x.bai?version=2", "x.bai"), "inputs/0");
+        assert_eq!(folder("s3://b/x.bam?version=3", "x.bam"), "inputs/1");
     }
 
     #[test]

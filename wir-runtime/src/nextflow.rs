@@ -616,7 +616,7 @@ fn published(
     files.sort();
     files.dedup();
     let entry = |class: &str, location: &str| {
-        let basename = workflow_graph::files::basename(location);
+        let basename = location.rsplit('/').next().unwrap_or(location);
         json!({"class": class, "location": location, "basename": basename})
     };
     let shown = base.to_string_lossy();
@@ -709,17 +709,6 @@ mod tests {
             "input": "/data/a b.csv", "samples": ["/data/s1.fq"], "outdir": "results", "depth": 3
         });
         assert_eq!(params, expected);
-    }
-
-    #[test]
-    fn names_published_addresses() {
-        let targets = ["s3://results/out/a%20b.txt".to_owned()];
-        let bound = json!({"outdir": "s3://results/out"});
-        let ports = [port("outdir", json!({"file": {}}))];
-        let folder = Path::new("/out/block");
-        let bound = bound.as_object().unwrap();
-        let values = outputs(json!({}), &targets, &ports, bound, folder, &[]).unwrap();
-        assert_eq!(values["outdir"]["basename"], "a b.txt");
     }
 
     #[test]

@@ -258,7 +258,7 @@ fn names_address_files() {
         ..Launch::default()
     };
     let mut driver = WdlDriver::new(&launch, Options::default()).expect("a driver");
-    let mut simulator = Simulator::new(&root.join("simulator"));
+    let mut simulator = Simulator::new(root.join("simulator"));
     let options = RunOptions {
         max_pending: 8,
         order: Order::AsAsked,

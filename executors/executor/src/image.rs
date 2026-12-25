@@ -11,7 +11,7 @@ use tracing::instrument::WithSubscriber;
 
 use crate::credentials::Credential;
 
-use crate::engine::ContainerEngine;
+use crate::engine::{ContainerEngine, EngineKind};
 use crate::job::ExecutorError;
 
 /// The engine operation that creates a locally available image from an archive.
@@ -192,20 +192,14 @@ impl ContainerEngine {
         let found = crate::credentials::lookup(&parsed.registry)
             .map_err(|error| self.image_error(&error))?;
         let hint = found.hint();
-        let mut credentials = DockerCredentials {
-            serveraddress: Some(parsed.registry.clone()),
-            ..Default::default()
-        };
-        match found.credential {
-            Some(Credential::Basic(username, password)) => {
-                credentials.username = Some(username);
-                credentials.password = Some(password);
-            }
-            Some(Credential::Bearer(token)) => credentials.registrytoken = Some(token),
-            Some(Credential::Identity(token)) => credentials.identitytoken = Some(token),
+        let credentials = match &found.credential {
+            Some(credential) => docker_credentials(&parsed.registry, credential),
             None if found.helper => return Err(self.image_error(hint)),
-            None => {}
-        }
+            None => DockerCredentials {
+                serveraddress: Some(parsed.registry.clone()),
+                ..Default::default()
+            },
+        };
         // Answers of the registry may hold secrets, so errors name none of their details.
         let rejected = || self.image_error(&format!("pushing to {repository} failed{hint}"));
         let push = async {
@@ -367,19 +361,57 @@ async fn pull(
     reference: &str,
     platform: Option<&str>,
 ) -> Result<(), ExecutorError> {
+    let parsed = crate::registry::Reference::parse(reference);
+    // Podman may be set up to take a short name from another registry than Docker Hub, which
+    // must not get the login of Docker Hub.
+    let host = parsed.name.split_once('/').map(|(host, _)| host);
+    let hosts = ["docker.io", "index.docker.io", "registry-1.docker.io"];
+    let short = parsed.registry == hosts[2] && !host.is_some_and(|host| hosts.contains(&host));
+    let (found, lookup_error) = match crate::credentials::lookup(&parsed.registry) {
+        Ok(found) if short && found.credential.is_some() && engine.kind == EngineKind::Podman => {
+            let problem = "uwe sends the login of Docker Hub only for a name with `docker.io/`";
+            (
+                crate::credentials::Found::default(),
+                Some(problem.to_owned()),
+            )
+        }
+        Ok(found) => (found, None),
+        Err(error) => (crate::credentials::Found::default(), Some(error)),
+    };
+    let credentials = found
+        .credential
+        .as_ref()
+        .map(|credential| docker_credentials(&parsed.registry, credential));
     let options = CreateImageOptions {
         from_image: Some(tagged(reference)),
         platform: platform.unwrap_or_default().to_owned(),
         ..CreateImageOptions::default()
     };
-    let mut progress = engine.client().create_image(Some(options), None, None);
+    let explain =
+        |message: String| match (&lookup_error, found.helper && found.credential.is_none()) {
+            (Some(problem), _) => format!("{message}; {problem}"),
+            (None, true) => format!("{message}{}", found.hint()),
+            (None, false) => message,
+        };
+    let mut progress = engine
+        .client()
+        .create_image(Some(options), None, credentials);
     while let Some(step) = progress.next().await {
-        let step = step.map_err(|error| failed(engine, error))?;
+        let step = step.map_err(|error| {
+            let text = error.to_string();
+            if missing(&text) {
+                return ExecutorError::MissingImage {
+                    image: reference.to_owned(),
+                    reason: explain(text),
+                };
+            }
+            failed(engine, error)
+        })?;
         if let Some(error) = step.error_detail.and_then(|detail| detail.message) {
             if missing(&error) {
                 return Err(ExecutorError::MissingImage {
                     image: reference.to_owned(),
-                    reason: error,
+                    reason: explain(error),
                 });
             }
             return Err(ExecutorError::Engine {
@@ -389,6 +421,22 @@ async fn pull(
         }
     }
     Ok(())
+}
+
+fn docker_credentials(registry: &str, credential: &Credential) -> DockerCredentials {
+    let mut credentials = DockerCredentials {
+        serveraddress: Some(registry.to_owned()),
+        ..Default::default()
+    };
+    match credential {
+        Credential::Basic(username, password) => {
+            credentials.username = Some(username.clone());
+            credentials.password = Some(password.clone());
+        }
+        Credential::Bearer(token) => credentials.registrytoken = Some(token.clone()),
+        Credential::Identity(token) => credentials.identitytoken = Some(token.clone()),
+    }
+    credentials
 }
 
 /// The reference with `:latest` when it names no tag or digest, as `docker pull` does;
@@ -655,5 +703,167 @@ mod tests {
             Some("index.docker.io/debian@sha256:ab")
         );
         assert_eq!(pinned("built", &[]), None);
+    }
+
+    /// The login goes along with a pull, but not with a short name that Podman may look up at
+    /// another registry than Docker Hub.
+    #[tokio::test]
+    async fn pulls_with_credentials() {
+        let podman = "{\"Components\":[{\"Name\":\"Podman Engine\",\"Version\":\"5\"}]}";
+        let config = config_file::ConfigFile::parse(
+            "[registry.\"private.example.org\"]\ntoken = \"configured\"\n\
+             [registry.\"registry-1.docker.io\"]\ntoken = \"configured\"\n",
+            std::path::Path::new("config.toml"),
+        )
+        .unwrap();
+        for (version, image, sent) in [
+            ("{}", "private.example.org/team/tool:1", true),
+            ("{}", "team/tool:1", true),
+            (podman, "docker.io/team/tool:1", true),
+            (podman, "team/tool:1", false),
+            (podman, "tool.docker.io:1", false),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = folder.path().join("engine.sock");
+            let server = mock_pull(&socket, version, "{\"status\":\"pulled\"}\n");
+            let registry = crate::credentials::Registry::from_config(&config)
+                .unwrap()
+                .without_files();
+            let engine = ContainerEngine::connect(socket.to_str().unwrap())
+                .await
+                .unwrap();
+            let pulled = registry.scope(pull(&engine, image, None)).await;
+            pulled.unwrap();
+            let text = server.join().unwrap().map(|encoded| {
+                let decoded = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, &encoded)
+                    .or_else(|_| {
+                        base64::Engine::decode(&base64::prelude::BASE64_URL_SAFE, &encoded)
+                    });
+                String::from_utf8(decoded.unwrap()).unwrap()
+            });
+            let login = text.is_some_and(|text| text.contains("\"configured\""));
+            assert_eq!(login, sent, "{image}");
+        }
+    }
+
+    fn mock_pull(
+        socket: &std::path::Path,
+        version: &'static str,
+        reply: &'static str,
+    ) -> std::thread::JoinHandle<Option<String>> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let path = first
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("x-registry-auth")
+                    {
+                        auth = Some(value.trim().to_owned());
+                    }
+                }
+                let body = if path.contains("/images/create?") {
+                    reply
+                } else if path.ends_with("/version") {
+                    version
+                } else {
+                    "{}"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                if path.contains("/images/create?") {
+                    return auth;
+                }
+            }
+            None
+        })
+    }
+
+    fn run_broken_login(test: &str) -> bool {
+        if std::env::var_os("UWE_TEST_BROKEN_LOGIN").is_some() {
+            return true;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("config.json"), "{broken").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env("UWE_TEST_BROKEN_LOGIN", "1")
+            .env("DOCKER_CONFIG", folder.path())
+            .env("HOME", folder.path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
+        );
+        false
+    }
+
+    #[tokio::test]
+    async fn ignores_broken_login() {
+        if !run_broken_login("image::tests::ignores_broken_login") {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("engine.sock");
+        let server = mock_pull(&socket, "{}", "{\"status\":\"pulled\"}\n");
+        let engine = ContainerEngine::connect(socket.to_str().unwrap())
+            .await
+            .unwrap();
+        pull(&engine, "debian:12", None)
+            .await
+            .expect("pulls public image despite broken login file");
+        assert_eq!(server.join().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reports_broken_login() {
+        if !run_broken_login("image::tests::reports_broken_login") {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("engine.sock");
+        let reply = "{\"errorDetail\":{\"message\":\"pull access denied for private.example.org/team/tool:1\"}}\n";
+        let server = mock_pull(&socket, "{}", reply);
+        let engine = ContainerEngine::connect(socket.to_str().unwrap())
+            .await
+            .unwrap();
+        let error = pull(&engine, "private.example.org/team/tool:1", None)
+            .await
+            .expect_err("registry refuses");
+        assert!(
+            matches!(error, ExecutorError::MissingImage { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("pull access denied"), "{message}");
+        assert!(
+            message.contains("invalid registry credential file"),
+            "{message}"
+        );
+        assert_eq!(server.join().unwrap(), None);
     }
 }

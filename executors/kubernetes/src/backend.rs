@@ -683,8 +683,11 @@ impl KubernetesBackend {
             *prepared = None;
             return Err(error);
         }
-        if journal["collect"] == true && ended.is_ok() {
-            if Finished::from_control(root.to_owned())?.exit_code.is_none() {
+        if let Ok(ended) = &ended
+            && journal["collect"] == true
+        {
+            let recorded = Finished::from_control(root.to_owned())?.exit_code;
+            if recorded.is_none() && outcome(None, ended, limits.seconds).is_err() {
                 return Err(unresolved(
                     root,
                     "the output capture has no valid exit record",
@@ -1648,5 +1651,170 @@ mod tests {
             .expect("a result");
         assert_eq!(finished.exit_code, Some(0));
         assert_eq!(finished.usage.and_then(|usage| usage.oom_kills), Some(1));
+    }
+
+    #[tokio::test]
+    async fn reports_killed_remote() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let (status, reply) = if first.starts_with("POST ") && first.contains("/jobs") {
+                    let mut job: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    job["metadata"]["uid"] = serde_json::json!("uid-1");
+                    ("201 Created", job.to_string())
+                } else if first.contains("/pods") && first.contains("uwe.dev") {
+                    let pod = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "PodList",
+                        "metadata": {},
+                        "items": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Pod",
+                                "metadata": {"name": "pod-oom", "labels": {"job-name": "uwe-attempt-oom"}},
+                                "status": {
+                                    "phase": "Failed",
+                                    "containerStatuses": [{
+                                        "name": "task",
+                                        "ready": false,
+                                        "restartCount": 0,
+                                        "image": "test",
+                                        "imageID": "",
+                                        "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}
+                                    }]
+                                }
+                            },
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Pod",
+                                "metadata": {"name": "pod-time", "labels": {"job-name": "uwe-attempt-time"}},
+                                "status": {
+                                    "phase": "Failed",
+                                    "reason": "DeadlineExceeded"
+                                }
+                            }
+                        ]
+                    });
+                    ("200 OK", pod.to_string())
+                } else if first.contains("/pods") {
+                    (
+                        "200 OK",
+                        "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{},\"items\":[]}"
+                            .into(),
+                    )
+                } else if first.starts_with("GET ") && first.contains("/jobs/") {
+                    (
+                        "404 Not Found",
+                        "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"message\":\"not found\",\"reason\":\"NotFound\",\"code\":404}"
+                            .into(),
+                    )
+                } else {
+                    ("200 OK", "{}".into())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("kubeconfig");
+        std::fs::write(
+            &config,
+            format!("apiVersion: v1\nkind: Config\ncurrent-context: test\nclusters:\n- name: test\n  cluster:\n    server: {address}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\nusers:\n- name: test\n  user: {{}}\n"),
+        )
+        .unwrap();
+        let cluster = Cluster::connect(&config, None).await.unwrap();
+        let scratch = folder.path().join("scratch");
+        let objects = content_store::Store::local(&folder.path().join("stage")).unwrap();
+        let stage = executor::remote::RemoteStage {
+            objects: objects.clone(),
+            expiry: Duration::from_secs(60),
+            max_outputs: 10,
+            credentials: false,
+            cleanup: true,
+            multipart: None,
+        };
+        let kubedal = crate::staging::Kubedal {
+            driver: "kubedal.test".into(),
+            data_node: "node".into(),
+            namespace: None,
+            upload: Duration::from_millis(50),
+            helper: None,
+            promote: false,
+        };
+        let mut backend = KubernetesBackend::new(cluster, scratch.clone());
+        backend.poll = Duration::from_millis(10);
+        backend.configs =
+            ImageConfigs::known([("test".into(), executor::registry::ImageConfig::default())]);
+        backend.remote = Some(PodStaging {
+            stage,
+            via: crate::staging::Via::Kubedal(kubedal),
+        });
+        let spec: TaskSpec = serde_json::from_value(serde_json::json!({
+            "format": task_model::FORMAT, "namespace": "",
+            "image": {"reference": "test", "platform": null},
+            "arguments": ["true"], "workdir": null, "environment": {},
+            "inputs": [], "outputs": [], "stdin": null,
+        }))
+        .unwrap();
+        let staging = executor::Staging::default();
+        let placement = task_model::Placement::default();
+        let job = Job {
+            name: "attempt-oom",
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        let oom = backend
+            .run(job, &CancellationToken::new())
+            .await
+            .expect("OOM-killed attempt returns exit 137");
+        assert_eq!(oom.exit_code, Some(137));
+        let note = std::fs::read_to_string(oom.root.join(CONTROL).join(STDERR)).unwrap();
+        assert!(note.contains("lack of memory"), "{note}");
+        assert!(!scratch.join("attempt-oom/remote.json").exists());
+        assert!(!scratch.join("remote-pending/attempt-oom").exists());
+        let job = Job {
+            name: "attempt-time",
+            spec: &spec,
+            staging: &staging,
+            placement: &placement,
+        };
+        let late = backend
+            .run(job, &CancellationToken::new())
+            .await
+            .expect("timed-out attempt returns exit 143");
+        assert_eq!(late.exit_code, Some(143));
+        let note = std::fs::read_to_string(late.root.join(CONTROL).join(STDERR)).unwrap();
+        assert!(note.contains("longer than Kubernetes allows"), "{note}");
+        assert!(!scratch.join("attempt-time/remote.json").exists());
+        assert!(!scratch.join("remote-pending/attempt-time").exists());
+        assert!(objects.objects("attempts/").await.unwrap().is_empty());
     }
 }

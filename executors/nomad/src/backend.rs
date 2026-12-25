@@ -126,10 +126,19 @@ impl Backend for NomadBackend {
         self.admit(job, &spec)?;
         executor::batch::admit("Nomad", &spec, &self.configs).await?;
         let image = spec.image.as_ref().ok_or(ExecutorError::NoImage)?;
-        if spec.arguments.is_empty() {
-            // Nomad runs the entrypoint of the image around the command of the job.
-            let config = self.configs.get(&image.reference).await?;
-            spec.arguments = config.cmd.clone();
+        if !spec.replaces_entrypoint || spec.arguments.is_empty() {
+            match self.configs.get(&image.reference).await {
+                Ok(config) => {
+                    spec.arguments = config.command(&job.spec.arguments);
+                    spec.replaces_entrypoint = true;
+                }
+                // The nodes may read a registry that this machine cannot. The image then keeps
+                // its entrypoint, which runs the wrapper of the task.
+                Err(error) if !spec.arguments.is_empty() => {
+                    tracing::debug!(%error, "the entrypoint of the image is not known");
+                }
+                Err(error) => return Err(error),
+            }
         }
         if spec.arguments.is_empty() {
             return Err(ExecutorError::NoCommand(image.reference.clone()));
@@ -241,6 +250,7 @@ impl NomadBackend {
             attempt: job.name,
             image: &image.reference,
             command,
+            replaces_entrypoint: spec.replaces_entrypoint,
             work_dir: run.start(),
             user: Some(format!("{}:{}", owner.uid(), owner.gid())),
             mounts: binds,
@@ -355,6 +365,7 @@ impl NomadBackend {
             attempt: job.name,
             image: &image.reference,
             command,
+            replaces_entrypoint: spec.replaces_entrypoint,
             work_dir: None,
             user: None,
             mounts,
@@ -547,10 +558,28 @@ fn api(error: NomadError) -> ExecutorError {
 impl RemoteJobs for NomadBackend {
     fn state<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<JobState>, String>> {
         Box::pin(async move {
-            let allocations = self.client.allocations(id).await;
-            let allocations = allocations.map_err(|error| error.to_string())?;
+            let allocations = match self.client.allocations(id).await {
+                Ok(allocations) => allocations,
+                Err(error) if error.status() == Some(404) => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+            };
             let (state, ended) = match seen(&allocations) {
-                Seen::Unplaced => ("unplaced", false),
+                Seen::Unplaced => {
+                    let Some(job) = self
+                        .client
+                        .job(id)
+                        .await
+                        .map_err(|error| error.to_string())?
+                    else {
+                        return Ok(None);
+                    };
+                    let dead = job["Status"] == "dead" || job["Stop"] == true;
+                    if dead {
+                        ("dead", true)
+                    } else {
+                        ("unplaced", false)
+                    }
+                }
                 Seen::Pending => ("pending", false),
                 Seen::Running => ("running", false),
                 Seen::Ended(_) => ("dead", true),
@@ -576,5 +605,78 @@ impl RemoteJobs for NomadBackend {
         let namespace = client.namespace.as_deref().unwrap_or_default();
         let region = client.region.as_deref().unwrap_or_default();
         format!("{} namespace {namespace} region {region}", client.address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn reports_stopped_jobs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or_default();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = match path {
+                    "/v1/job/uwe-purged/allocations"
+                    | "/v1/job/uwe-dead/allocations"
+                    | "/v1/job/uwe-pending/allocations" => ("200 OK", "[]"),
+                    "/v1/job/uwe-purged" => ("404 Not Found", "job not found"),
+                    "/v1/job/uwe-dead" => {
+                        ("200 OK", r#"{"ID":"uwe-dead","Status":"dead","Stop":true}"#)
+                    }
+                    "/v1/job/uwe-pending" => (
+                        "200 OK",
+                        r#"{"ID":"uwe-pending","Status":"pending","Stop":false}"#,
+                    ),
+                    _ => ("404 Not Found", "unexpected"),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let client = Client::new(&address, None, None, None);
+        let backend = NomadBackend::new(
+            client,
+            Settings::default(),
+            folder.path().to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(backend.state("uwe-purged").await.unwrap(), None);
+        let dead = backend
+            .state("uwe-dead")
+            .await
+            .unwrap()
+            .expect("dead job state");
+        assert!(dead.ended);
+        let pending = backend
+            .state("uwe-pending")
+            .await
+            .unwrap()
+            .expect("pending job state");
+        assert!(!pending.ended);
     }
 }

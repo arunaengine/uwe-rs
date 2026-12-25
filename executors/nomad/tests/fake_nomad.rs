@@ -82,6 +82,10 @@ fn backend(folder: &Path, settings: Settings, stage: bool) -> NomadBackend {
     let scratch = folder.join("scratch");
     let mut backend = NomadBackend::new(client, settings, scratch, stage, None).expect("a backend");
     backend.staging_time = Duration::ZERO;
+    backend.configs = executor::registry::ImageConfigs::known([(
+        IMAGE.into(),
+        executor::registry::ImageConfig::default(),
+    )]);
     backend
 }
 

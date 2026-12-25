@@ -12,8 +12,9 @@ use std::path::Path;
 use fake::FakeNomad;
 use sha2::Digest;
 
+/// No registry answers at the address of the image, as only the nodes may read it.
 const SCRIPT: &str = "process UPPER {
-    container 'ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+    container '127.0.0.1:1/ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     cpus 2
     memory '3 GB'
     input:

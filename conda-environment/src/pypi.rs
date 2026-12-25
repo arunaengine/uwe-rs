@@ -102,11 +102,19 @@ impl Target {
         let tags = &parts[parts.len() - 3..];
         let minor = self.python.release()[1];
         let cpython = format!("cp3{minor}");
-        let generic = format!("py3{minor}");
         let compatible = tags[0].split('.').any(|tag| {
             tags[1].split('.').any(|abi| {
                 (tag == cpython && (abi == cpython || abi == "none" || abi == "abi3"))
-                    || ((tag == "py3" || tag == generic) && abi == "none")
+                    || (abi == "none"
+                        && (tag == "py3"
+                            || tag
+                                .strip_prefix("py3")
+                                .filter(|value| {
+                                    value.bytes().all(|byte| byte.is_ascii_digit())
+                                        && (*value == "0" || !value.starts_with('0'))
+                                })
+                                .and_then(|value| value.parse::<u64>().ok())
+                                .is_some_and(|value| value <= minor)))
                     || (abi == "abi3"
                         && tag
                             .strip_prefix("cp3")

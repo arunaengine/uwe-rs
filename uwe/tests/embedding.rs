@@ -1116,6 +1116,68 @@ async fn runs_host_executor() {
     assert!(failure.message.contains("not both"), "{}", failure.message);
 }
 
+/// A backend of the host that says which variables and scripts its tasks get.
+#[derive(Default)]
+struct TellingBackend(std::sync::Mutex<Vec<String>>);
+
+impl executor::Backend for TellingBackend {
+    async fn pin(&self, _image: &str) -> Result<Option<String>, executor::ExecutorError> {
+        Ok(None)
+    }
+
+    async fn run(
+        &self,
+        job: executor::Job<'_>,
+        _cancel: &executor::CancellationToken,
+    ) -> Result<executor::Finished, executor::ExecutorError> {
+        let mut told = format!("{:?}", job.spec);
+        for input in &job.staging.inputs {
+            told.push_str(&std::fs::read_to_string(&input.source).unwrap_or_default());
+        }
+        self.0.lock().unwrap().push(told);
+        Err(executor::ExecutorError::Unsupported("told".into()))
+    }
+}
+
+/// The backend of a host gets the names of the secrets that a process asks for, when it says that
+/// it sets them, and no script of the task reads a file of values.
+#[tokio::test]
+async fn names_process_secrets() {
+    let root = tempfile::tempdir().unwrap();
+    let script = "process USE {\n    container 'tool:1'\n    secret 'TOKEN'\n\n    script:\n    \
+                  'test -n \"$TOKEN\"'\n}\n\nworkflow { USE() }\n";
+    std::fs::write(root.path().join("main.nf"), script).unwrap();
+    for sets in [false, true] {
+        let backend = std::sync::Arc::new(TellingBackend::default());
+        let mut host = uwe::run::HostExecutor::new(backend.clone());
+        if sets {
+            host = host.with_secrets();
+        }
+        let mut settings = Settings::new(root.path().join("main.nf"));
+        settings.host_executor = Some(host);
+        settings.database = Some(root.path().join("runs.sqlite"));
+        settings.store = Some(root.path().join("store").to_string_lossy().into_owned());
+        settings.cache_folder = Some(root.path().join("cache"));
+        settings.print = false;
+        let mut request = RunRequest::new(settings);
+        request.policy = uwe::application::Policy::Relaxed;
+        let failed = match request.run().await {
+            Ok(run) => run.execution.error.map(|error| error.to_string()),
+            Err(failure) => Some(failure.message),
+        };
+        let failed = failed.expect("the backend refuses every task");
+        let told = backend.0.lock().unwrap().join("\n");
+        if !sets {
+            assert!(failed.contains("requires the local executor"), "{failed}");
+            assert_eq!(told, "");
+            continue;
+        }
+        assert!(told.contains(uwe::run::SECRET_NAMES), "{failed}: {told}");
+        assert!(told.contains("TOKEN"), "{told}");
+        assert!(!told.contains("/run/uwe/secrets"), "{told}");
+    }
+}
+
 /// A run takes the digests that the host pins images to; it resolves the other images itself
 /// and records how each one ran, as a repeat reads it.
 #[tokio::test]

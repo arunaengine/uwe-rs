@@ -729,7 +729,8 @@ impl Planner {
         };
         // An update may read the old version of its own output.
         if let Some(target) = target
-            && job.input_files().iter().any(|file| file == target)
+            && (job.input.values.iter())
+                .any(|value| value.as_str() == Some(target) && value.tag("before_update").is_none())
         {
             return Err(Failure::Cycle(format!(
                 "Rule {} consumes its own output {target}",

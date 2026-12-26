@@ -238,3 +238,13 @@ fn finishes_running_tasks() {
         assert!(error.message.contains("exit status (1)"), "{error}");
     }
 }
+
+/// A `storeDir` whose path has a folder `collect-file` is a folder of the user.
+#[test]
+fn keeps_collected_folders() {
+    let script = "workflow {\n    channel.of('a')\n        \
+                  .collectFile(name: 'all.txt', storeDir: \"${launchDir}/collect-file/kept\")\n}\n";
+    let directory = tempfile::tempdir().unwrap();
+    let found = delivered(directory.path(), script, false);
+    assert_eq!(found, ["/collect-file/kept/all.txt"]);
+}

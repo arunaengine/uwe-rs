@@ -196,7 +196,7 @@ pub fn collect_file(node: &CollectFile) -> Result<Kind, String> {
     Ok(Kind::CollectFile {
         callback: callback(&node.closure)?,
         name: node.name.clone(),
-        directory: node.directory.uri(),
+        directory: node.chosen.then(|| node.directory.uri()),
         new_line: node.new_line,
         sort: order(&node.sort)?,
         skip: node.skip,

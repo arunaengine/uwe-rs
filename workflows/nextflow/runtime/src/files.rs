@@ -22,6 +22,8 @@ pub(crate) struct CollectFile {
     pub name: Option<String>,
     /// Where the files go: `storeDir`, else a directory of this operator below `workDir`.
     pub directory: PathValue,
+    /// Whether the user chose that directory.
+    pub chosen: bool,
     pub new_line: bool,
     pub sort: Sort,
     /// Lines to leave out at the start of each entry, and whether the first entry keeps them.

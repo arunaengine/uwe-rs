@@ -374,9 +374,8 @@ pub(crate) fn piece(
                 }
             }
             payload["sort"] = sorting(sort, sources).unwrap_or(json!("none"));
-            let internal = directory.contains("/collect-file/");
             let mut effects = vec![json!("write_files")];
-            if !internal {
+            if let Some(directory) = directory {
                 payload["directory"] = json!(directory);
                 effects.push(json!({"publish": directory}));
             }

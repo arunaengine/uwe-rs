@@ -737,13 +737,15 @@ fn resumes_value_modes() {
     let native = "process FETCH {\n    input:\n    val meta\n    output:\n    stdout\n    script:\n    \"echo latest\"\n}\n\nworkflow {\n    file('old.txt').delete()\n    FETCH([b: 2, a: 1, ref: file(params.ref)])\n}\n";
     let a = dir_a.join("ref.txt").to_string_lossy().into_owned();
     let b = dir_b.join("ref.txt").to_string_lossy().into_owned();
-    // Native then compiled, with swapped map key order and same file content in another dir.
+    // Native then compiled, with swapped map key order and the same path.
     std::fs::write(root.join("main.nf"), native).unwrap();
     assert!(!last_task(root, &["main.nf", "-resume", "--ref", &a]).1);
     std::fs::write(root.join("main.nf"), compiled).unwrap();
-    assert!(last_task(root, &["main.nf", "-resume", "--ref", &b]).1);
-    // Changing the content of the referenced file invalidates the resume.
-    std::fs::write(dir_b.join("ref.txt"), "other-bytes").unwrap();
+    assert!(last_task(root, &["main.nf", "-resume", "--ref", &a]).1);
+    // Another path with the same filename invalidates the resume.
+    assert!(!last_task(root, &["main.nf", "-resume", "--ref", &b]).1);
+    // Changing the size of the referenced file invalidates the resume.
+    std::fs::write(dir_b.join("ref.txt"), "other-longer-bytes").unwrap();
     assert!(!last_task(root, &["main.nf", "-resume", "--ref", &b]).1);
     // Compiled then native also resumes on equal values.
     std::fs::write(root.join("main.nf"), native).unwrap();

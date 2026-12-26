@@ -2,9 +2,6 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use nextflow_evaluator::interpreter::{Error, Host};
@@ -218,78 +215,20 @@ fn encode_number(number: &Number, hasher: &mut Sha256) {
 }
 
 fn encode_path(path: &PathValue, hasher: &mut Sha256) {
-    if path.prefix.is_some() {
-        hasher.update(b"path:uri\0");
-        write_bytes(hasher, path.uri().as_bytes());
-        return;
-    }
-    let name = path.name();
-    let local = Path::new(&path.path);
-    match std::fs::metadata(local) {
-        Ok(metadata) if metadata.is_file() => {
-            hasher.update(b"path:file\0");
-            write_bytes(hasher, name.as_bytes());
-            hasher.update(hash_file(local));
-        }
-        Ok(metadata) if metadata.is_dir() => {
-            hasher.update(b"path:dir\0");
-            write_bytes(hasher, name.as_bytes());
-            hasher.update(hash_dir(local));
-        }
-        _ => {
-            hasher.update(b"path:missing\0");
-            write_bytes(hasher, name.as_bytes());
-        }
-    }
-}
-
-fn hash_file(path: &Path) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    if let Ok(mut file) = std::fs::File::open(path) {
-        let mut buffer = [0u8; 8192];
-        while let Ok(read) = file.read(&mut buffer) {
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-    }
-    hasher.finalize().into()
-}
-
-fn hash_dir(root: &Path) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(current) = pending.pop() {
-        let mut entries: Vec<PathBuf> = match std::fs::read_dir(&current) {
-            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
-            Err(_) => Vec::new(),
-        };
-        entries.sort();
-        for entry in entries {
-            let relative = entry.strip_prefix(root).unwrap_or(&entry);
-            let Ok(found) = std::fs::symlink_metadata(&entry) else {
-                continue;
+    hasher.update(b"path\0");
+    write_bytes(hasher, path.uri().as_bytes());
+    if path.prefix.is_none()
+        && let Ok(metadata) = std::fs::metadata(&path.path)
+    {
+        hasher.update(metadata.len().to_le_bytes());
+        if let Ok(modified) = metadata.modified() {
+            let millis = match modified.duration_since(UNIX_EPOCH) {
+                Ok(duration) => duration.as_millis() as i64,
+                Err(error) => -(error.duration().as_millis() as i64),
             };
-            if found.file_type().is_symlink() {
-                hasher.update(b"link\0");
-                write_bytes(&mut hasher, relative.to_string_lossy().as_bytes());
-                let target = std::fs::read_link(&entry).unwrap_or_default();
-                write_bytes(&mut hasher, target.to_string_lossy().as_bytes());
-            } else if found.is_dir() {
-                hasher.update(b"dir\0");
-                write_bytes(&mut hasher, relative.to_string_lossy().as_bytes());
-                pending.push(entry);
-            } else {
-                hasher.update(b"file\0");
-                write_bytes(&mut hasher, relative.to_string_lossy().as_bytes());
-                let executable = u8::from(found.permissions().mode() & 0o111 != 0);
-                hasher.update([executable]);
-                hasher.update(hash_file(&entry));
-            }
+            hasher.update(millis.to_le_bytes());
         }
     }
-    hasher.finalize().into()
 }
 
 fn write_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -599,5 +538,37 @@ mod tests {
                 assert_eq!(key(&value, &mut Silent, deep).unwrap(), expected, "{value}");
             }
         }
+    }
+
+    #[test]
+    fn keys_path_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("one/db");
+        let second = root.path().join("two/db");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let locked = first.join("secret.bin");
+        std::fs::write(&locked, "hidden").unwrap();
+        let source = "process P { input: val db\n script: 'true' }";
+        let parsed = nextflow_parser::parse_script(source);
+        let module = nextflow_evaluator::lower::lower_module(&parsed.tree, source).unwrap();
+        let process = &module.processes[0];
+        let path_val = |path: &std::path::Path| {
+            Value::Path(PathValue::parse(&path.to_string_lossy(), "/").into())
+        };
+        let before = input_digest(process, &[path_val(&first)]).expect("a digest");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = input_digest(process, &[path_val(&first)]).expect("no read needed");
+        let other = input_digest(process, &[path_val(&second)]).expect("a digest");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            before, unreadable,
+            "unreadable child does not change folder digest"
+        );
+        assert_ne!(
+            before, other,
+            "another folder with the same name has another digest"
+        );
     }
 }

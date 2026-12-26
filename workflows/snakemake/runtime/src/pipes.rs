@@ -118,7 +118,10 @@ pub fn script(members: &[Task], pipes: &[String], services: &[String]) -> String
         let mut before = String::new();
         for (producer, other) in members.iter().enumerate() {
             for input in &task.inputs {
-                if !other.outputs.contains(&input.path) || pipes.contains(&input.path) {
+                // A task names an output folder with a slash at its end, and an input without.
+                let made = (other.outputs.iter())
+                    .any(|output| output.trim_end_matches('/') == input.path.trim_end_matches('/'));
+                if !made || pipes.contains(&input.path) {
                     continue;
                 }
                 if services.contains(&input.path) {

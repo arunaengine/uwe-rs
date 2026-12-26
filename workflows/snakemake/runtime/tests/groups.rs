@@ -317,3 +317,37 @@ fn separates_local_groups() {
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(run.graph.nodes.len(), 5, "a task of each job");
 }
+
+/// A member of a group that reads the folder of another one starts after it, also when the task
+/// writes the folder with a slash at its end and the reader without.
+#[test]
+fn waits_for_folders() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        r#"
+rule count:
+    input: 'parts'
+    output: 'count.txt'
+    group: 'work'
+    shell: 'ls {input} > {output}'
+rule split:
+    output: directory('parts')
+    group: 'work'
+    shell: 'mkdir {output}'
+"#,
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let script = tasks[0].script.as_deref().unwrap();
+    let mut lines = script.lines();
+    let reader = lines.find(|line| line.contains("ls parts")).unwrap();
+    assert!(reader.contains("while [ ! -f"), "{script}");
+}

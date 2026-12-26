@@ -877,3 +877,81 @@ fn try_steps(
     driver.finish()?;
     Ok(steps)
 }
+
+/// A checkpoint that runs again replaces its folder, as Snakemake removes the old one before the
+/// job, so the jobs after it see only the files of the new run.
+#[test]
+fn forgets_old_folders() {
+    use workflow_graph::{Driver, Files, LocalFiles, Outcome, OutputFile, Task};
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    std::fs::write(
+        path("Snakefile"),
+        r#"
+import os
+def parts(wildcards):
+    folder = checkpoints.split.get().output[0]
+    names = glob_wildcards(folder + "/{name}.txt").name
+    return expand(folder + "/{name}.txt", name=sorted(names))
+rule join:
+    input: parts
+    output: "joined.txt"
+    params: old=lambda wildcards: os.path.exists("parts/b.txt")
+    shell: "echo {params.old}"
+checkpoint split:
+    input: "raw.txt"
+    output: directory("parts")
+    shell: "unused"
+"#,
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: path("scratch"),
+        ..Launch::default()
+    };
+    let complete = |driver: &mut dyn Driver, task: &Task, made: &std::path::Path| {
+        let file = OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            directory: made.is_dir(),
+            ..OutputFile::default()
+        };
+        let outcome = Outcome {
+            id: task.id,
+            files: vec![file],
+            ..Outcome::default()
+        };
+        let next = driver.complete(outcome).unwrap();
+        for delivery in driver.deliveries() {
+            LocalFiles.deliver(&delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+        next
+    };
+    for (second, minutes, old) in [("b.txt", 0, "echo True"), ("c.txt", 10, "echo False")] {
+        std::fs::write(path("raw.txt"), second).unwrap();
+        let raw = std::fs::File::options().write(true).open(path("raw.txt"));
+        let time = SystemTime::now() + Duration::from_secs(minutes * 60);
+        raw.unwrap().set_modified(time).unwrap();
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let split = driver.start().unwrap().remove(0);
+        assert_eq!(split.step, "split");
+        let made = path(&format!("made-{second}"));
+        std::fs::create_dir(&made).unwrap();
+        for name in ["a.txt", second] {
+            std::fs::write(made.join(name), name).unwrap();
+        }
+        let join = complete(driver.as_mut(), &split, &made).remove(0);
+        let read: Vec<_> = (join.inputs.iter().map(|input| input.path.as_str()))
+            .filter(|input| input.starts_with("parts/"))
+            .collect();
+        assert_eq!(read, ["parts/a.txt", &format!("parts/{second}")]);
+        assert_eq!(join.script.as_deref(), Some(old));
+        let joined = path(&format!("joined-{second}"));
+        std::fs::write(&joined, "joined").unwrap();
+        assert!(complete(driver.as_mut(), &join, &joined).is_empty());
+        driver.finish().unwrap();
+    }
+}

@@ -32,6 +32,8 @@ type Variable = Rc<RefCell<Value>>;
 #[derive(Default)]
 struct RunState {
     options: crate::nextflow::Options,
+    /// The output folder of the run, which `workflow.outputDir` gives.
+    output: Option<PathBuf>,
     adapters: RefCell<HashMap<String, Rc<RefCell<Adapter>>>>,
     modules: RefCell<HashMap<(PathBuf, String), Rc<Module>>>,
     /// The variables of the scripts that callbacks read, by source and name, which all
@@ -67,9 +69,10 @@ impl RunState {
 }
 
 impl ScopeRun {
-    pub fn new(options: crate::nextflow::Options) -> ScopeRun {
+    pub fn new(options: crate::nextflow::Options, output: Option<PathBuf>) -> ScopeRun {
         ScopeRun(Rc::new(RunState {
             options,
+            output,
             ..RunState::default()
         }))
     }
@@ -465,6 +468,7 @@ fn adapter(launching: &Launching) -> Result<Rc<RefCell<Adapter>>, String> {
         configs: launching.configs.clone(),
         inputs: Some(inputs.map_err(|error| error.message)?),
         scratch,
+        output_dir: launching.run.0.output.clone(),
         simulated: launching.simulated,
         ..Launch::default()
     };

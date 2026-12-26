@@ -67,6 +67,7 @@ fn ended_by(
     let launch = |target: &Path| Launch {
         target: target.to_owned(),
         scratch: folder.join("scratch"),
+        output_dir: Some(folder.join("chosen")),
         simulated: true,
         ..Launch::default()
     };
@@ -266,6 +267,22 @@ fn joins_match_native() {
         lines.sort_unstable();
         assert_eq!(lines.join(" "), expected, "{left} and {right}");
     }
+}
+
+/// `workflow.outputDir` is the folder of `-output-dir`, over `outputDir` of the config.
+#[test]
+fn shows_output_folders() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    let script = "workflow {\n    println \"body ${workflow.outputDir}\"\n    \
+                  channel.of(1).map { \"map ${workflow.outputDir}\" }.view()\n    \
+                  workflow.onComplete { println \"end ${workflow.outputDir}\" }\n}\n";
+    std::fs::write(folder.join("main.nf"), script).unwrap();
+    std::fs::write(folder.join("nextflow.config"), "outputDir = 'configured'\n").unwrap();
+    let chosen = folder.join("chosen");
+    let chosen = chosen.display();
+    let expected = format!("body {chosen}\nmap {chosen}\nend {chosen}\n");
+    assert_eq!(printed(folder, "{}", "folders"), expected);
 }
 
 #[test]

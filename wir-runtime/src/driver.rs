@@ -432,7 +432,8 @@ impl WirDriver {
             let check = crate::formats::FormatCheck::new(&document.formats, &base, remote);
             progress.formats = Some(Arc::new(check));
         }
-        let scope_run = crate::nextflow_scope::ScopeRun::new(settings.nextflow.clone());
+        let output = launch.output_dir.clone();
+        let scope_run = crate::nextflow_scope::ScopeRun::new(settings.nextflow.clone(), output);
         WirDriver {
             launch: launch.clone(),
             settings,

@@ -76,9 +76,10 @@ pub(crate) fn metadata(options: &Options, launch_dir: &str) -> Value {
     let path = |text: &str| Value::Path(Rc::new(PathValue::parse(text, launch_dir)));
     let text = |text: &str| Value::string(text);
     let variable = |name: &str| std::env::var(name).unwrap_or_default();
-    let output_dir = match options.config.get(&["outputDir"]) {
-        Some(Value::Null) | None => path("results"),
-        Some(directory) => path(&directory.to_string()),
+    let output_dir = match (&options.output_dir, options.config.get(&["outputDir"])) {
+        (Some(directory), _) => path(directory),
+        (None, Some(Value::Null) | None) => path("results"),
+        (None, Some(directory)) => path(&directory.to_string()),
     };
     let script = PathValue::parse(&options.script_file, launch_dir);
     let project_name = script

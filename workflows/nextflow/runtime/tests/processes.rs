@@ -569,6 +569,24 @@ fn exposes_workflow_metadata() {
     assert_eq!(printed, "uwe standard demo /launch /\ndone true 2\n");
 }
 
+#[test]
+fn shows_output_folder() {
+    let folder = |output_dir: Option<&str>, text: &str| {
+        let options = Options {
+            output_dir: output_dir.map(str::to_owned),
+            config: config(text),
+            ..Options::default()
+        };
+        run("workflow {\n    println workflow.outputDir\n}", &options)
+            .expect("runs")
+            .1
+    };
+    assert_eq!(folder(None, ""), "/launch/results\n");
+    assert_eq!(folder(None, "outputDir = 'x'\n"), "/launch/x\n");
+    assert_eq!(folder(Some("/out"), "outputDir = 'x'\n"), "/out\n");
+    assert_eq!(folder(Some("out"), ""), "/launch/out\n");
+}
+
 /// The `onComplete:` section of the entry workflow runs when the run ends, after its body, and
 /// the `onError:` section does not run, as in Nextflow 26.04.6.
 #[test]

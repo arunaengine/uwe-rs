@@ -1886,7 +1886,8 @@ impl Driver for WirDriver {
     }
 
     fn deliveries(&mut self) -> Vec<Delivery> {
-        let mut deliveries = std::mem::take(&mut self.delivering);
+        let mut deliveries = self.dialects.deliveries();
+        deliveries.extend(std::mem::take(&mut self.delivering));
         let inner = self.folder.as_ref().map(|folder| folder.path().to_owned());
         for (_, child) in &mut self.children {
             for delivery in child.deliveries() {
@@ -1903,7 +1904,6 @@ impl Driver for WirDriver {
                 }
             }
         }
-        deliveries.extend(self.dialects.deliveries());
         deliveries.extend(self.published.take());
         deliveries
     }

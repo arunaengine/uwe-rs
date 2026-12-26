@@ -171,7 +171,15 @@ pub struct Session {
 
 struct SignaturePublication {
     deliveries: Vec<Delivery>,
-    records: Vec<(String, serde_json::Value)>,
+    records: Vec<OutputRecord>,
+}
+
+struct OutputRecord {
+    output: String,
+    signature: serde_json::Value,
+    temporary: bool,
+    directory: bool,
+    storage: Option<String>,
 }
 
 /// How the outcome of the task of one job was taken.
@@ -2146,42 +2154,50 @@ impl Session {
                 let Some(output) = value.as_str() else {
                     continue;
                 };
-                let target = value
+                let storage = value
                     .tag(crate::storage::TAG)
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        self.interpreter
-                            .host
-                            .resolve(output.trim_end_matches('/'))
-                            .to_string_lossy()
-                            .into_owned()
-                    });
+                    .map(str::to_owned);
+                let target = storage.clone().unwrap_or_else(|| {
+                    self.interpreter
+                        .host
+                        .resolve(output.trim_end_matches('/'))
+                        .to_string_lossy()
+                        .into_owned()
+                });
                 let delivered = deliveries.iter().any(|delivery| {
                     delivery.target.trim_end_matches('/') == target.trim_end_matches('/')
                 });
+                let record = OutputRecord {
+                    output: output.to_owned(),
+                    signature: signature.clone(),
+                    temporary: value.tag("temp").is_some() || value.tag("pipe").is_some(),
+                    directory: value.tag("directory").is_some(),
+                    storage,
+                };
                 match self.shared || delivered {
-                    true => sent.push((output.to_owned(), signature.clone())),
-                    false => kept.push((output.to_owned(), signature.clone())),
+                    true => sent.push(record),
+                    false => kept.push(record),
                 }
             }
         }
         // In the shared directory the outputs are in place already.
         if self.shared {
-            for (output, signature) in &sent {
-                crate::metadata::publish_signature(&self.workdir, output, signature).map_err(
-                    |error| {
+            for record in &sent {
+                let output = &record.output;
+                crate::metadata::publish_signature(&self.workdir, output, &record.signature)
+                    .map_err(|error| {
                         DriverError::new(format!(
                             "cannot record successful output {output}: {error}"
                         ))
-                    },
-                )?;
+                    })?;
                 let _ = crate::metadata::clear_incomplete(&self.workdir, output);
             }
             return Ok(());
         }
         if !sent.is_empty() {
-            for (output, _) in &sent {
+            for record in &sent {
+                let output = &record.output;
                 crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
                     DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
                 })?;
@@ -2225,16 +2241,22 @@ impl Session {
                 pending.deliveries.remove(position);
                 if pending.deliveries.is_empty() {
                     let pending = self.publications.remove(index);
-                    for (output, signature) in &pending.records {
-                        crate::metadata::publish_signature(&self.workdir, output, signature)
-                            .map_err(|error| {
-                                DriverError::new(format!(
-                                    "cannot record successful output {output}: {error}"
-                                ))
-                            })?;
+                    for record in &pending.records {
+                        let output = &record.output;
+                        crate::metadata::publish_signature(
+                            &self.workdir,
+                            output,
+                            &record.signature,
+                        )
+                        .map_err(|error| {
+                            DriverError::new(format!(
+                                "cannot record successful output {output}: {error}"
+                            ))
+                        })?;
                     }
-                    for (output, _) in pending.records {
-                        crate::metadata::clear_incomplete(&self.workdir, &output).map_err(
+                    for record in pending.records {
+                        let output = &record.output;
+                        crate::metadata::clear_incomplete(&self.workdir, output).map_err(
                             |error| {
                                 DriverError::new(format!(
                                     "cannot complete output {output} metadata: {error}"
@@ -3166,28 +3188,72 @@ impl Session {
                 waiting[0]
             )));
         }
-        let undelivered = (self.publications.iter()).filter(|kept| kept.deliveries.is_empty());
-        for (output, signature) in undelivered.flat_map(|kept| &kept.records) {
-            crate::metadata::publish_signature(&self.workdir, output, signature).map_err(
-                |error| DriverError::new(format!("cannot record output {output}: {error}")),
-            )?;
+        let mut remaining = Vec::new();
+        let mut undelivered = Vec::new();
+        for pending in std::mem::take(&mut self.publications) {
+            match pending.deliveries.is_empty() {
+                true => undelivered.extend(pending.records),
+                false => remaining.push(pending),
+            }
         }
-        // Remove stale local files of undelivered temporary outputs remade in this run.
-        if !self.shared && !self.launch.simulated && !self.state.borrow().profile.notemp {
-            for job in self.done.iter().copied() {
-                if !self.needrun.get(&job).copied().unwrap_or(false) {
-                    continue;
-                }
-                for file in planner.jobs[job].temporary_files() {
-                    if self.kept.contains(&file) {
+        self.publications = remaining;
+        let clean = !self.shared && !self.launch.simulated && !self.state.borrow().profile.notemp;
+        for record in undelivered {
+            let output = &record.output;
+            if clean && record.temporary {
+                let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
+                if self.kept.contains(output) {
+                    if let Some((location, _)) = self.files.location(&path) {
+                        crate::metadata::mark_incomplete(&self.workdir, output).map_err(
+                            |error| {
+                                DriverError::new(format!(
+                                    "cannot mark output {output} incomplete: {error}"
+                                ))
+                            },
+                        )?;
+                        let target = record
+                            .storage
+                            .clone()
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        let delivery = Delivery {
+                            location: location.to_string_lossy().into_owned(),
+                            target,
+                            mode: DeliveryMode::Copy,
+                            overwrite: true,
+                        };
+                        self.deliveries
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(delivery.clone());
+                        self.publications.push(SignaturePublication {
+                            deliveries: vec![delivery],
+                            records: vec![record],
+                        });
                         continue;
                     }
-                    let path = self.interpreter.host.resolve(file.trim_end_matches('/'));
-                    crate::shared::remove(&path).map_err(|error| {
-                        DriverError::new(format!("cannot remove temporary output {file}: {error}"))
+                } else if record.storage.is_none() {
+                    let removed = match record.directory {
+                        true => crate::shared::remove(&path),
+                        false => crate::shared::remove_output(&path, output),
+                    };
+                    removed.map_err(|error| {
+                        DriverError::new(format!(
+                            "cannot remove temporary output {output}: {error}"
+                        ))
                     })?;
                 }
             }
+            match crate::metadata::clear_incomplete(&self.workdir, output) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(DriverError::new(format!(
+                        "cannot complete output {output} metadata: {error}"
+                    )));
+                }
+                _ => {}
+            }
+            crate::metadata::publish_signature(&self.workdir, output, &record.signature).map_err(
+                |error| DriverError::new(format!("cannot record output {output}: {error}")),
+            )?;
         }
         self.release_temporary(&[])?;
         if self.shared {
@@ -3409,7 +3475,13 @@ impl Driver for SnakemakeDriver {
 
     fn finish(&mut self) -> Result<(), DriverError> {
         let result = self.ask(Request::Finish).map(|_| ());
+        let pending = !self
+            .deliveries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
         if result.is_ok()
+            && !pending
             && let Some(worker) = self.worker.take()
         {
             let _ = worker.join();
@@ -3722,6 +3794,7 @@ pub fn spawn_driver(
                 }
             };
             let session = &mut session;
+            let mut ended = false;
             while let Ok(request) = channel.requests.recv() {
                 let mut reply = match request {
                     Request::Inputs => {
@@ -3765,9 +3838,9 @@ pub fn spawn_driver(
                     }
                     Request::Finish => {
                         let result = session.finish().map(|()| Vec::new());
-                        let finished = result.is_ok();
+                        ended = result.is_ok();
                         let _ = channel.replies.send(result);
-                        if finished {
+                        if ended && session.publications.is_empty() {
                             break;
                         }
                         continue;
@@ -3807,7 +3880,12 @@ pub fn spawn_driver(
                     notes.extend(session.take_notes());
                 }
                 session_draining.store(session.draining(), Ordering::Relaxed);
-                if channel.replies.send(reply).is_err() {
+                if ended && session.publications.is_empty() {
+                    session.lock = None;
+                }
+                if channel.replies.send(reply).is_err()
+                    || (ended && session.publications.is_empty())
+                {
                     break;
                 }
             }

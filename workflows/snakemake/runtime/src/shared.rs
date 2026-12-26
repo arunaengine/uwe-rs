@@ -444,7 +444,7 @@ fn backup_path(workdir: &Path, output: &str) -> PathBuf {
 
 /// Removes an output that is not flagged `directory()`: a file, a link, or a folder only
 /// when it is empty, as Snakemake's `remove` keeps a folder with files in it.
-fn remove_output(path: &Path, shown: &str) -> std::io::Result<()> {
+pub fn remove_output(path: &Path, shown: &str) -> std::io::Result<()> {
     let folder = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
     if !folder {
         return remove(path);

@@ -1226,3 +1226,193 @@ fn drops_stale_temporary() {
         "v3"
     );
 }
+
+/// A plain-file `temp("tmp")` output must not delete a non-empty folder of that name on disk.
+#[test]
+fn keeps_user_folder() {
+    let snakefile = "rule finish:\n    input: 'tmp'\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::create_dir(folder.path().join("tmp")).unwrap();
+    std::fs::write(folder.path().join("tmp/keep.txt"), "user").unwrap();
+    age(&folder.path().join("tmp"), 2);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["prep", "finish"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp/keep.txt")).unwrap(),
+        "user"
+    );
+}
+
+/// A stale local file of a temporary output is still removed when a checkpoint's second plan
+/// marks its producer unnecessary.
+#[test]
+fn drops_checkpoint_stale() {
+    let first = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule finish:\n    input: chosen\n    output: 'final.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'tmp'\n    output: 'choice.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    params: version=1\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("other.txt"), "other").unwrap();
+    let run = |targets: &[&str], snakefile: &str, prep_text: &str| {
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: targets.iter().map(|name| (*name).into()).collect(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut steps = Vec::new();
+        let mut tasks = driver.start().unwrap();
+        while let Some(task) = tasks.pop() {
+            let made = folder.path().join(format!("made-{}", task.step));
+            let text = match task.step.as_str() {
+                "pick" => "other.txt\n",
+                "prep" => prep_text,
+                _ => "done",
+            };
+            std::fs::write(&made, text).unwrap();
+            let file = workflow_graph::OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let outcome = workflow_graph::Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Default::default()
+            };
+            tasks.extend(driver.complete(outcome).unwrap());
+            for delivery in driver.deliveries() {
+                workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+            steps.push(task.step);
+        }
+        driver.finish().unwrap();
+        steps
+    };
+    assert_eq!(run(&["prep"], first, "v1"), ["prep"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v1"
+    );
+    let second = first.replace("version=1", "version=2");
+    assert_eq!(run(&["finish"], &second, "v2"), ["prep", "pick", "finish"]);
+    assert!(!folder.path().join("tmp").exists());
+    assert_eq!(run(&["prep"], &second, "v2"), ["prep"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v2"
+    );
+}
+
+/// A temporary output that a checkpoint later selects as a target is delivered at finish.
+#[test]
+fn delivers_checkpoint_temp() {
+    let snakefile = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule all:\n    input: 'mid.txt', chosen\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\nrule mid:\n    input: 'tmp'\n    output: 'mid.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'mid.txt'\n    output: 'choice.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut tasks = driver.start().unwrap();
+    while let Some(task) = tasks.pop() {
+        let mut files = Vec::new();
+        for output in &task.outputs {
+            let made = folder.path().join(format!("made-{}", task.step));
+            let text = match task.step.as_str() {
+                "pick" => "tmp\n",
+                "prep" => "fresh",
+                _ => "mid",
+            };
+            std::fs::write(&made, text).unwrap();
+            files.push(workflow_graph::OutputFile {
+                path: output.clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files,
+            ..Default::default()
+        };
+        tasks.extend(driver.complete(outcome).unwrap());
+        for delivery in driver.deliveries() {
+            workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+    }
+    driver.finish().unwrap();
+    for delivery in driver.deliveries() {
+        workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+        driver.delivered(&delivery).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "fresh"
+    );
+    let marks = folder.path().join(".snakemake/uwe-incomplete");
+    assert!(std::fs::read_dir(&marks).unwrap().next().is_none());
+    let check = Launch {
+        target: folder.path().into(),
+        targets: vec!["prep".into()],
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    assert!(
+        snakemake_runtime::driver(&check)
+            .unwrap()
+            .start()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// An old incomplete marker on a temporary output is cleared after a good run, so the next run
+/// does nothing.
+#[test]
+fn clears_temp_incomplete() {
+    let snakefile = "rule finish:\n    input: 'tmp'\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        targets: vec!["prep".into()],
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let task = driver.start().unwrap().remove(0);
+    let made = folder.path().join("made-prep");
+    std::fs::write(&made, "half").unwrap();
+    let outcome = workflow_graph::Outcome {
+        id: task.id,
+        files: vec![workflow_graph::OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(driver.complete(outcome).unwrap().is_empty());
+    for delivery in driver.deliveries() {
+        workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+    }
+    drop(driver);
+    let marks = folder.path().join(".snakemake/uwe-incomplete");
+    assert!(
+        std::fs::read_dir(&marks).unwrap().next().is_some(),
+        "incomplete marker exists before rerun"
+    );
+    assert_eq!(ran_steps(folder.path(), snakefile), ["prep", "finish"]);
+    assert!(
+        std::fs::read_dir(&marks).unwrap().next().is_none(),
+        "incomplete marker cleared"
+    );
+    assert!(ran_steps(folder.path(), snakefile).is_empty());
+}

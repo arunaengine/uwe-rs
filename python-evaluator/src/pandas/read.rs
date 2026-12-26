@@ -192,9 +192,15 @@ pub(super) fn read(
     }
     if let Some(engine) = args.take_keyword("engine")
         && !engine.is_none()
-        && engine.as_str() != Some("c")
+        && !matches!(
+            engine.as_str(),
+            Some("c" | "python" | "python-fast" | "pyarrow")
+        )
     {
-        return Err(Error::unsupported("pandas.read_csv engine"));
+        return Err(Error::value_error(format!(
+            "The 'engine' option is not supported with the value {}",
+            crate::format::plain_repr(&engine)
+        )));
     }
     for name in ["parse_dates", "date_format", "iterator", "chunksize"] {
         if let Some(value) = args.take_keyword(name) {

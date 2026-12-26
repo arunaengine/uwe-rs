@@ -56,7 +56,6 @@ fn rejects_csv_options() {
         "lineterminator=';'",
         "on_bad_lines='skip'",
         "compression='zip'",
-        "engine='pyarrow'",
         "dtype_backend='pyarrow'",
         "header=[0, 1]",
         "quoting=2",
@@ -66,6 +65,29 @@ fn rejects_csv_options() {
         assert!(error.is_unsupported(), "{option}: {error}");
     }
     assert!(evaluate("import pandas as pd\nfrom io import StringIO\npd.read_csv(StringIO('date\\n2026\\n'), parse_dates=False, chunksize=None, iterator=False)\n").is_ok());
+}
+
+#[test]
+fn accepts_csv_engines() {
+    for engine in ["None", "'c'", "'python'", "'python-fast'", "'pyarrow'"] {
+        let output = evaluate(&format!(
+            "import pandas as pd\nfrom io import StringIO\nf = pd.read_csv(StringIO('a,b\\n1,2\\n'), engine={engine})\nprint(f['a'].tolist(), f['b'].tolist())\n"
+        ))
+        .unwrap_or_else(|error| panic!("engine={engine}: {error}"));
+        assert_eq!(output, "[1] [2]\n", "engine={engine}");
+    }
+    let output = evaluate(
+        "import pandas as pd\nfrom io import StringIO\nf = pd.read_csv(StringIO('a::b\\n1::2\\n'), sep='::', engine='python')\nprint(f['a'].tolist(), f['b'].tolist())\n",
+    )
+    .expect("regex separator with python engine");
+    assert_eq!(output, "[1] [2]\n");
+    for bad in ["'bogus'", "123"] {
+        let error = evaluate(&format!(
+            "import pandas as pd\nfrom io import StringIO\npd.read_csv(StringIO('a\\n1\\n'), engine={bad})\n"
+        ))
+        .expect_err("unknown engine must fail");
+        assert!(error.is("ValueError"), "{bad}: {error}");
+    }
 }
 
 #[test]

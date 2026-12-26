@@ -12,7 +12,7 @@ use executor::wrapper::{self, Folders};
 use executor::{
     Backend, CONTROL, DirectSource, ExecutorError, Finished, Job, Staged, Staging, Usage, WORK,
 };
-use task_model::{OutputRule, Placement, TaskSpec};
+use task_model::{KeptResults, OutputRule, Placement, TaskSpec};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -275,6 +275,7 @@ impl<B: Backend> Runner<B> {
 fn key(job: &Job<'_>) -> String {
     let placement = Placement {
         time_seconds: None,
+        kept_results: KeptResults::default(),
         priority: 0,
         ..job.placement.clone()
     };
@@ -330,6 +331,12 @@ fn combined(members: &[Member], script: PathBuf) -> (TaskSpec, Staging, Placemen
     };
     let mut outputs = Vec::new();
     let mut placement = first.placement.clone();
+    if members
+        .iter()
+        .any(|member| member.placement.kept_results != KeptResults::Use)
+    {
+        placement.kept_results = KeptResults::Ignore;
+    }
     for (number, member) in members.iter().enumerate() {
         let folder = format!("m{number}");
         for input in &member.staging.inputs {
@@ -752,5 +759,85 @@ mod tests {
         assert!(paths.iter().all(|path| path.exists()));
         runner.backend().release.notify_one();
         assert!(first_result.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn groups_kept_results() {
+        struct Record {
+            root: PathBuf,
+            kept: Mutex<Vec<KeptResults>>,
+        }
+        impl Backend for Record {
+            async fn pin(&self, _: &str) -> Result<Option<String>, ExecutorError> {
+                Ok(None)
+            }
+            async fn run(
+                &self,
+                job: Job<'_>,
+                _: &CancellationToken,
+            ) -> Result<Finished, ExecutorError> {
+                self.kept.lock().unwrap().push(job.placement.kept_results);
+                let root = self.root.join(job.name);
+                for rule in &job.spec.outputs {
+                    let member = root.join(WORK).join(&rule.pattern);
+                    std::fs::create_dir_all(member.join(CONTROL))?;
+                    std::fs::create_dir_all(member.join(WORK))?;
+                    std::fs::write(member.join(CONTROL).join(wrapper::EXIT), "0")?;
+                }
+                Ok(Finished {
+                    root,
+                    exit_code: Some(0),
+                    files: Vec::new(),
+                    usage: None,
+                    address: None,
+                    receipts: Vec::new(),
+                })
+            }
+        }
+        let run_pair = |kept: [KeptResults; 2]| async move {
+            let root = tempfile::tempdir().unwrap();
+            let settings = crate::Settings {
+                downloads: root.path().join("downloads"),
+                import_inputs: false,
+                storage: storage::Storage::default(),
+                digests: None,
+            };
+            let runner = Runner::new(
+                content_store::Store::local(&root.path().join("store")).unwrap(),
+                Record {
+                    root: root.path().join("scratch"),
+                    kept: Mutex::default(),
+                },
+                "test",
+                settings,
+            );
+            let make = |name: &str, kept| {
+                let (mut task, _) = member(name, "out.txt");
+                task.spec.replaces_entrypoint = true;
+                task.staging.inputs.clear();
+                task.staging.stdin = None;
+                task.placement.kept_results = kept;
+                assert!(joinable(&task.job()));
+                task
+            };
+            let first = make("first", kept[0]);
+            let second = make("second", kept[1]);
+            let (one, two) = tokio::join!(
+                runner.together(first.job(), 4, &first.cancel, &first._snapshots),
+                runner.together(second.job(), 4, &second.cancel, &second._snapshots),
+            );
+            assert!(one.is_ok() && two.is_ok());
+            runner.backend().kept.lock().unwrap().clone()
+        };
+        let (mixed, use_ignore, both_replace, both_use) = tokio::join!(
+            run_pair([KeptResults::Use, KeptResults::Replace]),
+            run_pair([KeptResults::Use, KeptResults::Ignore]),
+            run_pair([KeptResults::Replace, KeptResults::Replace]),
+            run_pair([KeptResults::Use, KeptResults::Use]),
+        );
+        assert_eq!(mixed, [KeptResults::Ignore]);
+        assert_eq!(use_ignore, [KeptResults::Ignore]);
+        assert_eq!(both_replace, [KeptResults::Ignore]);
+        assert_eq!(both_use, [KeptResults::Use]);
     }
 }

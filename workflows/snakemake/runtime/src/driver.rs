@@ -2113,10 +2113,7 @@ impl Session {
                 continue;
             }
             let whole = planner.jobs[producer].output.values.iter().any(|value| {
-                value.as_str() == Some(file.as_str())
-                    && ["directory", "pipe", "service"]
-                        .iter()
-                        .any(|flag| value.tag(flag).is_some())
+                value.as_str() == Some(file.as_str()) && value.tag("directory").is_some()
             });
             let path = self.workdir.join(file.trim_end_matches('/'));
             let removed = match whole {
@@ -3041,9 +3038,7 @@ impl Session {
                 std::fs::create_dir_all(parent)
                     .map_err(|error| DriverError::new(error.to_string()))?;
             }
-            let mut temp = path.as_os_str().to_owned();
-            temp.push(format!(".uwe-{}-{}.part", self.run, outcome.id));
-            let temp = PathBuf::from(temp);
+            let temp = path.with_file_name(format!(".uwe-{}-{}.part", self.run, outcome.id));
             if let Err(error) =
                 std::fs::write(&temp, &text).and_then(|()| std::fs::rename(&temp, &path))
             {

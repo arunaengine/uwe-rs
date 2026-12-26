@@ -1939,3 +1939,29 @@ rule append:
         "log\n"
     );
 }
+
+/// A retry that cannot start, as the input of the job is gone, leaves an `update()` output with
+/// its content from before the job.
+#[test]
+fn keeps_unstarted_updates() {
+    let snakefile = "rule add:\n    input: 'in.txt'\n    output: update('acc.txt')\n    retries: 1\n    shell: 'unused'\n";
+    let steps: [(&str, Step); 1] = [("add", |folder| {
+        std::fs::write(folder.join("acc.txt"), "half").unwrap();
+        std::fs::remove_file(folder.join("in.txt")).unwrap();
+        1
+    })];
+    let folder = folder();
+    let acc = folder.path().join("work/acc.txt");
+    std::fs::write(&acc, "first").unwrap();
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = std::fs::File::open(&acc).unwrap();
+    file.set_modified(hour_ago).unwrap();
+    std::fs::write(folder.path().join("work/in.txt"), "new").unwrap();
+    let (folder, host, error) = run(folder, snakefile, &steps);
+    assert!(error.is_some(), "the job fails");
+    assert_eq!(host.tasks.len(), 1, "the retry does not start");
+    let work = folder.path().join("work");
+    let text = std::fs::read_to_string(work.join("acc.txt")).unwrap();
+    assert_eq!(text, "first");
+    assert!(!work.join(".snakemake/backups/acc.txt").exists());
+}

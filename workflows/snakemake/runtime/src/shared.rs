@@ -383,6 +383,10 @@ pub fn restore_updates(workdir: &Path, job: &Job) -> std::io::Result<()> {
         let path = workdir.join(output.trim_end_matches('/'));
         let backup = backup_path(workdir, output);
         if std::fs::symlink_metadata(&backup).is_err() {
+            // Without the mark of a job that runs, a retry that did not start restored it already.
+            if !crate::metadata::snakemake_incomplete(workdir, output).is_file() {
+                continue;
+            }
             match value.tag("directory") {
                 Some(_) => remove(&path)?,
                 None => remove_output(&path, output)?,
@@ -391,6 +395,7 @@ pub fn restore_updates(workdir: &Path, job: &Job) -> std::io::Result<()> {
         }
         write_back(&backup, &path)?;
         remove(&backup)?;
+        let _ = crate::metadata::clear_incomplete(workdir, output);
         eprintln!("Restored previous version of {output} (updating job failed).");
     }
     Ok(())

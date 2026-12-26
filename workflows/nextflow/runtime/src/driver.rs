@@ -1420,6 +1420,7 @@ fn task_for(
         reuse,
         mounts: Vec::new(),
         zero_fails: false,
+        input_digest: request.input_digest.clone(),
     })
 }
 
@@ -1468,6 +1469,7 @@ fn exec_task(
         reuse,
         mounts: Vec::new(),
         zero_fails: false,
+        input_digest: request.input_digest.clone(),
     }
 }
 

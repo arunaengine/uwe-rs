@@ -2,11 +2,309 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use nextflow_evaluator::interpreter::{Error, Host};
+use nextflow_evaluator::lowered::{Input, Process};
 use nextflow_evaluator::number::Number;
-use nextflow_evaluator::value::Value;
+use nextflow_evaluator::value::{Key, PathValue, State, Value};
+use sha2::{Digest as _, Sha256};
+
+/// Stable SHA-256 hex digest of a process's non-staged `val` and `each` inputs, in declaration
+/// order. Returns `None` when the process has no such inputs, keeping existing task keys.
+pub(crate) fn input_digest(process: &Process, values: &[Value]) -> Option<String> {
+    let mut pairs = Vec::new();
+    for (input, value) in process.inputs.iter().zip(values) {
+        collect_values(process, input, value, &mut pairs);
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"nextflow-inputs-v1\0");
+    hasher.update((pairs.len() as u64).to_le_bytes());
+    for (name, value) in pairs {
+        write_bytes(&mut hasher, name.as_bytes());
+        encode_value(&value, &mut hasher, 0);
+    }
+    Some(to_hex(&hasher.finalize()))
+}
+
+fn collect_values<'a>(
+    process: &'a Process,
+    input: &Input,
+    value: &Value,
+    out: &mut Vec<(&'a str, Value)>,
+) {
+    match input {
+        Input::Value { slot } => {
+            let name = process
+                .variables
+                .iter()
+                .find(|(_, variable)| *variable == *slot)
+                .map_or("", |(name, _)| &**name);
+            out.push((name, value.clone()));
+        }
+        Input::Each(inner) => collect_values(process, inner, value, out),
+        Input::Tuple(parts) => {
+            let items = match value {
+                Value::List(list) => list.borrow().items.clone(),
+                other => vec![other.clone()],
+            };
+            for (part, item) in parts.iter().zip(&items) {
+                collect_values(process, part, item, out);
+            }
+        }
+        Input::Record(fields) => {
+            for (name, field) in fields {
+                let item = match value {
+                    Value::Map(map) => map
+                        .borrow()
+                        .entries
+                        .get(&Key(Value::String(name.clone())))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                collect_values(process, field, &item, out);
+            }
+        }
+        Input::Path { .. } | Input::Env(_) | Input::Stdin => {}
+    }
+}
+
+fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
+    if depth > 128 {
+        hasher.update(b"cycle\0");
+        return;
+    }
+    match value {
+        Value::Null => hasher.update(b"null\0"),
+        Value::Boolean(flag) => {
+            hasher.update(b"bool\0");
+            hasher.update([u8::from(*flag)]);
+        }
+        Value::Character(unit) => {
+            hasher.update(b"char\0");
+            hasher.update(unit.to_le_bytes());
+        }
+        Value::String(text) | Value::GString(text) => {
+            hasher.update(b"str\0");
+            write_bytes(hasher, text.as_bytes());
+        }
+        Value::Number(number) => encode_number(number, hasher),
+        Value::List(list) => {
+            hasher.update(b"list\0");
+            let borrowed = list.borrow();
+            if borrowed.items.is_empty()
+                && let Some(range) = &borrowed.range
+            {
+                hasher.update(b"range\0");
+                write_bytes(hasher, range.text().as_bytes());
+            } else {
+                hasher.update((borrowed.items.len() as u64).to_le_bytes());
+                for item in &borrowed.items {
+                    encode_value(item, hasher, depth + 1);
+                }
+            }
+        }
+        Value::Set(set) => {
+            hasher.update(b"set\0");
+            let mut items: Vec<[u8; 32]> = set
+                .borrow()
+                .items
+                .iter()
+                .map(|key| value_hash(&key.0, depth + 1))
+                .collect();
+            items.sort_unstable();
+            hasher.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                hasher.update(item);
+            }
+        }
+        Value::Map(map) => {
+            hasher.update(b"map\0");
+            // Sort by encoded key so native insertion order matches compiled JSON order.
+            let mut entries: Vec<([u8; 32], [u8; 32])> = map
+                .borrow()
+                .entries
+                .iter()
+                .map(|(key, item)| (value_hash(&key.0, depth + 1), value_hash(item, depth + 1)))
+                .collect();
+            entries.sort_unstable();
+            hasher.update((entries.len() as u64).to_le_bytes());
+            for (key, item) in entries {
+                hasher.update(key);
+                hasher.update(item);
+            }
+        }
+        Value::MapEntry(entry) => {
+            hasher.update(b"entry\0");
+            encode_value(&entry.0, hasher, depth + 1);
+            encode_value(&entry.1, hasher, depth + 1);
+        }
+        Value::MemoryUnit(bytes) => {
+            hasher.update(b"memory\0");
+            hasher.update(bytes.to_le_bytes());
+        }
+        Value::Duration(millis) => {
+            hasher.update(b"duration\0");
+            hasher.update(millis.to_le_bytes());
+        }
+        Value::Date(millis) => {
+            hasher.update(b"date\0");
+            hasher.update(millis.to_le_bytes());
+        }
+        Value::Path(path) => encode_path(path, hasher),
+        Value::Object(object) => match &object.borrow().state {
+            State::GroupKey(target, size) => {
+                hasher.update(b"group_key\0");
+                encode_value(target, hasher, depth + 1);
+                hasher.update(size.to_le_bytes());
+            }
+            _ => {
+                hasher.update(b"object\0");
+                write_bytes(hasher, object.borrow().class.as_bytes());
+                write_bytes(hasher, value.to_string().as_bytes());
+            }
+        },
+        other => {
+            hasher.update(b"other\0");
+            write_bytes(hasher, other.class_name().as_bytes());
+            write_bytes(hasher, other.to_string().as_bytes());
+        }
+    }
+}
+
+fn value_hash(value: &Value, depth: usize) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    encode_value(value, &mut hasher, depth);
+    hasher.finalize().into()
+}
+
+fn encode_number(number: &Number, hasher: &mut Sha256) {
+    match number {
+        Number::Integer(_) | Number::Long(_) | Number::BigInteger(_) => {
+            hasher.update(b"int\0");
+            write_bytes(hasher, number.to_string().as_bytes());
+        }
+        Number::Float(value) => {
+            let text = serde_json::Number::from_f64(f64::from(*value))
+                .map_or_else(|| value.to_string(), |n| n.to_string());
+            hasher.update(b"dec\0");
+            write_bytes(hasher, text.as_bytes());
+        }
+        Number::Double(value) => {
+            let text = serde_json::Number::from_f64(*value)
+                .map_or_else(|| value.to_string(), |n| n.to_string());
+            hasher.update(b"dec\0");
+            write_bytes(hasher, text.as_bytes());
+        }
+        Number::BigDecimal(_) => {
+            let text = serde_json::Number::from_f64(number.to_f64())
+                .map(|n| n.to_string())
+                .filter(|text| {
+                    Number::parse_decimal(text)
+                        .is_ok_and(|parsed| number.compare(&parsed).is_eq())
+                })
+                .unwrap_or_else(|| number.to_string());
+            hasher.update(b"dec\0");
+            write_bytes(hasher, text.as_bytes());
+        }
+    }
+}
+
+fn encode_path(path: &PathValue, hasher: &mut Sha256) {
+    if path.prefix.is_some() {
+        hasher.update(b"path:uri\0");
+        write_bytes(hasher, path.uri().as_bytes());
+        return;
+    }
+    let name = path.name();
+    let local = Path::new(&path.path);
+    match std::fs::metadata(local) {
+        Ok(metadata) if metadata.is_file() => {
+            hasher.update(b"path:file\0");
+            write_bytes(hasher, name.as_bytes());
+            hasher.update(hash_file(local));
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            hasher.update(b"path:dir\0");
+            write_bytes(hasher, name.as_bytes());
+            hasher.update(hash_dir(local));
+        }
+        _ => {
+            hasher.update(b"path:missing\0");
+            write_bytes(hasher, name.as_bytes());
+        }
+    }
+}
+
+fn hash_file(path: &Path) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let mut buffer = [0u8; 8192];
+        while let Ok(read) = file.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn hash_dir(root: &Path) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(current) = pending.pop() {
+        let mut entries: Vec<PathBuf> = match std::fs::read_dir(&current) {
+            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Err(_) => Vec::new(),
+        };
+        entries.sort();
+        for entry in entries {
+            let relative = entry.strip_prefix(root).unwrap_or(&entry);
+            let Ok(found) = std::fs::symlink_metadata(&entry) else {
+                continue;
+            };
+            if found.file_type().is_symlink() {
+                hasher.update(b"link\0");
+                write_bytes(&mut hasher, relative.to_string_lossy().as_bytes());
+                let target = std::fs::read_link(&entry).unwrap_or_default();
+                write_bytes(&mut hasher, target.to_string_lossy().as_bytes());
+            } else if found.is_dir() {
+                hasher.update(b"dir\0");
+                write_bytes(&mut hasher, relative.to_string_lossy().as_bytes());
+                pending.push(entry);
+            } else {
+                hasher.update(b"file\0");
+                write_bytes(&mut hasher, relative.to_string_lossy().as_bytes());
+                let executable = u8::from(found.permissions().mode() & 0o111 != 0);
+                hasher.update([executable]);
+                hasher.update(hash_file(&entry));
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn write_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 pub fn key(value: &Value, host: &mut dyn Host, deep: bool) -> Result<i64, Error> {
     let mut bytes = Vec::new();

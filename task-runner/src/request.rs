@@ -149,9 +149,16 @@ pub fn request(
         Network::Denied => OFFLINE_NAMESPACE,
         Network::Allowed | Network::Unstated => "",
     };
+    let inputs_tag = match &task.input_digest {
+        Some(digest) => format!("inputs-{digest}"),
+        None => String::new(),
+    };
     let spec = TaskSpec {
         format: FORMAT,
-        namespace: format!("{network}{}", if written { VOLUME_NAMESPACE } else { "" }),
+        namespace: format!(
+            "{network}{}{inputs_tag}",
+            if written { VOLUME_NAMESPACE } else { "" }
+        ),
         image,
         arguments: task.command.clone(),
         workdir: task.workdir.clone(),
@@ -375,5 +382,29 @@ mod tests {
         assert_eq!(identity(&task("", 4)), "4");
         let long = identity(&task(&"x".repeat(300), 5));
         assert_eq!(long.len(), STEP_LENGTH + 2);
+    }
+
+    #[test]
+    fn separates_input_digest() {
+        let plain = Task {
+            command: vec!["echo".into(), "ok".into()],
+            ..Task::default()
+        };
+        let base = request(&plain, Some("image@sha256:ab".into()), Vec::new(), None);
+        assert!(base.spec.namespace.is_empty());
+        assert_eq!(
+            base.spec.cache_key().unwrap().to_string(),
+            "sha256:7374a13c63ab8f037c40826972b9c017e64a4bf1676509bf132b3323448de008"
+        );
+        let mut first = plain.clone();
+        first.input_digest = Some("1".repeat(64));
+        let mut second = plain;
+        second.input_digest = Some("2".repeat(64));
+        let one = request(&first, Some("image@sha256:ab".into()), Vec::new(), None);
+        let two = request(&second, Some("image@sha256:ab".into()), Vec::new(), None);
+        assert_eq!(one.spec.namespace, format!("inputs-{}", "1".repeat(64)));
+        assert_ne!(one.spec.canonical().unwrap(), base.spec.canonical().unwrap());
+        assert_ne!(one.spec.cache_key().unwrap(), base.spec.cache_key().unwrap());
+        assert_ne!(one.spec.cache_key().unwrap(), two.spec.cache_key().unwrap());
     }
 }

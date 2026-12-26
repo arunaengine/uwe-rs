@@ -168,6 +168,7 @@ impl CommandRunner {
             reuse: workflow_graph::Reuse::Allowed,
             mounts: Vec::new(),
             zero_fails: false,
+            input_digest: None,
         }
     }
 

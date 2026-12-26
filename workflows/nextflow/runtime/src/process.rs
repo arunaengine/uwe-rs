@@ -102,6 +102,8 @@ pub struct TaskRequest {
     pub staged: Vec<(PathValue, String)>,
     /// The value of each input declaration, for run observers.
     pub values: Vec<Value>,
+    /// Stable digest of non-staged `val` and `each` inputs; `None` when the process has none.
+    pub input_digest: Option<String>,
     /// The parts of each output declaration, for run observers.
     pub declared: Vec<Vec<Part>>,
     pub input_environment: Vec<(Rc<str>, Value)>,
@@ -755,6 +757,7 @@ impl Binding {
             },
             directives,
             staged: frame.staged.clone(),
+            input_digest: crate::hash::input_digest(&self.process, &values),
             values: values.clone(),
             declared: rendered.outputs.iter().map(declared).collect(),
             input_environment: frame.input_environment.clone(),

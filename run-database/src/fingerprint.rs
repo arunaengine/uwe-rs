@@ -205,4 +205,26 @@ mod tests {
         assert_eq!(input_states(&shared), [None]);
         assert_eq!(before, fingerprint(&shared, &input_states(&shared)));
     }
+
+    #[test]
+    fn separates_input_digest() {
+        let plain = Task {
+            step: "P".into(),
+            command: vec!["echo".into(), "ok".into()],
+            ..Task::default()
+        };
+        let encoded = serde_json::to_string(&plain).expect("encodes");
+        assert!(!encoded.contains("input_digest"), "{encoded}");
+        let fixed = fingerprint(&plain, &[]);
+        assert_eq!(
+            fixed,
+            "sha256:4c4638db424043e7cab619beb642a204a3ee5a8b4b5fdc4b08e1ac06ec234910"
+        );
+        let mut first = plain.clone();
+        first.input_digest = Some("a".repeat(64));
+        let mut second = plain;
+        second.input_digest = Some("b".repeat(64));
+        assert_ne!(fixed, fingerprint(&first, &[]));
+        assert_ne!(fingerprint(&first, &[]), fingerprint(&second, &[]));
+    }
 }

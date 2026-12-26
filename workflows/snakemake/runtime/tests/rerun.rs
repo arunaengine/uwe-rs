@@ -998,3 +998,19 @@ fn notices_temporary_changes() {
     drop(driver);
     assert_eq!(ran_steps(folder.path(), &third), ["map", "call"]);
 }
+
+/// Snakemake 9.27 leaves a job alone when only an `ancient()` input that is there is made again,
+/// and runs it when that input was gone.
+#[test]
+fn spares_ancient_readers() {
+    let snakefile = "rule last:\n    input: ancient('mid.txt')\n    output: 'final.txt'\n    shell: 'unused'\nrule mid:\n    input: 'raw.txt'\n    output: 'mid.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    for (name, hours) in [("final.txt", 3), ("mid.txt", 2), ("raw.txt", 1)] {
+        std::fs::write(folder.path().join(name), name).unwrap();
+        age(&folder.path().join(name), hours);
+    }
+    assert_eq!(ran_steps(folder.path(), snakefile), ["mid"]);
+    std::fs::remove_file(folder.path().join("mid.txt")).unwrap();
+    age(&folder.path().join("raw.txt"), 0);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["mid", "last"]);
+}

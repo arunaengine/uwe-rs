@@ -644,11 +644,11 @@ impl Session {
                 if !planner.runs(entry.rule) {
                     continue;
                 }
-                if entry
-                    .dependencies
-                    .iter()
-                    .any(|(_, dependency)| self.needrun.get(dependency).copied().unwrap_or(false))
-                {
+                let waits = |(file, dependency): &(String, usize)| {
+                    self.needrun.get(dependency).copied().unwrap_or(false)
+                        && !planner.keeps_ancient(&self.interpreter, *job, file)
+                };
+                if entry.dependencies.iter().any(waits) {
                     self.needrun.insert(*job, true);
                 }
                 if self.needrun.get(job).copied().unwrap_or(false) || self.done.contains(job) {

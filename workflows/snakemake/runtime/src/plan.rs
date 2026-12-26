@@ -933,6 +933,14 @@ impl Planner {
         }
     }
 
+    /// Whether a job reads a file as `ancient()` that is there, so that the job which makes the
+    /// file again is no reason to run it.
+    pub(crate) fn keeps_ancient(&self, interpreter: &Interpreter, job: usize, file: &str) -> bool {
+        let ancient = (self.jobs[job].input.values.iter())
+            .any(|value| value.as_str() == Some(file) && value.tag("ancient").is_some());
+        ancient && self.exists(interpreter, file)
+    }
+
     /// The time of the oldest output of each job, and for a job without any the time of the
     /// first job that reads its files, as Snakemake's `update_output_mintime`.
     fn output_times(&self, interpreter: &Interpreter, roots: &[usize]) -> HashMap<usize, f64> {

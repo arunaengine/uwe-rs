@@ -197,6 +197,11 @@ impl Session {
     ) -> Result<Session, DriverError> {
         // Config files are relative to where the run starts, as Snakemake takes them.
         let mut launch = launch.clone();
+        for target in &mut launch.targets {
+            if !Path::new(target).is_absolute() {
+                *target = crate::functions::normpath(target);
+            }
+        }
         let started = |path: &Path| match folder {
             Some(folder) => folder.join(path),
             None => std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),

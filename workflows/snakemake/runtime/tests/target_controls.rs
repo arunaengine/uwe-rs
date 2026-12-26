@@ -411,3 +411,34 @@ fn leaves_unplanned_results() {
         assert_eq!(named, expected, "{until:?}: {exported}");
     }
 }
+
+/// Relative file targets like `./x` are normalized before planning and exporting results.
+#[test]
+fn normalizes_relative_targets() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        "rule file:\n    output: 'made.txt'\n    shell: 'touch {output}'\nrule dir:\n    output: directory('out')\n    shell: 'mkdir -p {output}'\n",
+    )
+    .unwrap();
+    for (target, class) in [
+        ("./made.txt", "File"),
+        ("sub/../made.txt", "File"),
+        ("./out", "Directory"),
+    ] {
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec![target.into()],
+            scratch: folder.path().join("scratch"),
+            simulated: true,
+            ..Launch::default()
+        };
+        let (settings, run) = (Default::default(), Default::default());
+        let mut driver = snakemake_runtime::spawn_driver(&launch, settings, run).unwrap();
+        let mut executor = Simulator::new(folder.path().join("simulator"));
+        let result = Engine::new(&mut executor).run("targets", &mut driver);
+        assert!(result.error.is_none(), "{target}: {:?}", result.error);
+        let exported = driver.exported().unwrap();
+        assert_eq!(exported["targets"][0]["class"], class, "{target}: {exported}");
+    }
+}

@@ -36,6 +36,80 @@ pub(crate) fn input_digest(process: &Process, values: &[Value]) -> Option<String
     Some(to_hex(&hasher.finalize()))
 }
 
+/// Mixes Kubernetes `pod` mount settings into `base`, leaving `base` unchanged when none are set.
+pub(crate) fn pod_digest(
+    base: Option<String>,
+    options: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<String> {
+    use serde_json::Value as Json;
+    let Some(items) = options.get("pod").and_then(Json::as_array) else {
+        return base;
+    };
+    let mut mounts: Vec<[u8; 32]> = items
+        .iter()
+        .filter(|item| {
+            item.as_object().is_some_and(|map| {
+                matches!(
+                    map.get("mountPath"),
+                    Some(Json::String(_) | Json::Number(_) | Json::Bool(_))
+                )
+            })
+        })
+        .map(|item| {
+            let mut hasher = Sha256::new();
+            encode_json(item, &mut hasher);
+            hasher.finalize().into()
+        })
+        .collect();
+    if mounts.is_empty() {
+        return base;
+    }
+    mounts.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update(b"nextflow-pod-mounts-v1\0");
+    match base {
+        Some(digest) => {
+            hasher.update([1]);
+            write_bytes(&mut hasher, digest.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    hasher.update((mounts.len() as u64).to_le_bytes());
+    mounts.iter().for_each(|mount| hasher.update(mount));
+    Some(to_hex(&hasher.finalize()))
+}
+
+fn encode_json(value: &serde_json::Value, hasher: &mut Sha256) {
+    use serde_json::Value as Json;
+    match value {
+        Json::Null => hasher.update(b"null\0"),
+        Json::Bool(flag) => hasher.update([b'b', u8::from(*flag)]),
+        Json::Number(number) => {
+            hasher.update(b"num\0");
+            write_bytes(hasher, number.to_string().as_bytes());
+        }
+        Json::String(text) => {
+            hasher.update(b"str\0");
+            write_bytes(hasher, text.as_bytes());
+        }
+        Json::Array(items) => {
+            hasher.update(b"arr\0");
+            hasher.update((items.len() as u64).to_le_bytes());
+            items.iter().for_each(|item| encode_json(item, hasher));
+        }
+        Json::Object(map) => {
+            hasher.update(b"obj\0");
+            let mut entries: Vec<(&str, &Json)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            hasher.update((entries.len() as u64).to_le_bytes());
+            for (key, item) in entries {
+                write_bytes(hasher, key.as_bytes());
+                encode_json(item, hasher);
+            }
+        }
+    }
+}
+
 fn collect_values<'a>(
     process: &'a Process,
     input: &Input,

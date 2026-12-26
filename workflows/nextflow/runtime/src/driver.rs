@@ -1394,6 +1394,7 @@ fn task_for(
         });
         command.splice(0..0, ["/bin/bash".into(), ".command.hooks".into()]);
     }
+    let input_digest = crate::hash::pod_digest(request.input_digest.clone(), &resources.options);
     Ok(Task {
         output_manifest: None,
         run_as: None,
@@ -1420,7 +1421,7 @@ fn task_for(
         reuse,
         mounts: Vec::new(),
         zero_fails: false,
-        input_digest: request.input_digest.clone(),
+        input_digest,
     })
 }
 

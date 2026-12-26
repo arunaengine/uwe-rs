@@ -2290,7 +2290,11 @@ fn reads_grouped_benchmark() {
             self.commands
                 .push((task.step.clone(), task.command.clone()));
             let folder = PathBuf::from(task.workdir.clone().unwrap_or_default());
-            if task.outputs.iter().any(|output| output.ends_with("out.txt")) {
+            if task
+                .outputs
+                .iter()
+                .any(|output| output.ends_with("out.txt"))
+            {
                 std::fs::write(folder.join("out.txt"), "new\n").unwrap();
             }
             if task

@@ -47,9 +47,11 @@ pub(crate) fn is_incomplete(interpreter: &Interpreter, output: &str) -> bool {
 
 /// Whether a temporary output in outside storage was remade without being uploaded.
 pub(crate) fn is_undelivered(interpreter: &Interpreter, output: &str) -> bool {
-    let path = interpreter
-        .host
-        .resolve(&record_path(output).replacen(FOLDER, ".snakemake/uwe-signatures", 1));
+    let path = interpreter.host.resolve(&record_path(output).replacen(
+        FOLDER,
+        ".snakemake/uwe-signatures",
+        1,
+    ));
     let Ok(bytes) = interpreter.host.read(&path) else {
         return false;
     };

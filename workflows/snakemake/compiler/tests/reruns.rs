@@ -357,3 +357,45 @@ fn compiles_relative_targets() {
         );
     }
 }
+
+/// A compiled run in a shared folder acknowledges every delivery queued at finish, even when
+/// none carries a signature record.
+#[test]
+fn finishes_compiled_deliveries() {
+    struct Local;
+    impl workflow_graph::Executor for Local {
+        fn run(&mut self, attempt: workflow_graph::Attempt) -> workflow_graph::Running {
+            let task = &attempt.task;
+            let folder = PathBuf::from(task.workdir.as_deref().unwrap_or_default());
+            let out = folder.join("out.txt");
+            std::fs::write(&out, "done\n").unwrap();
+            let started = SystemTime::UNIX_EPOCH;
+            let ended = started + Duration::from_secs(1);
+            workflow_graph::Running::ended(Ok(Outcome {
+                id: task.id,
+                files: vec![OutputFile {
+                    path: out.to_string_lossy().into_owned(),
+                    location: out.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                }],
+                started: Some(started),
+                ended: Some(ended),
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let snakefile = "rule make:\n    output: 'out.txt'\n    log: 'a.log', 'b.log'\n    benchmark: 'job.tsv'\n    shell: 'unused'\n";
+    let (folder, work) = working();
+    let mut driver = driver(folder.path(), &work, snakefile);
+    let mut executor = Local;
+    let execution = workflow_graph::Engine::new(&mut executor).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    assert!(work.join("a.log").is_file());
+    assert!(work.join("b.log").is_file());
+    assert!(work.join("job.tsv").is_file());
+}

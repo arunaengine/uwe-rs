@@ -3818,7 +3818,7 @@ pub fn spawn_driver(
                 }
             };
             let session = &mut session;
-            let mut ended = false;
+            let mut waiting: Option<usize> = None;
             while let Ok(request) = channel.requests.recv() {
                 let mut reply = match request {
                     Request::Inputs => {
@@ -3858,18 +3858,23 @@ pub fn spawn_driver(
                         reply
                     }
                     Request::Delivered(delivery) => {
+                        if let Some(left) = waiting.as_mut() {
+                            *left = left.saturating_sub(1);
+                        }
                         session.delivered(&delivery).map(|()| Vec::new())
                     }
                     Request::Finish => {
                         let result = session.finish().map(|()| Vec::new());
-                        ended = result.is_ok();
-                        let pending = !session
+                        let pending = session
                             .deliveries
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .is_empty();
+                            .len();
+                        if result.is_ok() {
+                            waiting = Some(pending);
+                        }
                         let _ = channel.replies.send(result);
-                        if ended && !pending {
+                        if waiting == Some(0) {
                             break;
                         }
                         continue;
@@ -3909,12 +3914,10 @@ pub fn spawn_driver(
                     notes.extend(session.take_notes());
                 }
                 session_draining.store(session.draining(), Ordering::Relaxed);
-                if ended && session.publications.is_empty() {
+                if waiting == Some(0) {
                     session.lock = None;
                 }
-                if channel.replies.send(reply).is_err()
-                    || (ended && session.publications.is_empty())
-                {
+                if channel.replies.send(reply).is_err() || waiting == Some(0) {
                     break;
                 }
             }

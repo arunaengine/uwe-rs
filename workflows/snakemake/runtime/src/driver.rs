@@ -3034,13 +3034,30 @@ impl Session {
         if (outcome.files.iter()).any(|file| self.interpreter.host.resolve(&file.path) == path) {
             return Ok(());
         }
+        let runs = (self.measured.remove(&job)).unwrap_or_else(|| vec![outcome.clone()]);
+        let text = crate::benchmark::text(&runs, &name);
+        if self.shared {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| DriverError::new(error.to_string()))?;
+            }
+            let mut temp = path.as_os_str().to_owned();
+            temp.push(format!(".uwe-{}-{}.part", self.run, outcome.id));
+            let temp = PathBuf::from(temp);
+            if let Err(error) =
+                std::fs::write(&temp, &text).and_then(|()| std::fs::rename(&temp, &path))
+            {
+                let _ = std::fs::remove_file(&temp);
+                return Err(DriverError::new(error.to_string()));
+            }
+            return Ok(());
+        }
         let file = self
             .launch
             .scratch
             .join(format!("benchmark-{}", outcome.id));
-        let runs = (self.measured.remove(&job)).unwrap_or_else(|| vec![outcome.clone()]);
         std::fs::create_dir_all(&self.launch.scratch)
-            .and_then(|()| std::fs::write(&file, crate::benchmark::text(&runs, &name)))
+            .and_then(|()| std::fs::write(&file, text))
             .map_err(|error| DriverError::new(error.to_string()))?;
         let mut deliveries = self
             .deliveries

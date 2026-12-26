@@ -2166,3 +2166,104 @@ rule consume:
     );
     assert!(!work.join("d").exists(), "temp directory removed");
 }
+
+/// A downstream rule in a shared working directory that reads a benchmark file during
+/// preparation sees the new measurement of a forced rerun, not the earlier run's numbers.
+#[test]
+fn reads_fresh_benchmark() {
+    struct LocalHost {
+        store: PathBuf,
+        commands: Vec<(String, Vec<String>)>,
+    }
+    impl Executor for LocalHost {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let task = &attempt.task;
+            self.commands
+                .push((task.step.clone(), task.command.clone()));
+            let folder = PathBuf::from(task.workdir.clone().unwrap_or_default());
+            if task.step == "make" {
+                std::fs::write(folder.join("out.txt"), "new\n").unwrap();
+            } else if task.step == "read" {
+                std::fs::write(folder.join("final.txt"), "done\n").unwrap();
+            }
+            let mut files = Vec::new();
+            for output in &task.outputs {
+                let path = Path::new(output.trim_end_matches('/'));
+                let Ok(metadata) = std::fs::metadata(path) else {
+                    continue;
+                };
+                let location = self.store.join(format!("{}-{}", task.id, files.len()));
+                if metadata.is_file() {
+                    std::fs::copy(path, &location).unwrap();
+                }
+                files.push(OutputFile {
+                    path: output.clone(),
+                    location: location.to_string_lossy().into_owned(),
+                    directory: metadata.is_dir(),
+                    ..OutputFile::default()
+                });
+            }
+            let started = std::time::SystemTime::UNIX_EPOCH;
+            let ended = started + std::time::Duration::from_secs(2);
+            Running::ended(Ok(Outcome {
+                id: task.id,
+                files,
+                started: Some(started),
+                ended: Some(ended),
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let snakefile = r#"
+rule all:
+    input: "final.txt"
+rule make:
+    output: "out.txt"
+    benchmark: "times.tsv"
+    shell: "unused"
+rule read:
+    input: "out.txt", "times.tsv"
+    output: "final.txt"
+    params: seen=lambda wildcards, input: open(input[1]).read().splitlines()[-1]
+    shell: "echo '{params.seen}'"
+"#;
+    let folder = folder();
+    let work = folder.path().join("work");
+    std::fs::write(work.join("Snakefile"), snakefile).unwrap();
+    std::fs::write(work.join("out.txt"), "old\n").unwrap();
+    std::fs::write(work.join("times.tsv"), "s\told\n99.00\tstale\n").unwrap();
+    std::fs::write(work.join("final.txt"), "old\n").unwrap();
+    let launch = Launch {
+        target: work.clone(),
+        scratch: folder.path().join("scratch"),
+        forceall: true,
+        ..Launch::default()
+    };
+    let options = snakemake_runtime::RunSettings {
+        shared_workdir: true,
+        ..Default::default()
+    };
+    let mut driver = snakemake_runtime::driver_with_options(&launch, Default::default(), options)
+        .expect("a driver");
+    let store = folder.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let mut host = LocalHost {
+        store,
+        commands: Vec::new(),
+    };
+    let execution = Engine::new(&mut host).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let read_cmd = host
+        .commands
+        .iter()
+        .find(|(step, _)| step == "read")
+        .map(|(_, cmd)| cmd.join(" "))
+        .expect("read ran");
+    assert!(!read_cmd.contains("stale"), "{read_cmd}");
+    assert!(read_cmd.contains("2.00\t"), "{read_cmd}");
+}

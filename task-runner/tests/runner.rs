@@ -381,6 +381,31 @@ fn resumes_tagged_images() {
 }
 
 #[test]
+fn separates_input_digests() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut first = task(root.path(), "a");
+    first.input_digest = Some("a".repeat(64));
+    let mut second = task(root.path(), "a");
+    second.input_digest = Some("b".repeat(64));
+    let runner = runner(root.path(), 0);
+    assert!(!execute(&runner, &request(&runner, &first)).reused);
+    assert!(execute(&runner, &request(&runner, &first)).reused);
+    assert!(!execute(&runner, &request(&runner, &second)).reused);
+    assert!(execute(&runner, &request(&runner, &second)).reused);
+    // Lineage resume also separates tasks that differ only in input_digest.
+    let tagged = |run: &Runner<Fake>, task: &Task| {
+        let prepared = block_on(run.request(task, Some("local/tool:dev".into()))).unwrap();
+        execute(run, &prepared)
+    };
+    let origin = runner_of(root.path(), "origin", std::time::Duration::ZERO, 0);
+    assert!(!tagged(&origin, &first).reused);
+    let mut resumed = runner_of(root.path(), "resumed", std::time::Duration::ZERO, 0);
+    resumed.resume_from(["origin".to_owned(), "resumed".to_owned()].into());
+    assert!(tagged(&resumed, &first).reused);
+    assert!(!tagged(&resumed, &second).reused);
+}
+
+#[test]
 fn reuses_shared_results() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let runner = runner(root.path(), 0);

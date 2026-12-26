@@ -700,6 +700,160 @@ fn resumes_given_values() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A resume runs a task again when a value of its inputs changed that its script does not name,
+/// as the hash of a Nextflow task holds every input.
+#[test]
+fn resumes_unnamed_values() {
+    let script = "process FETCH {\n    input:\n    val release\n    output:\n    stdout\n    script:\n    \"echo latest\"\n}\n\nworkflow {\n    FETCH(params.release)\n}\n";
+    let native = script.replace("    FETCH(", "    file('old.txt').delete()\n    FETCH(");
+    let mut wrong = Vec::new();
+    for (kind, script) in [("compiled", script), ("native", &native)] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        std::fs::write(root.join("main.nf"), script).expect("writes the pipeline");
+        for (release, reused) in [("one", false), ("one", true), ("two", false)] {
+            let (_, taken) = last_task(root, &["main.nf", "-resume", "--release", release]);
+            if taken != reused {
+                wrong.push(format!("{kind}, {release}: reused: {taken}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Same values resume across native and compiled runs, `each` changes rerun, paths inside
+/// values count by name and content, and processes without `val` keep `input_digest` unset.
+#[test]
+fn resumes_value_modes() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_a.join("ref.txt"), "same-bytes").unwrap();
+    std::fs::write(dir_b.join("ref.txt"), "same-bytes").unwrap();
+    let compiled = "process FETCH {\n    input:\n    val meta\n    output:\n    stdout\n    script:\n    \"echo latest\"\n}\n\nworkflow {\n    FETCH([a: 1, b: 2, ref: file(params.ref)])\n}\n";
+    let native = "process FETCH {\n    input:\n    val meta\n    output:\n    stdout\n    script:\n    \"echo latest\"\n}\n\nworkflow {\n    file('old.txt').delete()\n    FETCH([b: 2, a: 1, ref: file(params.ref)])\n}\n";
+    let a = dir_a.join("ref.txt").to_string_lossy().into_owned();
+    let b = dir_b.join("ref.txt").to_string_lossy().into_owned();
+    // Native then compiled, with swapped map key order and same file content in another dir.
+    std::fs::write(root.join("main.nf"), native).unwrap();
+    assert!(!last_task(root, &["main.nf", "-resume", "--ref", &a]).1);
+    std::fs::write(root.join("main.nf"), compiled).unwrap();
+    assert!(last_task(root, &["main.nf", "-resume", "--ref", &b]).1);
+    // Changing the content of the referenced file invalidates the resume.
+    std::fs::write(dir_b.join("ref.txt"), "other-bytes").unwrap();
+    assert!(!last_task(root, &["main.nf", "-resume", "--ref", &b]).1);
+    // Compiled then native also resumes on equal values.
+    std::fs::write(root.join("main.nf"), native).unwrap();
+    assert!(last_task(root, &["main.nf", "-resume", "--ref", &b]).1);
+
+    // An `each` value that is unnamed in the script invalidates resume when changed.
+    let each_folder = tempfile::tempdir().expect("a temporary directory");
+    let each_root = each_folder.path();
+    let each_script = "process PICK {\n    input:\n    each choice\n    output:\n    stdout\n    script:\n    \"echo static\"\n}\n\nworkflow {\n    PICK([params.choice])\n}\n";
+    let each_native = each_script.replace("    PICK(", "    file('old.txt').delete()\n    PICK(");
+    for (kind, script) in [("compiled", each_script), ("native", &each_native)] {
+        let sub = each_root.join(kind);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("main.nf"), script).unwrap();
+        assert!(!last_task(&sub, &["main.nf", "-resume", "--choice", "x"]).1, "{kind} first");
+        assert!(last_task(&sub, &["main.nf", "-resume", "--choice", "x"]).1, "{kind} same");
+        assert!(!last_task(&sub, &["main.nf", "-resume", "--choice", "y"]).1, "{kind} changed");
+    }
+}
+
+/// Tasks of other languages and Nextflow tasks without `val` inputs keep `input_digest` unset
+/// and keep their exact fingerprints and cache keys.
+#[test]
+fn keeps_other_keys() {
+    let cases: [(&str, &str, &str, &str); 7] = [
+        (
+            "snakemake",
+            "Snakefile",
+            "rule all:\n    output: \"out.txt\"\n    shell: \"echo ok > {output}\"\n",
+            "sha256:c0e21b4d10bc2a2c6fd1445bea1df6c9a5301996d21a2e7332e27fa09d57e0b0|sha256:84134ceefed763bddae8c8bf1c76f05df46202bb4a06cab0635f3bf1763478ec",
+        ),
+        (
+            "cwl",
+            "tool.cwl",
+            "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: [echo, ok]\ninputs: {}\noutputs: {}\n",
+            "sha256:18c4fad1379c5ab5579000ea193b339d7ec53a87ba74a76c52a838f672db4482|sha256:bc3055250a27b10c80de372d912d9c475bfef745d6a8f932bbb48e4e34e360de",
+        ),
+        (
+            "wdl",
+            "main.wdl",
+            "version 1.1\ntask P {\n    command <<< echo ok >>>\n    output { String s = read_string(stdout()) }\n}\n",
+            "sha256:9f1eb1055e75bc3d8088e040887b5060cd9ec21518c80cedf09dd766c99b7ee6|sha256:3e14abe4145ac1c725c5d350ce24be134304d5ef4b9605fe362ae898484f9e32",
+        ),
+        (
+            "argo",
+            "main.yaml",
+            "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  generateName: k-\nspec:\n  entrypoint: p\n  templates:\n    - name: p\n      container:\n        image: debian:12\n        command: [echo, ok]\n",
+            "sha256:3704c70bd424b0e046ecba45fcfd443cc3b79b098a06ca41c0ea053522fb4a22|sha256:eb344ab2ce90dad37de2c4fc75107d1690b16293159a8753eed496f6de643412",
+        ),
+        (
+            "galaxy",
+            "tool.xml",
+            "<tool id=\"t\" name=\"t\" version=\"1.0\"><command>echo ok</command><inputs/><outputs/></tool>\n",
+            "sha256:5261bcecf2eb520e0ec929c0ce308ea25c9d6a7460a40d58cca6a9c2426e13fc|sha256:7bce6fb2a6ecfcdbb91b3dbcafb977ac8119054ed3527628ea905fbcbdbd6896",
+        ),
+        (
+            "wir",
+            "main.wir.json",
+            "{\"wir_version\":\"0.1\",\"graphs\":[{\"name\":\"main\",\"inputs\":[],\"outputs\":[],\"ops\":[{\"path\":\"p\",\"kind\":{\"task\":{\"command\":[\"echo\",\"ok\"],\"image\":\"debian:12\"}}}],\"edges\":[]}],\"entry\":\"main\"}\n",
+            "sha256:3579e90bd5fa2da05c22a05b5bc6d935202bb3a54b4a642ffbca1c1038cb45cd|sha256:471a7e5ad39be681ca3531f270ba3684b33842ee9714e9edf7a1b89d5535e193",
+        ),
+        (
+            "nextflow",
+            "main.nf",
+            "process P {\n    output:\n    stdout\n    script:\n    \"echo ok\"\n}\nworkflow {\n    P()\n}\n",
+            "sha256:709cd65fa5a8cd40786d9d3e640858cb148982febc36e9e7d70fa78b6656d2fe|sha256:d3f752d0f7b6740879d432033697c820206e789d48121067decd9f9af4a7e1b5",
+        ),
+    ];
+    let mut found = Vec::new();
+    for (lang, file, text, expected) in cases {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let root = folder.path();
+        std::fs::write(root.join(file), text).expect("writes workflow");
+        let cache = root.join("cache");
+        let output = common::command()
+            .args(["run", "-executor", "simulator", file])
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .expect("runs uwe");
+        assert!(
+            output.status.success(),
+            "{lang}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let database = run_database::Database::open(&cache.join("uwe/runs.sqlite")).unwrap();
+        let run = database.runs(1).unwrap().remove(0).id;
+        let tasks = database.tasks(&run).unwrap();
+        let detail = database.task(&run, tasks[0].id).unwrap().unwrap();
+        let mut task = detail.description;
+        assert!(task.input_digest.is_none(), "{lang}: {:?}", task.input_digest);
+        for input in &mut task.inputs {
+            input.source.clear();
+        }
+        let fp = run_database::fingerprint(&task, &[]);
+        let req = task_runner::request(
+            &task,
+            Some("image@sha256:ab".into()),
+            Vec::new(),
+            None,
+        );
+        let key = req.spec.cache_key().unwrap().to_string();
+        let pair = format!("{fp}|{key}");
+        if pair != expected {
+            found.push(format!("{lang}: {pair}"));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
 /// A resume writes its results where the user asks for them now, also from another folder.
 #[test]
 fn resumes_other_places() {

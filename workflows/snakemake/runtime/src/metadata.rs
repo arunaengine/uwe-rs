@@ -45,6 +45,20 @@ pub(crate) fn is_incomplete(interpreter: &Interpreter, output: &str) -> bool {
         })
 }
 
+/// Whether a temporary output in outside storage was remade without being uploaded.
+pub(crate) fn is_undelivered(interpreter: &Interpreter, output: &str) -> bool {
+    let path = interpreter
+        .host
+        .resolve(&record_path(output).replacen(FOLDER, ".snakemake/uwe-signatures", 1));
+    let Ok(bytes) = interpreter.host.read(&path) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|record| record.get("undelivered")?.as_bool())
+        .unwrap_or(false)
+}
+
 pub(crate) fn mark_incomplete(workdir: &Path, output: &str) -> std::io::Result<()> {
     write_mark(workdir, &incomplete_path(workdir, output), b"")
 }

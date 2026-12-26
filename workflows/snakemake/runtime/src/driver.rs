@@ -2178,13 +2178,22 @@ impl Session {
                 let delivered = deliveries.iter().any(|delivery| {
                     delivery.target.trim_end_matches('/') == target.trim_end_matches('/')
                 });
-                let record = OutputRecord {
+                let mut record = OutputRecord {
                     output: output.to_owned(),
                     signature: signature.clone(),
                     temporary: value.tag("temp").is_some() || value.tag("pipe").is_some(),
                     directory: value.tag("directory").is_some(),
                     storage,
                 };
+                if self.shared
+                    && !delivered
+                    && record.temporary
+                    && record.storage.is_some()
+                    && !self.state.borrow().profile.notemp
+                    && let Some(fields) = record.signature.as_object_mut()
+                {
+                    fields.insert("undelivered".into(), serde_json::Value::Bool(true));
+                }
                 match self.shared || delivered {
                     true => sent.push(record),
                     false => kept.push(record),
@@ -3223,7 +3232,7 @@ impl Session {
         }
         self.publications = remaining;
         let clean = !self.shared && !self.launch.simulated && !self.state.borrow().profile.notemp;
-        for record in undelivered {
+        for mut record in undelivered {
             let output = &record.output;
             if clean && record.temporary {
                 let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
@@ -3266,6 +3275,8 @@ impl Session {
                             "cannot remove temporary output {output}: {error}"
                         ))
                     })?;
+                } else if let Some(fields) = record.signature.as_object_mut() {
+                    fields.insert("undelivered".into(), serde_json::Value::Bool(true));
                 }
             }
             match crate::metadata::clear_incomplete(&self.workdir, output) {

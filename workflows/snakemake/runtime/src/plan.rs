@@ -339,6 +339,17 @@ impl Planner {
     }
 
     fn exists(&self, interpreter: &Interpreter, file: &str) -> bool {
+        let made = self.fixed.iter().any(|job| {
+            !self.running.contains(job)
+                && self.jobs[*job]
+                    .output
+                    .values
+                    .iter()
+                    .any(|value| value.as_str() == Some(file))
+        });
+        if !made && crate::metadata::is_undelivered(interpreter, file) {
+            return false;
+        }
         let path = interpreter.host.resolve(file);
         interpreter.host.stat(&path).is_some()
     }
@@ -991,6 +1002,7 @@ impl Planner {
         for job in self.ordered_jobs(roots).into_iter().rev() {
             let own = (self.jobs[job].output.values.iter())
                 .filter_map(Value::as_str)
+                .filter(|file| self.exists(interpreter, file))
                 .filter_map(|file| modified(interpreter, file, false))
                 .reduce(f64::min);
             if let Some(time) = own.or(times.get(&job).copied()) {

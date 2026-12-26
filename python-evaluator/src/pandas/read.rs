@@ -190,18 +190,19 @@ pub(super) fn read(
             return Err(Error::unsupported(format!("pandas.read_csv {name}")));
         }
     }
-    if let Some(engine) = args.take_keyword("engine")
-        && !engine.is_none()
-        && !matches!(
-            engine.as_str(),
-            Some("c" | "python" | "python-fast" | "pyarrow")
-        )
-    {
-        return Err(Error::value_error(format!(
-            "The 'engine' option is not supported with the value {}",
-            crate::format::plain_repr(&engine)
-        )));
-    }
+    let python_engine = match args.take_keyword("engine") {
+        Some(engine) if !engine.is_none() => match engine.as_str() {
+            Some("c" | "pyarrow") => false,
+            Some("python" | "python-fast") => true,
+            _ => {
+                return Err(Error::value_error(format!(
+                    "The 'engine' option is not supported with the value {}",
+                    crate::format::plain_repr(&engine)
+                )));
+            }
+        },
+        _ => false,
+    };
     for name in ["parse_dates", "date_format", "iterator", "chunksize"] {
         if let Some(value) = args.take_keyword(name) {
             let requested = if name == "chunksize" || name == "date_format" {
@@ -322,6 +323,7 @@ pub(super) fn read(
         separator,
         quote,
         comment,
+        python_engine,
         header,
         names,
         skip_rows,

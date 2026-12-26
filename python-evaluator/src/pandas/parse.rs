@@ -18,6 +18,8 @@ pub(super) struct Options {
     pub(super) separator: Separator,
     pub(super) quote: Option<char>,
     pub(super) comment: Option<char>,
+    /// Python's engine splits the fields first, so it finds a comment inside quotes too.
+    pub(super) python_engine: bool,
     pub(super) header: Option<usize>,
     pub(super) names: Option<Vec<Value>>,
     pub(super) skip_rows: Vec<usize>,
@@ -50,6 +52,15 @@ fn fields(record: &str, options: &Options) -> Vec<String> {
         for field in &mut fields {
             *field = field.trim_start().to_owned();
         }
+    }
+    if options.python_engine
+        && let Some(comment) = options.comment
+        && let Some(index) = fields.iter().position(|field| field.contains(comment))
+    {
+        let kept = fields[index].split(comment).next().unwrap_or_default();
+        let kept = Some(kept.to_owned()).filter(|kept| !kept.is_empty());
+        fields.truncate(index);
+        fields.extend(kept);
     }
     fields
 }

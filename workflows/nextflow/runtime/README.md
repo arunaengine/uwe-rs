@@ -70,7 +70,9 @@ Nextflow's own reports of a real run, as the `trace`, `timeline`, `report` and `
 of the config turn them on: the trace of every task attempt, a timeline, a report with a
 summary and the tasks, and the graph of the processes. nf-core pipelines turn all four on,
 with files in `pipeline_info/`. The driver writes them at the end of the run into its own
-folder and asks the engine to deliver them, so that a simulated run writes none.
+folder and asks the engine to deliver them, so that a simulated run writes none. The file of an
+earlier run is replaced only when the scope sets `overwrite`: else the run writes no new trace,
+and for a timeline, a report or a graph it does not start, as in Nextflow.
 
 The trace has the columns that Nextflow's has. What uwe does not measure yet, like the
 CPU and memory that a task used, or has no counterpart for, like the hash of a work folder,

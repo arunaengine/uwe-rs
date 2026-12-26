@@ -166,7 +166,7 @@ fn open(opening: &Opening, options: &Options) -> Result<Box<dyn TaskAdapter>, Dr
             .map(|script| folder.join(script).to_string_lossy().into_owned()),
         feeds: process.feeds.clone(),
     });
-    adapter.start(processes.collect());
+    adapter.start(processes.collect())?;
     Ok(Box::new(Tasks {
         adapter,
         calls: HashMap::new(),

@@ -125,6 +125,8 @@ pub struct TaskRequest {
 #[derive(Debug, Default)]
 pub struct TaskOutcome {
     pub id: TaskId,
+    /// Whether a resumed run took it from an earlier run.
+    pub cached: bool,
     pub exit_status: i32,
     /// An output collection failure, handled by the process like an execution failure.
     pub failure: Option<Error>,
@@ -386,8 +388,13 @@ impl Behaviour for ProcessNode {
                 context.remember_task_files(&outcome.files);
                 let (frame, task) = (&flight.frame, &flight.task);
                 let interpreter = &mut *context.interpreter;
-                let deliveries =
-                    publish::deliveries(interpreter, frame, task, &flight.publish, &files)?;
+                let deliveries = publish::deliveries(
+                    interpreter,
+                    (frame, task),
+                    &flight.publish,
+                    &files,
+                    &outcome,
+                )?;
                 context.deliver(deliveries);
                 values
             }

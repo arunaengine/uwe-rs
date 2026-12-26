@@ -11,7 +11,7 @@ use nextflow_evaluator::interpreter::{Error, Interpreter, TaskDirective, TaskFra
 use nextflow_evaluator::value::{Key, PathValue, Value};
 use workflow_graph::{Delivery, DeliveryMode};
 
-use crate::process::glob_matches;
+use crate::process::{TaskOutcome, glob_matches};
 
 /// One `publishDir` of a task, with its path resolved.
 pub(crate) struct Rule {
@@ -21,8 +21,8 @@ pub(crate) struct Rule {
     pattern: Option<String>,
     /// A closure that names the published file, or leaves it out with `null`.
     save_as: Option<Value>,
-    /// Whether a file already at the target is replaced.
-    overwrite: bool,
+    /// Whether a file already at the target is replaced, when `overwrite` says it.
+    overwrite: Option<bool>,
 }
 
 /// The `publishDir` rules of a task: from each directive, a path with named options, a map of
@@ -85,7 +85,7 @@ pub(crate) fn rules(
                 mode,
                 pattern: get("pattern").map(|pattern| pattern.to_string()),
                 save_as: get("saveAs").filter(|save_as| !matches!(save_as, Value::Null)),
-                overwrite: get("overwrite").is_none_or(|overwrite| overwrite.truth()),
+                overwrite: get("overwrite").map(|overwrite| overwrite.truth()),
             });
         }
     }
@@ -93,17 +93,19 @@ pub(crate) fn rules(
 }
 
 /// Where each output of a finished task goes by the rules: each file whose name matches the
-/// pattern, under the name that `saveAs` gives it, in the folder of the rule.
+/// pattern, under the name that `saveAs` gives it, in the folder of the rule. A file that is
+/// there stays by default when a resumed run took the task from an earlier run.
 pub(crate) fn deliveries(
     interpreter: &mut Interpreter,
-    frame: &TaskFrame,
-    task_object: &Value,
+    (frame, task_object): (&TaskFrame, &Value),
     rules: &[Rule],
     files: &[(String, PathValue)],
+    outcome: &TaskOutcome,
 ) -> Result<Vec<Delivery>, Error> {
     let mut deliveries = Vec::new();
     for rule in rules {
         for (name, location) in files {
+            let folder = outcome.folders.contains(name);
             // Nextflow names each file by its path from the work directory, so the work
             // directory itself, an output like `path("./.")`, has the empty name, which no
             // rule publishes.
@@ -127,12 +129,15 @@ pub(crate) fn deliveries(
                 continue;
             }
             let target = rule.path.join(path_text(&saved));
+            let target = target.to_string_lossy().into_owned();
+            // A storage provider refuses a folder that must not replace anything.
+            let replaced = !outcome.cached || folder && target.contains("://");
             deliveries.push(Delivery {
                 // The address of a remote file, like one in a store on S3.
                 location: location.uri(),
-                target: target.to_string_lossy().into_owned(),
+                target,
                 mode: rule.mode,
-                overwrite: rule.overwrite,
+                overwrite: rule.overwrite.unwrap_or(replaced),
             });
         }
     }

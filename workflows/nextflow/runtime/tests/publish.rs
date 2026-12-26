@@ -654,3 +654,53 @@ workflow { MAKE() }
     let wanted = launch.join("chosen/made/result.txt");
     assert_eq!(deliveries[0].target, wanted.to_string_lossy());
 }
+
+/// As Nextflow documents it, `overwrite` is off by default for a task that a resumed run takes
+/// from an earlier one, so that a published file that the user edited stays.
+#[test]
+fn keeps_published_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let launched = directory.path().to_owned();
+    let deliver = |option: &str, folder: bool, (resume, cached): (bool, bool)| {
+        let path = if folder {
+            "s3://bucket/results"
+        } else {
+            "results"
+        };
+        let script = format!(
+            "process MAKE {{\n    publishDir '{path}', mode: 'copy'{option}\n    output:\n    path 'result'\n    script:\n    'true'\n}}\nworkflow {{ MAKE() }}\n"
+        );
+        std::fs::write(launched.join("main.nf"), script).unwrap();
+        let settings = nextflow_runtime::driver::Settings {
+            host: Box::new(Launched(launched.clone())),
+            resume,
+            ..Default::default()
+        };
+        let launch = Launch {
+            target: launched.join("main.nf"),
+            ..Launch::default()
+        };
+        let mut driver = nextflow_runtime::driver::Nextflow::new(&launch, settings).unwrap();
+        let tasks = workflow_graph::Driver::start(&mut driver).unwrap();
+        let outcome = workflow_graph::Outcome {
+            id: tasks[0].id,
+            cached,
+            files: vec![workflow_graph::OutputFile {
+                path: "result".into(),
+                location: "/work/result".into(),
+                directory: folder,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        workflow_graph::Driver::complete(&mut driver, outcome).unwrap();
+        workflow_graph::Driver::deliveries(&mut driver)[0].overwrite
+    };
+    assert!(!deliver("", false, (true, true)), "a resumed task");
+    assert!(deliver("", false, (true, false)), "a task that ran again");
+    assert!(deliver("", false, (false, true)), "a run that is no resume");
+    assert!(deliver(", overwrite: true", false, (true, true)));
+    assert!(!deliver(", overwrite: false", false, (false, false)));
+    // A storage provider cannot keep an existing folder, so a folder there is written again.
+    assert!(deliver("", true, (true, true)), "a remote folder");
+}

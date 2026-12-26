@@ -202,9 +202,10 @@ impl Adapter {
     }
 
     /// Starts the observers and reports of the run, which the config turns on, with the
-    /// process graph of the pipeline that the compiler recorded.
-    pub fn start(&mut self, processes: Vec<observer::Process>) {
-        self.driver.reports_started(&self.options, processes);
+    /// process graph of the pipeline that the compiler recorded. A run whose report would
+    /// replace an earlier one does not start.
+    pub fn start(&mut self, processes: Vec<observer::Process>) -> Result<(), DriverError> {
+        self.driver.reports_started(&self.options, processes)
     }
 
     /// Tells the reports that an attempt started.
@@ -310,8 +311,13 @@ impl Adapter {
             let failure = match binding.collect(interpreter, &mut flight, &mut outcome)? {
                 Collected::Values { mut values, files } => {
                     let (frame, task) = (&flight.frame, &flight.task);
-                    let deliveries =
-                        publish::deliveries(interpreter, frame, task, &flight.publish, &files)?;
+                    let deliveries = publish::deliveries(
+                        interpreter,
+                        (frame, task),
+                        &flight.publish,
+                        &files,
+                        &outcome,
+                    )?;
                     flight.typed_values(interpreter, &mut values)?;
                     let outputs = values
                         .iter()

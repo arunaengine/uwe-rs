@@ -258,7 +258,7 @@ fn matches_native_traces() {
     let expected = trace(&native.deliveries());
     drop(native);
     let mut adapter = Adapter::new(&launch, settings(directory.path()), json!({})).unwrap();
-    adapter.start(Vec::new());
+    adapter.start(Vec::new()).unwrap();
     let words = [json!([{"id": "a"}, "hello"]), json!([{"id": "b"}, "world"])];
     for (index, (task, word)) in started.iter().zip(&words).enumerate() {
         let prepared = adapter.prepare(
@@ -400,4 +400,27 @@ fn names_remote_files() {
         [(location.to_owned(), "result.txt".to_owned())],
         "named by it too"
     );
+}
+
+/// A resumed compiled run leaves the published files of the tasks it takes from an earlier run.
+#[test]
+fn keeps_published_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, greet, _) = setup(directory.path());
+    let word = [json!([{"id": "a"}, "hello"])];
+    for (resume, cached) in [(true, true), (true, false), (false, true)] {
+        let settings = Settings {
+            resume,
+            ..settings(directory.path())
+        };
+        let mut adapter = Adapter::new(&launch, settings, json!({})).unwrap();
+        let task = run(adapter.prepare(&greet, &word, 1, TaskId(1)).unwrap());
+        let outcome = Outcome {
+            cached,
+            ..outcome(&task, 1, 0, &["hello.txt"])
+        };
+        let (_, deliveries) = accepted(adapter.complete(outcome).unwrap());
+        let kept = resume && cached;
+        assert_eq!(deliveries[0].overwrite, !kept, "{resume}, {cached}");
+    }
 }

@@ -25,9 +25,20 @@ enum Cell {
     Text(String),
 }
 
-/// The text of the benchmark file of a job that ended with this outcome, for a file of this
-/// name.
-pub fn text(outcome: &Outcome, name: &str) -> String {
+/// The text of the benchmark file of a job whose measured runs ended with these outcomes, for a
+/// file of this name.
+pub fn text(outcomes: &[Outcome], name: &str) -> String {
+    let lines: Vec<String> = (outcomes.iter())
+        .map(|outcome| line(outcome, name))
+        .collect();
+    match name.ends_with(".jsonl") {
+        true => lines.concat(),
+        false => format!("{}\n{}", HEADER.join("\t"), lines.concat()),
+    }
+}
+
+/// The line of one run.
+fn line(outcome: &Outcome, name: &str) -> String {
     let cells = cells(outcome);
     if name.ends_with(".jsonl") {
         let mut fields: Vec<(&str, &Cell)> = HEADER.iter().copied().zip(cells.iter()).collect();
@@ -53,7 +64,7 @@ pub fn text(outcome: &Outcome, name: &str) -> String {
             Cell::Text(text) => text.clone(),
         })
         .collect();
-    format!("{}\n{}\n", HEADER.join("\t"), values.join("\t"))
+    format!("{}\n", values.join("\t"))
 }
 
 /// The values of the columns.
@@ -143,7 +154,7 @@ mod tests {
 
     #[test]
     fn matches_benchmark_columns() {
-        let text = text(&outcome(), "bench.tsv");
+        let text = text(&[outcome()], "bench.tsv");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -157,7 +168,7 @@ mod tests {
 
     #[test]
     fn sorts_benchmark_keys() {
-        let text = text(&outcome(), "bench.jsonl");
+        let text = text(&[outcome()], "bench.jsonl");
         assert!(
             text.starts_with("{\"cpu_time\": 1862.75, \"h:m:s\": \"1:02:05\", "),
             "{text}"

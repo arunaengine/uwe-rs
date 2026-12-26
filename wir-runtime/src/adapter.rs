@@ -177,6 +177,11 @@ pub trait TaskAdapter {
     fn refused(&self) -> Option<String> {
         None
     }
+
+    /// The target results of a session that ran a workflow, like a Snakemake checkpoint region.
+    fn exported(&self) -> Option<Json> {
+        None
+    }
 }
 
 /// What an adapter opens with: the source context of its first op and the run around it.
@@ -567,6 +572,13 @@ impl Dialects {
             true => Ok(()),
             false => Err(DriverError::new(problems.join("; "))),
         }
+    }
+
+    /// The target results exported by an opened adapter, if any.
+    pub fn exported(&self) -> Option<Json> {
+        self.opened
+            .iter()
+            .find_map(|opened| opened.adapter.exported())
     }
 
     /// Gives the tasks of an adapter run ids: the same one again for a task it asked for

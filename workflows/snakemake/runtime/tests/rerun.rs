@@ -877,3 +877,542 @@ fn try_steps(
     driver.finish()?;
     Ok(steps)
 }
+
+/// A checkpoint that runs again replaces its folder, as Snakemake removes the old one before the
+/// job, so the jobs after it see only the files of the new run.
+#[test]
+fn forgets_old_folders() {
+    use workflow_graph::{Driver, Files, LocalFiles, Outcome, OutputFile, Task};
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    std::fs::write(
+        path("Snakefile"),
+        r#"
+import os
+def parts(wildcards):
+    folder = checkpoints.split.get().output[0]
+    names = glob_wildcards(folder + "/{name}.txt").name
+    return expand(folder + "/{name}.txt", name=sorted(names))
+rule join:
+    input: parts
+    output: "joined.txt"
+    params: old=lambda wildcards: os.path.exists("parts/b.txt")
+    shell: "echo {params.old}"
+checkpoint split:
+    input: "raw.txt"
+    output: directory("parts")
+    shell: "unused"
+"#,
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: path("scratch"),
+        ..Launch::default()
+    };
+    let complete = |driver: &mut dyn Driver, task: &Task, made: &std::path::Path| {
+        let file = OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            directory: made.is_dir(),
+            ..OutputFile::default()
+        };
+        let outcome = Outcome {
+            id: task.id,
+            files: vec![file],
+            ..Outcome::default()
+        };
+        let next = driver.complete(outcome).unwrap();
+        for delivery in driver.deliveries() {
+            LocalFiles.deliver(&delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+        next
+    };
+    for (second, minutes, old) in [("b.txt", 0, "echo True"), ("c.txt", 10, "echo False")] {
+        std::fs::write(path("raw.txt"), second).unwrap();
+        let raw = std::fs::File::options().write(true).open(path("raw.txt"));
+        let time = SystemTime::now() + Duration::from_secs(minutes * 60);
+        raw.unwrap().set_modified(time).unwrap();
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let split = driver.start().unwrap().remove(0);
+        assert_eq!(split.step, "split");
+        let made = path(&format!("made-{second}"));
+        std::fs::create_dir(&made).unwrap();
+        for name in ["a.txt", second] {
+            std::fs::write(made.join(name), name).unwrap();
+        }
+        let join = complete(driver.as_mut(), &split, &made).remove(0);
+        let read: Vec<_> = (join.inputs.iter().map(|input| input.path.as_str()))
+            .filter(|input| input.starts_with("parts/"))
+            .collect();
+        assert_eq!(read, ["parts/a.txt", &format!("parts/{second}")]);
+        assert_eq!(join.script.as_deref(), Some(old));
+        let joined = path(&format!("joined-{second}"));
+        std::fs::write(&joined, "joined").unwrap();
+        assert!(complete(driver.as_mut(), &join, &joined).is_empty());
+        driver.finish().unwrap();
+    }
+}
+
+/// Snakemake 9.27 also records jobs whose outputs are all temporary, so a changed rule makes them
+/// and the results after them again; a run that failed before those results leaves this to the next.
+#[test]
+fn notices_temporary_changes() {
+    let first = "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    shell: 'unused'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    params: depth=1\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    assert_eq!(ran_steps(folder.path(), first), ["map", "call"]);
+    assert!(ran_steps(folder.path(), first).is_empty());
+    let second = first.replace("depth=1", "depth=2");
+    assert_eq!(ran_steps(folder.path(), &second), ["map", "call"]);
+    assert!(ran_steps(folder.path(), &second).is_empty());
+    let third = first.replace("depth=1", "depth=3");
+    std::fs::write(folder.path().join("Snakefile"), &third).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let map = driver.start().unwrap().remove(0);
+    let file = workflow_graph::OutputFile {
+        path: map.outputs[0].clone(),
+        location: folder.path().join("made-map").to_string_lossy().into(),
+        ..Default::default()
+    };
+    let made = workflow_graph::Outcome {
+        id: map.id,
+        files: vec![file],
+        ..Default::default()
+    };
+    let call = driver.complete(made).unwrap().remove(0);
+    let failed = workflow_graph::Outcome {
+        id: call.id,
+        exit_code: 1,
+        ..Default::default()
+    };
+    assert!(driver.complete(failed).unwrap().is_empty());
+    assert!(driver.finish().is_err());
+    drop(driver);
+    assert_eq!(ran_steps(folder.path(), &third), ["map", "call"]);
+}
+
+/// Snakemake 9.27 leaves a job alone when only an `ancient()` input that is there is made again,
+/// and runs it when that input was gone.
+#[test]
+fn spares_ancient_readers() {
+    let snakefile = "rule last:\n    input: ancient('mid.txt')\n    output: 'final.txt'\n    shell: 'unused'\nrule mid:\n    input: 'raw.txt'\n    output: 'mid.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    for (name, hours) in [("final.txt", 3), ("mid.txt", 2), ("raw.txt", 1)] {
+        std::fs::write(folder.path().join(name), name).unwrap();
+        age(&folder.path().join(name), hours);
+    }
+    assert_eq!(ran_steps(folder.path(), snakefile), ["mid"]);
+    std::fs::remove_file(folder.path().join("mid.txt")).unwrap();
+    age(&folder.path().join("raw.txt"), 0);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["mid", "last"]);
+}
+
+/// A rule may read the old version of the file that it updates, which is no cycle: Snakemake 9.27
+/// leaves `before_update()` inputs out of its check for one.
+#[test]
+fn updates_read_files() {
+    let snakefile = "rule all:\n    input: 'all.txt'\nrule add:\n    input: 'new.txt', before_update('all.txt')\n    output: update('all.txt')\n    shell: 'unused'\n";
+    let files = [("all.txt", 2), ("new.txt", 1)];
+    assert_eq!(first_steps(snakefile, &files), ["add"]);
+    let files = [("all.txt", 1), ("new.txt", 2)];
+    assert!(first_steps(snakefile, &files).is_empty());
+}
+
+/// Writes the record of Snakemake for the output `a.txt`.
+fn write_record(folder: &std::path::Path, record: serde_json::Value) -> std::path::PathBuf {
+    let records = folder.join(".snakemake/metadata");
+    std::fs::create_dir_all(&records).unwrap();
+    // The name of `a.txt` in URL-safe Base64.
+    let path = records.join("YS50eHQ=");
+    std::fs::write(&path, record.to_string()).unwrap();
+    path
+}
+
+/// Outputs that Snakemake 9.27 made have its records, whose params tell of a change as there: by
+/// their Python texts, without those of functions that take files or resources of the job.
+#[test]
+fn compares_recorded_params() {
+    let snakefile = "rule make:\n    input: 'in.txt'\n    output: 'a.txt'\n    params: 2, names=['a', \"it's\"], table={'b': 1.5, 'a': None}, kind=lambda wildcards: 'n', size=lambda wildcards, input: input.size\n    shell: 'unused'\n";
+    let known = ["2", "['a', \"it's\"]", "{'b': 1.5, 'a': None}", "'n'"];
+    let older: Vec<_> = known.iter().map(|text| text.replace('2', "3")).collect();
+    let unknown = snakefile.replace("kind=lambda wildcards: 'n'", "kind=lambda wildcards: {'n'}");
+    for (text, version, params, profile, runs) in [
+        (snakefile, 6, serde_json::json!(known), "", false),
+        (snakefile, 6, serde_json::json!(older), "", true),
+        (snakefile, 5, serde_json::json!(older), "", false),
+        (snakefile, 6, serde_json::json!(older), "code", false),
+        (snakefile, 6, serde_json::json!(older), "params", true),
+        (snakefile, 6, serde_json::Value::Null, "", false),
+        // uwe knows no reliable text of a set, whose order changes between runs of Python.
+        (&unknown, 6, serde_json::json!(older), "", false),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, hours) in [("in.txt", 2), ("a.txt", 1)] {
+            std::fs::write(folder.path().join(name), name).unwrap();
+            age(&folder.path().join(name), hours);
+        }
+        let record =
+            serde_json::json!({"record_format_version": version, "params": params.clone()});
+        write_record(folder.path(), record);
+        if !profile.is_empty() {
+            let path = folder.path().join("profiles/default");
+            std::fs::create_dir_all(&path).unwrap();
+            let settings = format!("rerun-triggers: [{profile}]\n");
+            std::fs::write(path.join("config.yaml"), settings).unwrap();
+        }
+        let steps = ran_steps(folder.path(), text);
+        assert_eq!(
+            steps.len(),
+            usize::from(runs),
+            "{version} {params} {profile}"
+        );
+    }
+}
+
+/// Once uwe made an output again, the record of Snakemake for it is no longer true: its input
+/// checksum must not hide that the input went back to the old content since.
+#[test]
+fn drops_outdated_records() {
+    // SHA-256 of "first".
+    let digest = "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e";
+    let snakefile = "rule make:\n    input: 'in.txt'\n    output: 'a.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    let write = |text: &str, minutes: u64| {
+        std::fs::write(folder.path().join("in.txt"), text).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(folder.path().join("in.txt"));
+        let time = SystemTime::now() + Duration::from_secs(minutes * 60);
+        file.unwrap().set_modified(time).unwrap();
+    };
+    std::fs::write(folder.path().join("a.txt"), "made of first").unwrap();
+    let record = serde_json::json!({"input_checksums": {"in.txt": digest}});
+    let record = write_record(folder.path(), record);
+    write("first", 5);
+    assert!(ran_steps(folder.path(), snakefile).is_empty());
+    assert!(record.exists());
+    write("second", 10);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["make"]);
+    write("first", 15);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["make"]);
+}
+
+/// Delivering a log or benchmark beside a temporary output must not publish the temporary
+/// output's signature before the run ends well.
+#[test]
+fn delays_temporary_records() {
+    for extra in ["log: 'map.log'", "benchmark: 'map.tsv'"] {
+        let first = format!(
+            "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    shell: 'unused'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    {extra}\n    params: depth=1\n    shell: 'unused'\n"
+        );
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+        assert_eq!(ran_steps(folder.path(), &first), ["map", "call"], "{extra}");
+        let second = first.replace("depth=1", "depth=2");
+        std::fs::write(folder.path().join("Snakefile"), &second).unwrap();
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let map = driver.start().unwrap().remove(0);
+        let file = workflow_graph::OutputFile {
+            path: "x.bam".into(),
+            location: folder.path().join("made-map").to_string_lossy().into(),
+            ..Default::default()
+        };
+        let made = workflow_graph::Outcome {
+            id: map.id,
+            files: vec![file],
+            ..Default::default()
+        };
+        let call = driver.complete(made).unwrap().remove(0);
+        let deliveries = driver.deliveries();
+        assert!(!deliveries.is_empty(), "{extra}");
+        for delivery in deliveries {
+            driver.delivered(&delivery).unwrap();
+        }
+        let failed = workflow_graph::Outcome {
+            id: call.id,
+            exit_code: 1,
+            ..Default::default()
+        };
+        assert!(driver.complete(failed).unwrap().is_empty(), "{extra}");
+        assert!(driver.finish().is_err(), "{extra}");
+        drop(driver);
+        assert_eq!(
+            ran_steps(folder.path(), &second),
+            ["map", "call"],
+            "{extra}"
+        );
+    }
+}
+
+/// Without a shared folder, a stale local file of a temporary output is removed at the good end
+/// of the run that remade it, so asking for its rule later does not keep the old file.
+#[test]
+fn drops_stale_temporary() {
+    let first = "rule finish:\n    input: 'tmp'\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    params: version=1\n    shell: 'unused'\nrule other:\n    output: temp('other.tmp')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("other.tmp"), "keep").unwrap();
+    let run = |targets: &[&str], snakefile: &str, text: &str| {
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: targets.iter().map(|name| (*name).into()).collect(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut steps = Vec::new();
+        let mut tasks = driver.start().unwrap();
+        while let Some(task) = tasks.pop() {
+            let made = folder.path().join(format!("made-{}", task.step));
+            std::fs::write(&made, text).unwrap();
+            let file = workflow_graph::OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let outcome = workflow_graph::Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Default::default()
+            };
+            tasks.extend(driver.complete(outcome).unwrap());
+            for delivery in driver.deliveries() {
+                workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+            steps.push(task.step);
+        }
+        driver.finish().unwrap();
+        steps
+    };
+    assert_eq!(run(&["prep"], first, "v1"), ["prep"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v1"
+    );
+    let second = first.replace("version=1", "version=2");
+    assert_eq!(run(&["finish"], &second, "v2"), ["prep", "finish"]);
+    assert!(!folder.path().join("tmp").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("other.tmp")).unwrap(),
+        "keep"
+    );
+    assert_eq!(run(&["prep"], &second, "v2"), ["prep"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v2"
+    );
+    let third = first.replace("version=1", "version=3");
+    let profile = folder.path().join("profiles/default");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "notemp: true\n").unwrap();
+    assert_eq!(run(&["finish"], &third, "v3"), ["prep", "finish"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v3"
+    );
+}
+
+/// A plain-file `temp("tmp")` output must not delete a non-empty folder of that name on disk.
+#[test]
+fn keeps_user_folder() {
+    let snakefile = "rule finish:\n    input: 'tmp'\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::create_dir(folder.path().join("tmp")).unwrap();
+    std::fs::write(folder.path().join("tmp/keep.txt"), "user").unwrap();
+    age(&folder.path().join("tmp"), 2);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["prep", "finish"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp/keep.txt")).unwrap(),
+        "user"
+    );
+}
+
+/// A stale local file of a temporary output is still removed when a checkpoint's second plan
+/// marks its producer unnecessary.
+#[test]
+fn drops_checkpoint_stale() {
+    let first = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule finish:\n    input: chosen\n    output: 'final.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'tmp'\n    output: 'choice.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    params: version=1\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("other.txt"), "other").unwrap();
+    let run = |targets: &[&str], snakefile: &str, prep_text: &str| {
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: targets.iter().map(|name| (*name).into()).collect(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut steps = Vec::new();
+        let mut tasks = driver.start().unwrap();
+        while let Some(task) = tasks.pop() {
+            let made = folder.path().join(format!("made-{}", task.step));
+            let text = match task.step.as_str() {
+                "pick" => "other.txt\n",
+                "prep" => prep_text,
+                _ => "done",
+            };
+            std::fs::write(&made, text).unwrap();
+            let file = workflow_graph::OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let outcome = workflow_graph::Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Default::default()
+            };
+            tasks.extend(driver.complete(outcome).unwrap());
+            for delivery in driver.deliveries() {
+                workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+            steps.push(task.step);
+        }
+        driver.finish().unwrap();
+        steps
+    };
+    assert_eq!(run(&["prep"], first, "v1"), ["prep"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v1"
+    );
+    let second = first.replace("version=1", "version=2");
+    assert_eq!(run(&["finish"], &second, "v2"), ["prep", "pick", "finish"]);
+    assert!(!folder.path().join("tmp").exists());
+    assert_eq!(run(&["prep"], &second, "v2"), ["prep"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v2"
+    );
+}
+
+/// A temporary output that a checkpoint later selects as a target is delivered at finish.
+#[test]
+fn delivers_checkpoint_temp() {
+    let snakefile = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule all:\n    input: 'mid.txt', chosen\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\nrule mid:\n    input: 'tmp'\n    output: 'mid.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'mid.txt'\n    output: 'choice.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut tasks = driver.start().unwrap();
+    while let Some(task) = tasks.pop() {
+        let mut files = Vec::new();
+        for output in &task.outputs {
+            let made = folder.path().join(format!("made-{}", task.step));
+            let text = match task.step.as_str() {
+                "pick" => "tmp\n",
+                "prep" => "fresh",
+                _ => "mid",
+            };
+            std::fs::write(&made, text).unwrap();
+            files.push(workflow_graph::OutputFile {
+                path: output.clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files,
+            ..Default::default()
+        };
+        tasks.extend(driver.complete(outcome).unwrap());
+        for delivery in driver.deliveries() {
+            workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+    }
+    driver.finish().unwrap();
+    for delivery in driver.deliveries() {
+        workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+        driver.delivered(&delivery).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "fresh"
+    );
+    let marks = folder.path().join(".snakemake/uwe-incomplete");
+    assert!(std::fs::read_dir(&marks).unwrap().next().is_none());
+    let check = Launch {
+        target: folder.path().into(),
+        targets: vec!["prep".into()],
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    assert!(
+        snakemake_runtime::driver(&check)
+            .unwrap()
+            .start()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// An old incomplete marker on a temporary output is cleared after a good run, so the next run
+/// does nothing.
+#[test]
+fn clears_temp_incomplete() {
+    let snakefile = "rule finish:\n    input: 'tmp'\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        targets: vec!["prep".into()],
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let task = driver.start().unwrap().remove(0);
+    let made = folder.path().join("made-prep");
+    std::fs::write(&made, "half").unwrap();
+    let outcome = workflow_graph::Outcome {
+        id: task.id,
+        files: vec![workflow_graph::OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(driver.complete(outcome).unwrap().is_empty());
+    for delivery in driver.deliveries() {
+        workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+    }
+    drop(driver);
+    let marks = folder.path().join(".snakemake/uwe-incomplete");
+    assert!(
+        std::fs::read_dir(&marks).unwrap().next().is_some(),
+        "incomplete marker exists before rerun"
+    );
+    assert_eq!(ran_steps(folder.path(), snakefile), ["prep", "finish"]);
+    assert!(
+        std::fs::read_dir(&marks).unwrap().next().is_none(),
+        "incomplete marker cleared"
+    );
+    assert!(ran_steps(folder.path(), snakefile).is_empty());
+}

@@ -95,7 +95,12 @@ pub fn components(
     Ok(())
 }
 
-pub fn script(members: &[Task], pipes: &[String], services: &[String]) -> String {
+pub fn script(
+    members: &[Task],
+    pipes: &[String],
+    services: &[String],
+    prior: &[Vec<String>],
+) -> String {
     // Bash job control gives each member a process group, so failure also stops descendants.
     let mut script = String::from(
         "set -m\nstatus_dir=$(mktemp -d) || exit 1\npids=''\ntrap 'for pid in $pids; do kill -TERM -- -\"$pid\" 2>/dev/null || :; done; wait; rm -rf \"$status_dir\"' EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n",
@@ -118,7 +123,17 @@ pub fn script(members: &[Task], pipes: &[String], services: &[String]) -> String
         let mut before = String::new();
         for (producer, other) in members.iter().enumerate() {
             for input in &task.inputs {
-                if !other.outputs.contains(&input.path) || pipes.contains(&input.path) {
+                let plain = input.path.trim_end_matches('/');
+                if prior
+                    .get(number)
+                    .is_some_and(|paths| paths.iter().any(|path| path == plain))
+                {
+                    continue;
+                }
+                // A task names an output folder with a slash at its end, and an input without.
+                let made =
+                    (other.outputs.iter()).any(|output| output.trim_end_matches('/') == plain);
+                if !made || pipes.contains(&input.path) {
                     continue;
                 }
                 if services.contains(&input.path) {

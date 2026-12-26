@@ -59,3 +59,51 @@ fn captures_run_globals() {
             .any(|input| input.path == ".snakemake/uwe")
     );
 }
+
+/// The code of a rule gets the `config` of the Snakefile that defines it, as Snakemake runs it in
+/// the globals of that file: a module has a config of its own.
+#[test]
+fn passes_module_config() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    for (name, text) in [
+        (
+            "Snakefile",
+            "config['name'] = 'main'\nmodule other:\n    snakefile: 'other.smk'\n    config: {'name': 'module'}\nuse rule * from other as other_*\nrule all:\n    default_target: True\n    input: 'block.txt', 'script.txt', 'page.txt', 'own.txt'\nrule own:\n    output: 'own.txt'\n    run:\n        print(config)\n",
+        ),
+        (
+            "other.smk",
+            "rule block:\n    output: 'block.txt'\n    run:\n        print(config)\nrule script:\n    output: 'script.txt'\n    script: 'make.py'\nrule page:\n    input: 'template.yaml'\n    output: 'page.txt'\n    template_engine: 'yte'\n",
+        ),
+        ("make.py", "print(snakemake.config)\n"),
+        ("template.yaml", "name: ?config['name']\n"),
+    ] {
+        std::fs::write(folder.path().join(name), text).expect("writes");
+    }
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+    let mut executor = Simulator::new(folder.path().join("simulator"));
+    let execution = execute("module", driver.as_mut(), &mut executor);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    for (step, expected, other) in [
+        ("own", "'main'", "'module'"),
+        ("other_block", "'module'", "'main'"),
+        ("other_script", "'module'", "'main'"),
+        ("other_page", "name: module", "main"),
+    ] {
+        let nodes = execution.graph.nodes.iter();
+        let task = (nodes.map(|node| &node.task))
+            .find(|task| task.step == step)
+            .expect("the task of the rule");
+        let staged: Vec<_> = (task.inputs.iter())
+            .filter_map(|input| input.content.as_deref())
+            .collect();
+        let staged = staged.join("\n");
+        assert!(staged.contains(expected), "{step}: {staged}");
+        assert!(!staged.contains(other), "{step}: {staged}");
+    }
+}

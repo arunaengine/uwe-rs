@@ -369,3 +369,113 @@ fn checks_block_outputs() {
         assert!(error.to_string().contains(wanted), "{error}");
     }
 }
+
+/// A compiled Snakemake block in a shared folder acknowledges every delivery queued at finish,
+/// even when none carries a signature record, and a finish with no deliveries ends at once.
+#[test]
+fn finishes_shared_deliveries() {
+    struct Shared(Option<PathBuf>);
+    impl Executor for Shared {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let task = &attempt.task;
+            let folder = PathBuf::from(task.workdir.as_deref().unwrap_or_default());
+            self.0 = Some(folder.clone());
+            let out = folder.join("out.txt");
+            std::fs::write(&out, "done\n").unwrap();
+            let started = std::time::SystemTime::UNIX_EPOCH;
+            let ended = started + std::time::Duration::from_secs(1);
+            Running::ended(Ok(Outcome {
+                id: task.id,
+                files: vec![OutputFile {
+                    path: out.to_string_lossy().into_owned(),
+                    location: out.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                }],
+                started: Some(started),
+                ended: Some(ended),
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let snakefile = root.join("Snakefile");
+    std::fs::write(
+        &snakefile,
+        "rule make:\n    output: 'out.txt'\n    log: 'a.log', 'b.log'\n    benchmark: 'job.tsv'\n    shell: 'unused'\n",
+    )
+    .unwrap();
+    let doc = json!({
+        "wir_version": "0.1",
+        "sources": [{"id": "smk", "language": "snakemake", "location": snakefile}],
+        "graphs": [{
+            "name": "main",
+            "ops": [block("block", "smk", json!([]), json!([]))]
+        }],
+        "entry": "main"
+    });
+    let target = root.join("run.wir.json");
+    std::fs::write(&target, doc.to_string()).unwrap();
+    let empty = root.join("empty.json");
+    std::fs::write(&empty, "{}").unwrap();
+    let wir = launch(root, target, empty, false);
+    let mut cfg = settings();
+    cfg.snakemake.run.shared_workdir = true;
+    let mut driver = WirDriver::new(&wir, cfg).unwrap();
+    let mut executor = Shared(None);
+    execute("shared-block", &mut driver, &mut executor)
+        .into_result()
+        .unwrap();
+    let block_dir = executor.0.expect("the task ran");
+    assert!(block_dir.join("a.log").is_file());
+    assert!(block_dir.join("b.log").is_file());
+    assert!(block_dir.join("job.tsv").is_file());
+
+    // A finish without queued deliveries exits the worker and releases the lock at once.
+    let plain = root.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(
+        plain.join("Snakefile"),
+        "rule a:\n    output: 'a.txt'\n    shell: 'unused'\n",
+    )
+    .unwrap();
+    let run = Launch {
+        target: plain.clone(),
+        scratch: root.join("plain-scratch"),
+        ..Launch::default()
+    };
+    let options = RunSettings {
+        shared_workdir: true,
+        ..RunSettings::default()
+    };
+    let mut first =
+        snakemake_runtime::driver_with_options(&run, Default::default(), options.clone()).unwrap();
+    let task = first.start().unwrap().remove(0);
+    let made = plain.join("a.txt");
+    std::fs::write(&made, "ok").unwrap();
+    first
+        .complete(Outcome {
+            id: task.id,
+            files: vec![OutputFile {
+                path: made.to_string_lossy().into_owned(),
+                location: made.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            }],
+            ..Outcome::default()
+        })
+        .unwrap();
+    first.finish().unwrap();
+    let forced = Launch {
+        forceall: true,
+        ..run
+    };
+    let mut second =
+        snakemake_runtime::driver_with_options(&forced, Default::default(), options).unwrap();
+    assert_eq!(second.start().unwrap().len(), 1);
+    drop(first);
+}

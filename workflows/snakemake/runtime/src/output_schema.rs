@@ -8,7 +8,7 @@ use input_schema::{DIRECTORY_PATH, DRAFT, FILE_PATH};
 use python_evaluator::{Error, Interpreter, Value};
 use serde_json::{Map, Value as Json, json};
 
-use crate::pattern::Wildcards;
+use crate::pattern::{Matcher, Wildcards};
 use crate::rule::Rule;
 
 /// A file of an output, and whether it is a directory.
@@ -30,7 +30,13 @@ pub fn schema(
     let mut groups = Vec::new();
     for target in targets {
         let Some(rule) = rules.iter().find(|rule| rule.name == *target) else {
-            groups.push((None, vec![(target.clone(), false)], false));
+            let mut made = rules.iter().flat_map(|rule| &rule.output.values);
+            let directory = made
+                .find(|value| {
+                    (value.as_str()).is_some_and(|text| Matcher::of(text).matches(target).is_some())
+                })
+                .is_some_and(|value| value.tag("directory").is_some());
+            groups.push((None, vec![(target.clone(), directory)], false));
             continue;
         };
         let items = match rule.output.values.is_empty() {

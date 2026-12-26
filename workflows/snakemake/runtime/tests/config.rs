@@ -97,7 +97,7 @@ fn matches_mapping_classes() {
     let folder = tempfile::tempdir().expect("a folder");
     std::fs::write(
         folder.path().join("Snakefile"),
-        "values = {'a1': 'one', 'b2': 'two', 'c3': 'three'}\nassert lookup(dpath='[ab]?', within=values) == ['one', 'two']\nassert lookup(dpath='[!ab]?', within=values) == ['three']\nrule all:\n    shell: 'true'\n",
+        "values = {'a1': 'one', 'b2': 'two', 'c3': 'three'}\nassert lookup(dpath='[ab]?', within=values) == ['one', 'two']\nassert lookup(dpath='[!ab]?', within=values) == 'three'\nrule all:\n    shell: 'true'\n",
     )
     .expect("a Snakefile");
     let launch = Launch {
@@ -109,4 +109,44 @@ fn matches_mapping_classes() {
         .expect("a driver")
         .start()
         .expect("character classes match");
+}
+
+/// As in Snakemake 9.27, whose `lookup` asks `dpath.get`: a path with wildcards gives the one value
+/// that it finds, a list of several, and the default for none. `is_nrows` may be positional.
+#[test]
+fn looks_up_wildcards() {
+    let folder = tempfile::tempdir().expect("a folder");
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        r#"
+import pandas as pd
+values = {'a': {'x': 'one'}, 'b': {'x': 'two', 'y': 'three'}}
+assert lookup(dpath='*/x', within=values) == ['one', 'two']
+assert lookup(dpath='*/y', within=values) == 'three'
+assert lookup(dpath='*/z', within=values, default='none') == 'none'
+try:
+    lookup(dpath='*/z', within=values)
+    found = True
+except Exception as error:
+    found = 'Dpath' not in str(error)
+assert not found
+table = pd.DataFrame({'name': ['a', 'b'], 'size': [1, 2]})
+assert lookup("size > 0", None, None, 2, within=table) is True
+assert lookup("size > 1", None, None, 2, within=table) is False
+assert lookup("size > 1", None, "name", within=table) == ['b']
+assert lookup("*/z", None, None, None, values, 'none') == 'none'
+rule all:
+    shell: 'true'
+"#,
+    )
+    .expect("a Snakefile");
+    let launch = Launch {
+        target: folder.path().to_path_buf(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    snakemake_runtime::driver(&launch)
+        .expect("a driver")
+        .start()
+        .expect("lookups as in Snakemake");
 }

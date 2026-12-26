@@ -5,6 +5,7 @@
 use base64::Engine;
 use python_evaluator::Interpreter;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const FOLDER: &str = ".snakemake/metadata";
 /// The largest input whose checksum Snakemake compares (`max_checksum_file_size`).
 const LARGEST: u64 = 1_000_000;
+/// The first format of records whose params can be compared (`RECORD_FORMAT_VERSION`).
+const RECORD_FORMAT: i64 = 6;
 /// The longest file name of a record; a longer name goes on in folders (`PC_NAME_MAX`).
 const NAME_MAX: usize = 255;
 
@@ -117,6 +120,25 @@ pub(crate) fn signature_changed(
     recorded != current
 }
 
+/// The record that Snakemake itself keeps of an output in its current format.
+pub(crate) fn snakemake_record(workdir: &Path, output: &str) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(workdir.join(record_path(output))).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    (record["record_format_version"].as_i64()? >= RECORD_FORMAT).then_some(record)
+}
+
+/// Whether one of these records names other params than those with the Python texts `params`, in
+/// any order, as Snakemake's `params_changed` compares them.
+pub(crate) fn params_changed(records: &[serde_json::Value], params: &[String]) -> bool {
+    let current: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+    (records.iter())
+        .filter_map(|record| record["params"].as_array())
+        .any(|recorded| {
+            let recorded = recorded.iter().filter_map(serde_json::Value::as_str);
+            recorded.collect::<BTreeSet<_>>() != current
+        })
+}
+
 pub(crate) fn protect(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = std::fs::symlink_metadata(path)?;
@@ -158,6 +180,8 @@ pub(crate) fn publish_signature(
     file.write_all(&serde_json::to_vec(signature).map_err(std::io::Error::other)?)?;
     file.sync_all()?;
     std::fs::rename(&temporary, &path)?;
+    // What Snakemake recorded, like the input checksums, is about an output that is gone.
+    let _ = std::fs::remove_file(workdir.join(record_path(output)));
     std::fs::File::open(parent)?.sync_all()
 }
 

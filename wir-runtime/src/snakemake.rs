@@ -310,6 +310,10 @@ impl TaskAdapter for Jobs {
         false
     }
 
+    fn exported(&self) -> Option<Json> {
+        self.driver.exported()
+    }
+
     /// The jobs that wait for no checkpoint, as the native Planner plans them.
     fn plan(&mut self, _region: &RegionCall) -> Result<PlanUpdate, DriverError> {
         let jobs = self.started_jobs()?;

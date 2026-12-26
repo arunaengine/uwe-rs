@@ -181,3 +181,221 @@ fn follows_new_sources() {
     driver.finish().unwrap();
     assert_eq!(std::fs::read_to_string(work.join("x.vcf")).unwrap(), "made");
 }
+
+/// A compiled workflow with a checkpoint names the results of the targets asked for at the end
+/// of the run, including targets discovered after the checkpoint ran.
+#[test]
+fn names_checkpoint_results() {
+    let snakefile = r#"
+def chosen(wildcards):
+    return open(checkpoints.pick.get().output[0]).read().strip()
+rule all:
+    input: final=chosen
+checkpoint pick:
+    output: "choice.txt"
+    shell: "unused"
+rule make:
+    output: "made/{name}.txt"
+    shell: "unused"
+"#;
+    let (folder, work) = working();
+    let target = work.join("Snakefile");
+    std::fs::write(&target, snakefile).unwrap();
+    let run = RunSettings {
+        workdir: Some(work.clone()),
+        shared_workdir: true,
+        ..RunSettings::default()
+    };
+    let scratch = folder.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let launch = Launch {
+        target,
+        scratch: scratch.clone(),
+        output_dir: Some(work.clone()),
+        ..Launch::default()
+    };
+    let compiled =
+        snakemake_compiler::compile(&launch, Settings::default(), run.clone(), &scratch).unwrap();
+    assert!(compiled.full(), "{:?}", compiled.kept);
+    let target = scratch.join("compiled.wir.json");
+    std::fs::write(&target, serde_json::to_string(&compiled.document).unwrap()).unwrap();
+    let mut settings = wir_runtime::Settings::default();
+    settings.snakemake.run = run;
+    wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
+    let mut driver = wir_runtime::driver(&Launch { target, ..launch }, settings).unwrap();
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(steps(&tasks), ["pick"]);
+    end(driver.as_mut(), &mut tasks, "pick", "made/a.txt\n");
+    assert_eq!(steps(&tasks), ["make"]);
+    end(driver.as_mut(), &mut tasks, "make", "ok\n");
+    assert_eq!(steps(&tasks), ["all"]);
+    end(driver.as_mut(), &mut tasks, "all", "");
+    assert!(tasks.is_empty(), "{:?}", steps(&tasks));
+    driver.finish().unwrap();
+    let results = driver.results().expect("run results");
+    assert_eq!(results["final"]["class"], "File", "{results}");
+    assert_eq!(results["final"]["basename"], "a.txt", "{results}");
+    assert_eq!(
+        results["final"]["location"],
+        work.join("made/a.txt").to_string_lossy().as_ref(),
+        "{results}"
+    );
+}
+
+/// In a compiled non-shared run, a temporary output that a checkpoint later selects as target
+/// is delivered when the run finishes.
+#[test]
+fn delivers_compiled_temp() {
+    struct Local(PathBuf);
+    impl workflow_graph::Executor for Local {
+        fn run(&mut self, attempt: workflow_graph::Attempt) -> workflow_graph::Running {
+            let task = &attempt.task;
+            let text = match task.step.as_str() {
+                "pick" => "tmp\n",
+                "prep" => "fresh",
+                _ => "mid",
+            };
+            let files = (task.outputs.iter())
+                .map(|output| {
+                    let made = self.0.join(format!("{}-{output}", task.id));
+                    std::fs::write(&made, text).unwrap();
+                    OutputFile {
+                        path: output.clone(),
+                        location: made.to_string_lossy().into_owned(),
+                        ..OutputFile::default()
+                    }
+                })
+                .collect();
+            workflow_graph::Running::ended(Ok(Outcome {
+                id: task.id,
+                files,
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let snakefile = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule all:\n    input: 'mid.txt', chosen\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\nrule mid:\n    input: 'tmp'\n    output: 'mid.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'mid.txt'\n    output: 'choice.txt'\n    shell: 'unused'\n";
+    let (folder, work) = working();
+    let target = work.join("Snakefile");
+    std::fs::write(&target, snakefile).unwrap();
+    let run = RunSettings {
+        workdir: Some(work.clone()),
+        ..RunSettings::default()
+    };
+    let scratch = folder.path().join("scratch");
+    let made = folder.path().join("made");
+    let out = folder.path().join("out");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(&made).unwrap();
+    let launch = Launch {
+        target,
+        scratch: scratch.clone(),
+        output_dir: Some(out.clone()),
+        ..Launch::default()
+    };
+    let compiled =
+        snakemake_compiler::compile(&launch, Settings::default(), run.clone(), &scratch).unwrap();
+    assert!(compiled.full(), "{:?}", compiled.kept);
+    let target = scratch.join("compiled.wir.json");
+    std::fs::write(&target, serde_json::to_string(&compiled.document).unwrap()).unwrap();
+    let mut settings = wir_runtime::Settings::default();
+    settings.snakemake.run = run;
+    wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
+    let mut driver = wir_runtime::driver(&Launch { target, ..launch }, settings).unwrap();
+    let mut executor = Local(made);
+    let execution = workflow_graph::Engine::new(&mut executor).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    assert_eq!(std::fs::read_to_string(work.join("tmp")).unwrap(), "fresh");
+    assert_eq!(std::fs::read_to_string(out.join("tmp")).unwrap(), "fresh");
+}
+
+/// Relative file targets like `./x` and `sub/../x` work in compiled runs as well.
+#[test]
+fn compiles_relative_targets() {
+    let snakefile = "rule file:\n    output: 'made.txt'\n    shell: 'touch {output}'\n";
+    for asked in ["./made.txt", "sub/../made.txt"] {
+        let (folder, work) = working();
+        let target = work.join("Snakefile");
+        std::fs::write(&target, snakefile).unwrap();
+        let run = RunSettings {
+            workdir: Some(work.clone()),
+            shared_workdir: true,
+            ..RunSettings::default()
+        };
+        let scratch = folder.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let launch = Launch {
+            target,
+            targets: vec![asked.into()],
+            scratch: scratch.clone(),
+            output_dir: Some(work.clone()),
+            ..Launch::default()
+        };
+        let compiled =
+            snakemake_compiler::compile(&launch, Settings::default(), run.clone(), &scratch)
+                .unwrap();
+        assert!(compiled.full(), "{asked}: {:?}", compiled.kept);
+        let target = scratch.join("compiled.wir.json");
+        std::fs::write(&target, serde_json::to_string(&compiled.document).unwrap()).unwrap();
+        let mut settings = wir_runtime::Settings::default();
+        settings.snakemake.run = run;
+        wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
+        let mut driver = wir_runtime::driver(&Launch { target, ..launch }, settings).unwrap();
+        let mut tasks = driver.start().unwrap();
+        assert_eq!(steps(&tasks), ["file"], "{asked}");
+        end(driver.as_mut(), &mut tasks, "file", "ok\n");
+        assert!(tasks.is_empty(), "{asked}");
+        driver.finish().unwrap();
+        let results = driver.results().expect("run results");
+        assert_eq!(
+            results["targets"][0]["basename"], "made.txt",
+            "{asked}: {results}"
+        );
+    }
+}
+
+/// A compiled run in a shared folder acknowledges every delivery queued at finish, even when
+/// none carries a signature record.
+#[test]
+fn finishes_compiled_deliveries() {
+    struct Local;
+    impl workflow_graph::Executor for Local {
+        fn run(&mut self, attempt: workflow_graph::Attempt) -> workflow_graph::Running {
+            let task = &attempt.task;
+            let folder = PathBuf::from(task.workdir.as_deref().unwrap_or_default());
+            let out = folder.join("out.txt");
+            std::fs::write(&out, "done\n").unwrap();
+            let started = SystemTime::UNIX_EPOCH;
+            let ended = started + Duration::from_secs(1);
+            workflow_graph::Running::ended(Ok(Outcome {
+                id: task.id,
+                files: vec![OutputFile {
+                    path: out.to_string_lossy().into_owned(),
+                    location: out.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                }],
+                started: Some(started),
+                ended: Some(ended),
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let snakefile = "rule make:\n    output: 'out.txt'\n    log: 'a.log', 'b.log'\n    benchmark: 'job.tsv'\n    shell: 'unused'\n";
+    let (folder, work) = working();
+    let mut driver = driver(folder.path(), &work, snakefile);
+    let mut executor = Local;
+    let execution = workflow_graph::Engine::new(&mut executor).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    assert!(work.join("a.log").is_file());
+    assert!(work.join("b.log").is_file());
+    assert!(work.join("job.tsv").is_file());
+}

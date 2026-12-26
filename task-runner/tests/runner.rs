@@ -2001,6 +2001,8 @@ fn disables_unstable_sharing() {
     assert_eq!(check.earlier_run, "run1");
     assert_eq!(check.verdict, workflow_graph::Verdict::Same);
     assert_eq!(second.backend().runs.lock().unwrap().len(), 1);
+    let ignored = [task_model::KeptResults::Ignore];
+    assert_eq!(*second.backend().kept.lock().unwrap(), ignored);
     // Without the check, the result comes from the cache and the task does not run.
     let third = runner_of(root.path(), "run3", zero, 0);
     assert!(execute(&third, &request(&third, &made)).reused);
@@ -2018,6 +2020,7 @@ fn disables_unstable_sharing() {
     let result = execute(&later, &request(&later, &made));
     assert!(!result.reused, "the tool is marked");
     assert_eq!(later.backend().runs.lock().unwrap().len(), 1);
+    assert_eq!(*later.backend().kept.lock().unwrap(), ignored);
     let marks = std::fs::read_dir(root.path().join("store/tools")).expect("marks");
     assert_eq!(marks.count(), 1);
     let store = Store::local(&root.path().join("store")).expect("a store");

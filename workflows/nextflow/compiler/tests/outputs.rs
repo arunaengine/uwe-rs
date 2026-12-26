@@ -156,6 +156,28 @@ fn delivers_reports() {
     }
 }
 
+/// A compiled run keeps the reports of an earlier run too: it writes no new trace, and for
+/// another report it fails without a task.
+#[test]
+fn keeps_earlier_reports() {
+    let script = "process P {\n    script:\n    'true'\n}\n\nworkflow {\n    P()\n}\n";
+    for kind in ["trace", "report"] {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path();
+        let config = format!("{kind}.enabled = true\n{kind}.file = 'old.html'\n");
+        std::fs::write(folder.join("nextflow.config"), config).unwrap();
+        std::fs::write(folder.join("old.html"), "old").unwrap();
+        if kind == "trace" {
+            assert!(delivered(folder, script, false).is_empty());
+            continue;
+        }
+        let mut driver = driver(folder, script, false, "{}");
+        assert!(driver.start().unwrap().is_empty(), "no task starts");
+        let error = driver.finish().unwrap_err().message;
+        assert!(error.contains("`report.overwrite`"), "{error}");
+    }
+}
+
 #[test]
 fn records_simulated_writes() {
     let script = "workflow {\n    file(\"${launchDir}/info/params.json\").text = 'x'\n}\n";

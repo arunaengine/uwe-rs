@@ -819,7 +819,11 @@ impl WirDriver {
                 Err(why) => return Err(format!("retry_if: {why}")),
             }
         }
-        let task = self.attempt_task(at, outcome.id, &bound, (attempt, previous))?;
+        let mut task = self.attempt_task(at, outcome.id, &bound, (attempt, previous))?;
+        // A saved result could be the one that was rejected.
+        if task.reuse == Reuse::Allowed {
+            task.reuse = Reuse::Denied;
+        }
         if let Some(entry) = self.tasks.get_mut(&outcome.id) {
             entry.1 = task.clone();
         }

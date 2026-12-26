@@ -664,3 +664,28 @@ fn chooses_versioned_profiles() {
     let task = driver.start().expect("starts").remove(0);
     assert_eq!(task.resources.cpus, Some(3.0));
 }
+
+/// A retry takes the resources of its new attempt from the global ones, as in Snakemake 9.27, so
+/// that no other job starts on what the larger attempt uses.
+#[test]
+fn counts_retry_resources() {
+    let snakefile = "rule all:\n    input: 'grows', expand('o{i}', i=range(3))\nrule grow:\n    output: 'grows'\n    priority: 1\n    retries: 1\n    resources: slots=lambda wildcards, attempt: attempt\n    shell: 'touch {output}'\nrule fixed:\n    output: 'o{i}'\n    resources: slots=1\n    shell: 'touch {output}'\n";
+    let folder = tempfile::tempdir().expect("a folder");
+    let launch = profile_launch(folder.path(), "resources: [slots=3]\n", snakefile);
+    let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+    let started = driver.start().expect("starts");
+    let steps: Vec<&str> = started.iter().map(|task| task.step.as_str()).collect();
+    assert_eq!(steps, ["grow", "fixed", "fixed"]);
+    let mut end = |id, exit_code| {
+        let outcome = Outcome {
+            id,
+            attempt: 1,
+            exit_code,
+            ..Outcome::default()
+        };
+        driver.complete(outcome).expect("takes the outcome").len()
+    };
+    assert_eq!(end(started[0].id, 1), 1, "the retry with two slots");
+    assert_eq!(end(started[1].id, 0), 0, "three slots are taken");
+    assert_eq!(end(started[2].id, 0), 1, "one slot is free");
+}

@@ -1620,14 +1620,12 @@ impl Session {
     /// again while the rule allows, else the job fails; outputs are checked and delivered.
     fn take_job(&mut self, job: usize, mut outcome: Outcome) -> Result<Taken, DriverError> {
         self.outstanding = self.outstanding.saturating_sub(1);
-        // A retry keeps what the job took of the global resources.
-        let freed = self.gate.release(outcome.id).unwrap_or_default();
+        self.gate.release(outcome.id);
         // Only reads while this outcome is handled explain an error of it.
         *self.files.last_output_read.borrow_mut() = None;
         if outcome.exit_code != 0
             && let Some(task) = self.retry(job, outcome.id)?
         {
-            self.gate.take(task.id, freed);
             return Ok(Taken::Retry(Box::new(task)));
         }
         if outcome.exit_code != 0 {
@@ -1643,7 +1641,6 @@ impl Session {
             && let Err(error) = self.check_outputs(job, &mut outcome)
         {
             if let Some(task) = self.retry(job, outcome.id)? {
-                self.gate.take(task.id, freed);
                 return Ok(Taken::Retry(Box::new(task)));
             }
             self.remove_failed(&[job])?;
@@ -2985,7 +2982,10 @@ impl Session {
             attempt + 1
         );
         let crate::task::Built {
-            task, signature, ..
+            task,
+            signature,
+            usage,
+            ..
         } = {
             let state = self.state.borrow();
             let setting = crate::task::TaskSetting {
@@ -3011,6 +3011,9 @@ impl Session {
             return Ok(None);
         };
         task.reuse = workflow_graph::Reuse::Denied;
+        // The new attempt may take more of the global resources; it does not wait for them.
+        let usage = self.tallied(usage);
+        self.gate.take(id, usage);
         self.attempts.insert(job, attempt + 1);
         self.outstanding += 1;
         Ok(Some(task))

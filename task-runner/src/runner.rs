@@ -13,7 +13,7 @@ use content_store::{Holder, Lease, Store, StoreError, layout};
 use executor::{Backend, ExecutorError, Job};
 use serde::{Deserialize, Serialize};
 use storage::{Storage, StorageError};
-use task_model::{Digest, ReuseScope, SpecError, TaskRequest, Tree};
+use task_model::{Digest, KeptResults, ReuseScope, SpecError, TaskRequest, Tree};
 use tokio::sync::OnceCell;
 
 use tokio_util::sync::CancellationToken;
@@ -581,6 +581,10 @@ impl<B: Backend> Runner<B> {
         // A kill under less memory would look like a tool that gives other bytes.
         if earlier.is_some() {
             placement.memory_bytes = prepared.asked_memory;
+        }
+        // A check needs a real second run, and a marked tool shares no results.
+        if earlier.is_some() || (tool.is_some() && !shared) {
+            placement.kept_results = KeptResults::Ignore;
         }
         let job = Job {
             name: &name,

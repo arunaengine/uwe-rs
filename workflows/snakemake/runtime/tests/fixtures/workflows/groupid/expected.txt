@@ -1,6 +1,8 @@
-2 tasks, 2 steps, 3 edges
-1 grouplocal (groupid=local), consumer (i=0), consumer (i=1), consumer (i=2) <- []
-2 all <- [1]
+4 tasks, 2 steps, 3 edges
+1 grouplocal (groupid=5792af91-9d58-5430-a941-2d29860112e7), consumer (i=0) <- []
+2 grouplocal (groupid=e1a9b7a0-f48e-568a-bc42-d6c2078055be), consumer (i=1) <- []
+3 grouplocal (groupid=412c59b9-e2fc-51ea-9a84-d055fb244f80), consumer (i=2) <- []
+4 all <- [1, 2, 3]
 task 1: -
   command: bash -c set -m
 status_dir=$(mktemp -d) || exit 1
@@ -8,26 +10,60 @@ pids=''
 trap 'for pid in $pids; do kill -TERM -- -"$pid" 2>/dev/null || :; done; wait; rm -rf "$status_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-( ( export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  echo local > foo.local.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/0.part"; mv "$status_dir/0.part" "$status_dir/0"; exit "$code" ) &
+( ( export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  echo 5792af91-9d58-5430-a941-2d29860112e7 > foo.5792af91-9d58-5430-a941-2d29860112e7.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/0.part"; mv "$status_dir/0.part" "$status_dir/0"; exit "$code" ) &
 pids="$pids $!"
-( ( while [ ! -f "$status_dir/0" ]; do sleep 0.1; done; [ "$(cat "$status_dir/0")" -eq 0 ] || exit 1; export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  cp foo.local.txt bar0.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/1.part"; mv "$status_dir/1.part" "$status_dir/1"; exit "$code" ) &
-pids="$pids $!"
-( ( while [ ! -f "$status_dir/0" ]; do sleep 0.1; done; [ "$(cat "$status_dir/0")" -eq 0 ] || exit 1; export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  cp foo.local.txt bar1.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/2.part"; mv "$status_dir/2.part" "$status_dir/2"; exit "$code" ) &
-pids="$pids $!"
-( ( while [ ! -f "$status_dir/0" ]; do sleep 0.1; done; [ "$(cat "$status_dir/0")" -eq 0 ] || exit 1; export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  cp foo.local.txt bar2.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/3.part"; mv "$status_dir/3.part" "$status_dir/3"; exit "$code" ) &
+( ( while [ ! -f "$status_dir/0" ]; do sleep 0.1; done; [ "$(cat "$status_dir/0")" -eq 0 ] || exit 1; export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  cp foo.5792af91-9d58-5430-a941-2d29860112e7.txt bar0.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/1.part"; mv "$status_dir/1.part" "$status_dir/1"; exit "$code" ) &
 pids="$pids $!"
 while :; do
 if [ -f "$status_dir/0" ]; then code=$(cat "$status_dir/0"); [ "$code" -eq 0 ] || exit "$code"; fi
 if [ -f "$status_dir/1" ]; then code=$(cat "$status_dir/1"); [ "$code" -eq 0 ] || exit "$code"; fi
-if [ -f "$status_dir/2" ]; then code=$(cat "$status_dir/2"); [ "$code" -eq 0 ] || exit "$code"; fi
-if [ -f "$status_dir/3" ]; then code=$(cat "$status_dir/3"); [ "$code" -eq 0 ] || exit "$code"; fi
-[ -f "$status_dir/0" ] && [ -f "$status_dir/1" ] && [ -f "$status_dir/2" ] && [ -f "$status_dir/3" ] && exit 0
+[ -f "$status_dir/0" ] && [ -f "$status_dir/1" ] && exit 0
 sleep 0.1
 done
 
   inputs: 
-  outputs: foo.local.txt bar0.txt bar1.txt bar2.txt
+  outputs: foo.5792af91-9d58-5430-a941-2d29860112e7.txt bar0.txt
 task 2: -
+  command: bash -c set -m
+status_dir=$(mktemp -d) || exit 1
+pids=''
+trap 'for pid in $pids; do kill -TERM -- -"$pid" 2>/dev/null || :; done; wait; rm -rf "$status_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+( ( export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  echo e1a9b7a0-f48e-568a-bc42-d6c2078055be > foo.e1a9b7a0-f48e-568a-bc42-d6c2078055be.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/0.part"; mv "$status_dir/0.part" "$status_dir/0"; exit "$code" ) &
+pids="$pids $!"
+( ( while [ ! -f "$status_dir/0" ]; do sleep 0.1; done; [ "$(cat "$status_dir/0")" -eq 0 ] || exit 1; export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  cp foo.e1a9b7a0-f48e-568a-bc42-d6c2078055be.txt bar1.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/1.part"; mv "$status_dir/1.part" "$status_dir/1"; exit "$code" ) &
+pids="$pids $!"
+while :; do
+if [ -f "$status_dir/0" ]; then code=$(cat "$status_dir/0"); [ "$code" -eq 0 ] || exit "$code"; fi
+if [ -f "$status_dir/1" ]; then code=$(cat "$status_dir/1"); [ "$code" -eq 0 ] || exit "$code"; fi
+[ -f "$status_dir/0" ] && [ -f "$status_dir/1" ] && exit 0
+sleep 0.1
+done
+
+  inputs: 
+  outputs: foo.e1a9b7a0-f48e-568a-bc42-d6c2078055be.txt bar1.txt
+task 3: -
+  command: bash -c set -m
+status_dir=$(mktemp -d) || exit 1
+pids=''
+trap 'for pid in $pids; do kill -TERM -- -"$pid" 2>/dev/null || :; done; wait; rm -rf "$status_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+( ( export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  echo 412c59b9-e2fc-51ea-9a84-d055fb244f80 > foo.412c59b9-e2fc-51ea-9a84-d055fb244f80.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/0.part"; mv "$status_dir/0.part" "$status_dir/0"; exit "$code" ) &
+pids="$pids $!"
+( ( while [ ! -f "$status_dir/0" ]; do sleep 0.1; done; [ "$(cat "$status_dir/0")" -eq 0 ] || exit 1; export GOTO_NUM_THREADS=1; export MKL_NUM_THREADS=1; export NUMEXPR_NUM_THREADS=1; export OMP_NUM_THREADS=1; export OPENBLAS_NUM_THREADS=1; export TEMP=/tmp; export TEMPDIR=/tmp; export TMP=/tmp; export TMPDIR=/tmp; export VECLIB_MAXIMUM_THREADS=1; exec bash -c 'set -euo pipefail;  cp foo.412c59b9-e2fc-51ea-9a84-d055fb244f80.txt bar2.txt' ); code=$?; printf '%s\n' "$code" > "$status_dir/1.part"; mv "$status_dir/1.part" "$status_dir/1"; exit "$code" ) &
+pids="$pids $!"
+while :; do
+if [ -f "$status_dir/0" ]; then code=$(cat "$status_dir/0"); [ "$code" -eq 0 ] || exit "$code"; fi
+if [ -f "$status_dir/1" ]; then code=$(cat "$status_dir/1"); [ "$code" -eq 0 ] || exit "$code"; fi
+[ -f "$status_dir/0" ] && [ -f "$status_dir/1" ] && exit 0
+sleep 0.1
+done
+
+  inputs: 
+  outputs: foo.412c59b9-e2fc-51ea-9a84-d055fb244f80.txt bar2.txt
+task 4: -
   command: 
   inputs: bar0.txt bar1.txt bar2.txt
   outputs: 

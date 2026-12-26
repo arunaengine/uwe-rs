@@ -512,6 +512,7 @@ impl Session {
             if let Some(planner) = self.planner.as_mut() {
                 planner.allowed = state.profile.allowed_rules.clone();
                 planner.batch = state.profile.batch.clone();
+                planner.local = self.local;
             }
         }
         let mut targets = {
@@ -665,7 +666,10 @@ impl Session {
                 if entry.dependencies.iter().any(waits) {
                     self.needrun.insert(*job, true);
                 }
-                if self.needrun.get(job).copied().unwrap_or(false) || self.done.contains(job) {
+                if self.needrun.get(job).copied().unwrap_or(false)
+                    || self.done.contains(job)
+                    || entry.needs_groupid
+                {
                     continue;
                 }
                 let outputs: Vec<_> = entry
@@ -924,6 +928,27 @@ impl Session {
             )
             .map_err(|error| driver_error(&error, &self.workdir))?,
         };
+        let mut assigned = false;
+        if !self.local {
+            for job in &self.order {
+                let entry = &planner.jobs[*job];
+                if !entry.needs_groupid {
+                    continue;
+                }
+                let Some(members) = self.components.get(job) else {
+                    continue;
+                };
+                let job_key = crate::plan::key(entry.rule, &entry.wildcards);
+                if !planner.groupids.contains_key(&job_key) {
+                    let id = crate::groups::group_jobid(planner, members);
+                    planner.groupids.insert(job_key, id);
+                    assigned = true;
+                }
+            }
+        }
+        if assigned {
+            return self.plan();
+        }
         crate::pipes::components(
             planner,
             &self.order,

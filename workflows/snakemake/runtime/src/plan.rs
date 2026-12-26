@@ -27,6 +27,8 @@ pub struct Job {
     pub dependencies: Vec<(String, usize)>,
     /// Whether an input function waits for a checkpoint that has not run yet.
     pub incomplete: bool,
+    /// Whether an input function waits for the `groupid` of its remote group.
+    pub needs_groupid: bool,
     /// Whether some input file below this job was assumed to exist.
     pub assumed: bool,
     /// The input files of this job that were assumed to exist.
@@ -109,9 +111,9 @@ impl Failure {
     }
 }
 
-type JobKey = (usize, Vec<(String, String)>);
+pub(crate) type JobKey = (usize, Vec<(String, String)>);
 
-fn key(rule: usize, wildcards: &Wildcards) -> JobKey {
+pub(crate) fn key(rule: usize, wildcards: &Wildcards) -> JobKey {
     let mut pairs: Vec<(String, String)> = wildcards
         .iter()
         .map(|(a, b)| (a.clone(), b.clone()))
@@ -149,6 +151,10 @@ pub struct Planner {
     pub batch: Option<(String, usize, usize)>,
     /// The rules and files that the last plan was asked for.
     asked: Vec<String>,
+    /// Whether this run executes locally without forming group jobs.
+    pub local: bool,
+    /// Group ids assigned to jobs whose input functions take `groupid`.
+    pub(crate) groupids: HashMap<JobKey, String>,
 }
 
 impl Planner {
@@ -184,6 +190,8 @@ impl Planner {
             allowed: None,
             batch: None,
             asked: Vec::new(),
+            local: false,
+            groupids: HashMap::new(),
         }
     }
 
@@ -368,7 +376,7 @@ impl Planner {
     }
 
     /// Snakemake's `Ruleorder.compare`: positive when `b` has priority over `a`.
-    fn compare(&self, a: usize, b: usize) -> i32 {
+    pub(crate) fn compare(&self, a: usize, b: usize) -> i32 {
         let (name_a, name_b) = (&self.rules[a].name, &self.rules[b].name);
         if name_a != name_b {
             for clause in self.ruleorder.iter().rev() {
@@ -633,12 +641,17 @@ impl Planner {
     ) -> Result<Job, Failure> {
         let rule = self.rules[rule_index].clone();
         let mut checkpoint_dependencies = Vec::new();
-        let (input, incomplete, checkpoints) = loop {
+        let groupid = if self.local || rule.localrule {
+            Some(GROUP_ID.to_owned())
+        } else {
+            self.groupids.get(&key(rule_index, wildcards)).cloned()
+        };
+        let (input, incomplete, needs_groupid, checkpoints) = loop {
             crate::objects::set_checkpoint_ready(Some(&self.checkpoints_ready));
             crate::objects::take_consulted();
-            let expanded = expand_input(interpreter, &rule, wildcards);
+            let expanded = expand_input_with(interpreter, &rule, wildcards, groupid.as_deref());
             crate::objects::set_checkpoint_ready(None);
-            let (input, incomplete) = expanded.map_err(Failure::Error)?;
+            let (input, incomplete, needs_groupid) = expanded.map_err(Failure::Error)?;
             let checkpoints = crate::objects::take_consulted();
             let mut newly_ready = false;
             for (files, name) in &checkpoints {
@@ -696,6 +709,7 @@ impl Planner {
                 break (
                     input,
                     incomplete,
+                    needs_groupid,
                     checkpoints
                         .into_iter()
                         .flat_map(|(files, _)| files)
@@ -759,6 +773,7 @@ impl Planner {
             benchmark,
             dependencies: checkpoint_dependencies,
             incomplete,
+            needs_groupid,
             assumed: false,
             missing: Vec::new(),
             checkpoints,
@@ -1150,9 +1165,8 @@ fn modified(interpreter: &Interpreter, file: &str, input: bool) -> Option<f64> {
     time.filter(|modified| *modified > 0.0)
 }
 
-/// The group id that input functions with a `groupid` parameter get. Snakemake gives every
-/// job `local` in a local run, where it forms no group jobs; uwe runs each job as a task
-/// of its own, so every job gets `local` too (Snakemake 9.27, test_groupid_expand).
+/// The group id that input functions with a `groupid` parameter get in a local run or for a
+/// `localrule`; remote groups receive their `GroupJob.jobid` UUID5 after grouping.
 const GROUP_ID: &str = "local";
 
 /// The input files of a job: patterns with wildcards filled in, and what input functions
@@ -1162,15 +1176,34 @@ pub fn expand_input(
     rule: &Rule,
     wildcards: &Wildcards,
 ) -> Result<(Items, bool), Error> {
+    let (items, incomplete, _) = expand_input_with(interpreter, rule, wildcards, Some(GROUP_ID))?;
+    Ok((items, incomplete))
+}
+
+fn expand_input_with(
+    interpreter: &mut Interpreter,
+    rule: &Rule,
+    wildcards: &Wildcards,
+    groupid: Option<&str>,
+) -> Result<(Items, bool, bool), Error> {
     let wildcards_value = NamedList::wildcards(wildcards);
     let mut items = Items::default();
     let mut incomplete = false;
+    let mut needs_groupid = false;
     for (name, values, many) in rule.input.named_entries() {
         let start = items.values.len();
         for value in values {
             if is_callable(interpreter, &value) {
+                let takes_group = crate::functions::parameters(value.plain())
+                    .is_some_and(|(names, _)| names.iter().any(|item| item == "groupid"));
+                if takes_group && groupid.is_none() {
+                    needs_groupid = true;
+                    continue;
+                }
                 let unpack = value.tag("unpack").is_some();
-                let aux = [("groupid", Value::str(GROUP_ID))];
+                let aux = groupid
+                    .map(|id| vec![("groupid", Value::str(id))])
+                    .unwrap_or_default();
                 let result =
                     match call_input_function(interpreter, value.plain(), &wildcards_value, &aux) {
                         Ok(result) => result,
@@ -1262,7 +1295,7 @@ pub fn expand_input(
             items.set_name(name, start, many.then_some(items.values.len()));
         }
     }
-    Ok((items, incomplete))
+    Ok((items, incomplete, needs_groupid))
 }
 
 /// Adds what an input function returned: a file, or a list of files. Returns whether it was

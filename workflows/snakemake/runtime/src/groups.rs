@@ -215,6 +215,59 @@ pub fn layers(planner: &Planner, jobs: &[usize]) -> Vec<usize> {
     layers
 }
 
+/// Snakemake's `UUID_NAMESPACE`: `uuid5(NAMESPACE_URL, "https://snakemake.readthedocs.io")`.
+const UUID_NAMESPACE: [u8; 16] = [
+    0x44, 0x59, 0x2e, 0x7e, 0x67, 0x32, 0x57, 0x53, 0x92, 0x25, 0xca, 0x7e, 0x17, 0x21, 0x6e, 0x3c,
+];
+
+/// The id of a group job, as Snakemake's `GroupJob.jobid`: the UUID5 of the last job of its
+/// final layer, which stays stable when upstream `groupid` inputs join the group.
+pub fn group_jobid(planner: &Planner, members: &[usize]) -> String {
+    let depths = layers(planner, members);
+    let deepest = depths.iter().copied().max().unwrap_or(0);
+    let mut last: Vec<usize> = members
+        .iter()
+        .copied()
+        .zip(depths)
+        .filter_map(|(job, depth)| (depth == deepest).then_some(job))
+        .collect();
+    last.sort_by(|a, b| {
+        planner
+            .compare(planner.jobs[*a].rule, planner.jobs[*b].rule)
+            .cmp(&0)
+    });
+    let chosen = last.last().copied().unwrap_or(members[0]);
+    let entry = &planner.jobs[chosen];
+    let mut pairs: Vec<String> = entry
+        .wildcards
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}"))
+        .collect();
+    pairs.sort();
+    let name = format!("{}:{}", planner.rules[entry.rule].name, pairs.join(","));
+    uuid5(&UUID_NAMESPACE, &name)
+}
+
+fn uuid5(namespace: &[u8; 16], name: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(namespace);
+    hasher.update(name.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hasher.finalize()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn combine(
     members: &[Task],
     id: TaskId,

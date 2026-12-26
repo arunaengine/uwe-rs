@@ -897,9 +897,8 @@ fn keys_pod_mounts() {
     assert_ne!(fp(&sec_a), fp(&plain));
     assert_ne!(fp(&sec_a), fp(&sec_b));
 
-    let val_plain = first_task(
-        "process P {\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(1) }",
-    );
+    let val_plain =
+        first_task("process P {\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(1) }");
     let val_sched = first_task(
         "process P {\n pod nodeSelector: 'disktype=ssd'\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(1) }",
     );

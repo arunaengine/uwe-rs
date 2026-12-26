@@ -17,6 +17,10 @@ use crate::arguments::Arguments;
 use crate::run::driver::{isolation, shared_folders};
 use crate::setup::Setup;
 
+type RemoteCache = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<String, Result<Option<storage::Metadata>, ()>>>,
+>;
+
 /// Prints what the workflow prints, and downloads remote files into a cache.
 #[derive(Clone)]
 struct Console {
@@ -42,9 +46,7 @@ struct Console {
     /// Takes what the workflow prints instead of the standard output or error of the process.
     sink: Option<crate::run::PrintSink>,
     /// Remote file metadata observed in this run, shared across clones of one run.
-    remote: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, Result<Option<storage::Metadata>, ()>>>,
-    >,
+    remote: RemoteCache,
 }
 
 impl Console {

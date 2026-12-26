@@ -675,7 +675,7 @@ tests/test_issue823_1 ok 3
 tests/test_issue823_2 ok 4
 tests/test_issue823_3 ok 2
 tests/test_issue850 ok 3
-tests/test_issue854 1 WorkflowError: Target rules may not contain wildcards. Please specify concrete files or a rule without wildcards at the command line, or have a rule without wildcards at the very top of your workflow (e.g. the typical "rule all" which just collects all results you want to generate in the end).
+tests/test_issue854 1 Snakefile:2: WorkflowError: Not all output, log and benchmark files of rule a contain the same wildcards. This is crucial though, in order to avoid that two or more jobs write to the same file.
 tests/test_issue860 ok 3
 tests/test_issue894 1 Snakefile:2: AssertionError
 tests/test_issue912 ok 3

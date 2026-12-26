@@ -213,6 +213,37 @@ fn copies_run_files() {
     }
 }
 
+/// A folder that an `exec:` task made and a closure passed on is published as a copy too,
+/// not dropped or left as a dead link in the output or its index.
+#[test]
+fn copies_exec_folders() {
+    let script = "process P {\n    output:\n    path 'made'\n    exec:\n    \
+                  def dir = task.workDir.resolve('made')\n    dir.mkdirs()\n    \
+                  dir.resolve('a.txt').text = 'hi'\n}\n\n\
+                  workflow {\n    main:\n    P()\n    publish:\n    made = P.out.map { it }\n}\n\n\
+                  output {\n    made {\n        path 'out'\n        mode 'symlink'\n        \
+                  index { path 'index.csv' }\n    }\n}\n";
+    let directory = tempfile::tempdir().unwrap();
+    let found = deliveries(directory.path(), script, false, "{}");
+    let folder = found
+        .iter()
+        .find(|delivery| delivery.target.ends_with("/results/out/made"));
+    let folder = folder.expect("the folder is published");
+    assert!(
+        matches!(folder.mode, DeliveryMode::Copy),
+        "a folder from exec must be copied: {folder:?}"
+    );
+    let index = found
+        .iter()
+        .find(|delivery| delivery.target.ends_with("/results/index.csv"))
+        .expect("the index is published");
+    let text = std::fs::read_to_string(&index.location).unwrap_or_default();
+    assert!(
+        text.contains("/results/out/made"),
+        "index uses published path: {text}"
+    );
+}
+
 /// With `errorStrategy 'finish'` the running tasks of the process end and publish their files,
 /// while the default strategy stops them.
 #[test]

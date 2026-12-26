@@ -659,7 +659,12 @@ fn index(turn: &Turn<'_>, context: &Context<'_>, output: &Json) -> Result<(), St
 
 fn each_file(value: &Json, found: &mut dyn FnMut(&Json)) {
     match value {
-        Json::Object(object) if object.get("class").and_then(Json::as_str) == Some("File") => {
+        Json::Object(object)
+            if matches!(
+                object.get("class").and_then(Json::as_str),
+                Some("File" | "Directory")
+            ) =>
+        {
             found(value)
         }
         Json::Array(items) => items.iter().for_each(|item| each_file(item, found)),
@@ -671,7 +676,12 @@ fn each_file(value: &Json, found: &mut dyn FnMut(&Json)) {
 /// A value with its published files at their new places.
 fn placed(value: &Json, places: &HashMap<String, String>) -> Json {
     match value {
-        Json::Object(object) if object.get("class").and_then(Json::as_str) == Some("File") => {
+        Json::Object(object)
+            if matches!(
+                object.get("class").and_then(Json::as_str),
+                Some("File" | "Directory")
+            ) =>
+        {
             let mut file = object.clone();
             let location = file
                 .get("location")

@@ -215,6 +215,15 @@ fn stops_failed_admission() {
 }
 
 #[test]
+fn finish_halts_admission() {
+    let config = "process.errorStrategy = 'finish'\n";
+    let (error, ran) = run_pipeline(BRANCHES, config, &[("FAIL", 1, 3)], true);
+    let error = error.expect("an error");
+    assert!(error.contains("`FAIL` terminated"), "{error}");
+    assert_eq!(steps(&ran), ["FAIL", "SLOW"]);
+}
+
+#[test]
 fn retries_rejected_cache() {
     struct Cached {
         fresh: usize,

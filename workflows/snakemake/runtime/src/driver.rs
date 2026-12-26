@@ -682,10 +682,22 @@ impl Session {
                 }
                 let recorded =
                     |output: &&str| crate::metadata::signature_path(&self.workdir, output).exists();
-                if !outputs.iter().any(recorded) {
-                    continue;
-                }
+                let recorded = outputs.iter().any(recorded);
                 let state = self.state.borrow();
+                // Outputs that Snakemake itself made have its records, which tell of new params.
+                let mut records = Vec::new();
+                if !recorded {
+                    let compared = (state.profile.rerun_triggers.as_ref())
+                        .is_none_or(|triggers| triggers.iter().any(|trigger| trigger == "params"));
+                    let found = (outputs.iter())
+                        .map(|output| crate::metadata::snakemake_record(&self.workdir, output))
+                        .collect::<Option<Vec<_>>>();
+                    let known = compared && !entry.incomplete;
+                    records = found.filter(|_| known).unwrap_or_default();
+                    if records.is_empty() {
+                        continue;
+                    }
+                }
                 let setting = crate::task::TaskSetting {
                     state: &state,
                     files: &self.files,
@@ -697,6 +709,13 @@ impl Session {
                 self.next_task.set(id.0 + 1);
                 let rule = &planner.rules[entry.rule];
                 let built = crate::task::build(&mut self.interpreter, &setting, rule, entry, id, 1);
+                if !recorded {
+                    let params = built.ok().and_then(|built| built.params);
+                    if params.is_some_and(|new| crate::metadata::params_changed(&records, &new)) {
+                        self.needrun.insert(*job, true);
+                    }
+                    continue;
+                }
                 let changed = |signature: &serde_json::Value| {
                     outputs.iter().any(|output| {
                         crate::metadata::signature_changed(
@@ -735,6 +754,7 @@ impl Session {
                     usage,
                     cwl,
                     priority,
+                    ..
                 } = built.map_err(|error| driver_error(&error, &self.workdir))?;
                 self.usages.insert(*job, usage);
                 self.priorities.insert(*job, priority);
@@ -1119,6 +1139,7 @@ impl Session {
             usage,
             cwl,
             priority,
+            ..
         } = {
             let state = self.state.borrow();
             let setting = crate::task::TaskSetting {

@@ -1025,3 +1025,82 @@ fn updates_read_files() {
     let files = [("all.txt", 1), ("new.txt", 2)];
     assert!(first_steps(snakefile, &files).is_empty());
 }
+
+/// Writes the record of Snakemake for the output `a.txt`.
+fn write_record(folder: &std::path::Path, record: serde_json::Value) -> std::path::PathBuf {
+    let records = folder.join(".snakemake/metadata");
+    std::fs::create_dir_all(&records).unwrap();
+    // The name of `a.txt` in URL-safe Base64.
+    let path = records.join("YS50eHQ=");
+    std::fs::write(&path, record.to_string()).unwrap();
+    path
+}
+
+/// Outputs that Snakemake 9.27 made have its records, whose params tell of a change as there: by
+/// their Python texts, without those of functions that take files or resources of the job.
+#[test]
+fn compares_recorded_params() {
+    let snakefile = "rule make:\n    input: 'in.txt'\n    output: 'a.txt'\n    params: 2, names=['a', \"it's\"], table={'b': 1.5, 'a': None}, kind=lambda wildcards: 'n', size=lambda wildcards, input: input.size\n    shell: 'unused'\n";
+    let known = ["2", "['a', \"it's\"]", "{'b': 1.5, 'a': None}", "'n'"];
+    let older: Vec<_> = known.iter().map(|text| text.replace('2', "3")).collect();
+    let unknown = snakefile.replace("kind=lambda wildcards: 'n'", "kind=lambda wildcards: {'n'}");
+    for (text, version, params, profile, runs) in [
+        (snakefile, 6, serde_json::json!(known), "", false),
+        (snakefile, 6, serde_json::json!(older), "", true),
+        (snakefile, 5, serde_json::json!(older), "", false),
+        (snakefile, 6, serde_json::json!(older), "code", false),
+        (snakefile, 6, serde_json::json!(older), "params", true),
+        (snakefile, 6, serde_json::Value::Null, "", false),
+        // uwe knows no reliable text of a set, whose order changes between runs of Python.
+        (&unknown, 6, serde_json::json!(older), "", false),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, hours) in [("in.txt", 2), ("a.txt", 1)] {
+            std::fs::write(folder.path().join(name), name).unwrap();
+            age(&folder.path().join(name), hours);
+        }
+        let record =
+            serde_json::json!({"record_format_version": version, "params": params.clone()});
+        write_record(folder.path(), record);
+        if !profile.is_empty() {
+            let path = folder.path().join("profiles/default");
+            std::fs::create_dir_all(&path).unwrap();
+            let settings = format!("rerun-triggers: [{profile}]\n");
+            std::fs::write(path.join("config.yaml"), settings).unwrap();
+        }
+        let steps = ran_steps(folder.path(), text);
+        assert_eq!(
+            steps.len(),
+            usize::from(runs),
+            "{version} {params} {profile}"
+        );
+    }
+}
+
+/// Once uwe made an output again, the record of Snakemake for it is no longer true: its input
+/// checksum must not hide that the input went back to the old content since.
+#[test]
+fn drops_outdated_records() {
+    // SHA-256 of "first".
+    let digest = "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e";
+    let snakefile = "rule make:\n    input: 'in.txt'\n    output: 'a.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    let write = |text: &str, minutes: u64| {
+        std::fs::write(folder.path().join("in.txt"), text).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(folder.path().join("in.txt"));
+        let time = SystemTime::now() + Duration::from_secs(minutes * 60);
+        file.unwrap().set_modified(time).unwrap();
+    };
+    std::fs::write(folder.path().join("a.txt"), "made of first").unwrap();
+    let record = serde_json::json!({"input_checksums": {"in.txt": digest}});
+    let record = write_record(folder.path(), record);
+    write("first", 5);
+    assert!(ran_steps(folder.path(), snakefile).is_empty());
+    assert!(record.exists());
+    write("second", 10);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["make"]);
+    write("first", 15);
+    assert_eq!(ran_steps(folder.path(), snakefile), ["make"]);
+}

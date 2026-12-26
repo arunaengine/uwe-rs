@@ -245,6 +245,8 @@ pub struct TaskSetting<'a> {
 pub struct Built {
     pub task: Task,
     pub signature: serde_json::Value,
+    /// The params as Snakemake records them, unless uwe knows no reliable text of one.
+    pub params: Option<Vec<String>>,
     pub usage: crate::scheduling::Usage,
     /// The CWL document of a `cwl:` rule with its input object, which runs instead of the task.
     pub cwl: Option<crate::cwl::Job>,
@@ -451,6 +453,7 @@ pub fn build(
         .iter()
         .map(|value| snapshot_param(value, &mut HashSet::new()))
         .collect();
+    let texts = param_texts(interpreter, rule, &params.values, &recorded_params);
     let param_names = params.names.clone();
     let params = params.value();
     // The names of the rule function that runs the command in Snakemake 9.27, then the globals.
@@ -986,6 +989,7 @@ pub fn build(
             zero_fails: false,
         },
         signature,
+        params: texts,
         usage,
         cwl,
         priority: priority_value,
@@ -1244,6 +1248,31 @@ fn snapshot_param(value: &Value, seen: &mut HashSet<usize>) -> Option<serde_json
         snapshots.sort_by_key(serde_json::Value::to_string);
     }
     Some(serde_json::json!([kind, snapshots]))
+}
+
+/// The Python texts of the params of a job, as Snakemake records them: without those of functions
+/// that take files or resources of the job. A set has no fixed text, and other objects no known one.
+fn param_texts(
+    interpreter: &mut Interpreter,
+    rule: &Rule,
+    values: &[Value],
+    recorded: &[Option<serde_json::Value>],
+) -> Option<Vec<String>> {
+    let params = rule.params.named_entries().into_iter();
+    let params = params.flat_map(|(_, values, _)| values);
+    let mut texts = Vec::new();
+    for ((param, value), recorded) in params.zip(values).zip(recorded) {
+        let derived = crate::functions::parameters(&param).is_some_and(|(names, _)| {
+            let derives = ["input", "output", "threads", "resources"];
+            names.iter().any(|name| derives.contains(&&**name))
+        });
+        if derived {
+            continue;
+        }
+        (recorded.as_ref()).filter(|recorded| !recorded.to_string().contains("set\",["))?;
+        texts.push(interpreter.repr(value).ok()?);
+    }
+    Some(texts)
 }
 
 /// The folders of relative outputs, without the ones inside another of them: made folders

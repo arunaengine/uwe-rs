@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use executor::Backend;
 use task_model::{
-    Accelerator, ContainerSpec, Digest, EnvironmentValue, FORMAT, Image, InputFile, OutputRule,
-    Placement, ReuseScope, TaskRequest, TaskSpec,
+    Accelerator, ContainerSpec, Digest, EnvironmentValue, FORMAT, Image, InputFile, KeptResults,
+    OutputRule, Placement, ReuseScope, TaskRequest, TaskSpec,
 };
 use workflow_graph::{Network, Reuse, Task, Writable};
 
@@ -74,6 +74,7 @@ pub(crate) async fn prepare(
     // task of a shared folder is answered by its declared inputs and outputs.
     if (task.inputs.iter()).any(|input| input.writable == Writable::InPlace) {
         request.scope = ReuseScope::None;
+        request.placement.kept_results = KeptResults::Ignore;
     }
     Ok(Prepared {
         asked_memory: request.placement.memory_bytes,
@@ -199,6 +200,11 @@ pub fn request(
                 .map(|count| vec![Accelerator { count, kind: None }])
                 .unwrap_or_default(),
             offline: task.network == Network::Denied,
+            kept_results: match task.reuse {
+                Reuse::Allowed => KeptResults::Use,
+                Reuse::Denied => KeptResults::Replace,
+                Reuse::Disabled | Reuse::Lineage => KeptResults::Ignore,
+            },
             queue: resources.queue.clone(),
             labels: resources.labels.clone(),
             options: resources.options.clone(),
@@ -327,6 +333,25 @@ mod tests {
         };
         let resumed = request(&resumed, Some("image@sha256:ab".into()), Vec::new(), None);
         assert_eq!(resumed.scope, ReuseScope::Lineage, "never shared");
+    }
+
+    /// A backend with results of its own hears which tasks have to run.
+    #[test]
+    fn tells_kept_results() {
+        for (reuse, kept) in [
+            (Reuse::Allowed, KeptResults::Use),
+            (Reuse::Denied, KeptResults::Replace),
+            (Reuse::Disabled, KeptResults::Ignore),
+            (Reuse::Lineage, KeptResults::Ignore),
+        ] {
+            let task = Task {
+                command: vec!["true".into()],
+                reuse,
+                ..Task::default()
+            };
+            let request = request(&task, Some("image@sha256:ab".into()), Vec::new(), None);
+            assert_eq!(request.placement.kept_results, kept, "{reuse:?}");
+        }
     }
 
     /// Older results of a volume that a task may write can lack its files, so only such a task

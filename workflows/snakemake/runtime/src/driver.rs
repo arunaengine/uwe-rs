@@ -3040,6 +3040,12 @@ impl Session {
                 waiting[0]
             )));
         }
+        let undelivered = (self.publications.iter()).filter(|kept| kept.deliveries.is_empty());
+        for (output, signature) in undelivered.flat_map(|kept| &kept.records) {
+            crate::metadata::publish_signature(&self.workdir, output, signature).map_err(
+                |error| DriverError::new(format!("cannot record output {output}: {error}")),
+            )?;
+        }
         self.release_temporary(&[])?;
         if self.shared {
             self.clean_folders();
@@ -3058,12 +3064,6 @@ impl Session {
         Ok(())
     }
 
-        let undelivered = (self.publications.iter()).filter(|kept| kept.deliveries.is_empty());
-        for (output, signature) in undelivered.flat_map(|kept| &kept.records) {
-            crate::metadata::publish_signature(&self.workdir, output, signature).map_err(
-                |error| DriverError::new(format!("cannot record output {output}: {error}")),
-            )?;
-        }
     /// The files of the targets, as [`Session::outputs`] names them: the items of the target
     /// jobs, their inputs where they have no outputs, like those of `all`, and target files.
     pub(crate) fn target_files(&self) -> serde_json::Value {

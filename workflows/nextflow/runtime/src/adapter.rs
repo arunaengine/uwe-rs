@@ -68,7 +68,6 @@ pub struct Adapter {
     options: Options,
     workflow: Value,
     operator_directory: Option<PathValue>,
-    remote: HashMap<String, Option<RemoteState>>,
     calls: HashMap<Call, Rc<Binding>>,
     /// The `maxForks` and `fair` of each call, which its first task fixes, by call name.
     limits: HashMap<Rc<str>, Limits>,
@@ -105,7 +104,6 @@ impl Adapter {
             options,
             workflow,
             operator_directory: None,
-            remote: HashMap::new(),
             calls: HashMap::new(),
             limits: HashMap::new(),
             flights: HashMap::new(),
@@ -431,7 +429,6 @@ impl Adapter {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
-            remote: None,
         };
         let mut interpreter = Interpreter::new(&mut session);
         crate::set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -461,7 +458,6 @@ impl Adapter {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
-            remote: None,
         };
         session.finish_plugins(&self.workflow);
     }
@@ -492,7 +488,6 @@ impl Adapter {
             options: &self.options,
             network: Some(&network),
             operator_directory: &mut self.operator_directory,
-            remote: None,
         };
         let mut interpreter = Interpreter::new(&mut session);
         crate::set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -522,7 +517,6 @@ impl Adapter {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
-            remote: Some(&mut self.remote),
         };
         let mut interpreter = Interpreter::new(&mut session);
         crate::set_globals(&mut interpreter, &self.options, &self.workflow);

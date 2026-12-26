@@ -17,9 +17,7 @@ use crate::arguments::Arguments;
 use crate::run::driver::{isolation, shared_folders};
 use crate::setup::Setup;
 
-type RemoteCache = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<String, Result<Option<storage::Metadata>, ()>>>,
->;
+type RemoteFiles = std::collections::HashMap<String, Option<storage::Metadata>>;
 
 /// Prints what the workflow prints, and downloads remote files into a cache.
 #[derive(Clone)]
@@ -45,11 +43,17 @@ struct Console {
     roots: Option<workflow_graph::Roots>,
     /// Takes what the workflow prints instead of the standard output or error of the process.
     sink: Option<crate::run::PrintSink>,
-    /// Remote file metadata observed in this run, shared across clones of one run.
-    remote: RemoteCache,
+    /// What task keys count of remote files, asked once per file; none for unreadable files.
+    remote: std::sync::Arc<std::sync::Mutex<RemoteFiles>>,
 }
 
 impl Console {
+    fn remote(&self) -> std::sync::MutexGuard<'_, RemoteFiles> {
+        self.remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Refuses a local path outside the folders of an isolated run.
     fn reach(&self, path: &PathValue) -> Result<(), Error> {
         match (&self.roots, &path.prefix) {
@@ -271,28 +275,15 @@ impl Host for Console {
             };
         }
         let uri = path.uri();
-        let cached = self
-            .remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&uri)
-            .cloned();
-        let found = match cached {
-            Some(Ok(found)) => found,
-            _ => {
-                let found = (self.storage.metadata(&uri, &self.downloads))
-                    .map_err(|error| storage_error(&uri, error))?;
-                self.remote
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(uri, Ok(found.clone()));
-                found
-            }
-        };
+        let found = (self.storage.metadata(&uri, &self.downloads))
+            .map_err(|error| storage_error(&uri, error))?;
+        if found.is_some() {
+            self.remote().insert(uri, found.clone());
+        }
         Ok(found.map(|found| FileMetadata {
             directory: found.directory,
             size: found.size,
-            modified: modified_millis(found.modified).unwrap_or(0),
+            modified: 0,
             mode: 0o777,
         }))
     }
@@ -302,22 +293,13 @@ impl Host for Console {
             return Ok(None);
         }
         let uri = path.uri();
-        let cached = self
-            .remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&uri)
-            .cloned();
+        let cached = self.remote().get(&uri).cloned();
         let found = match cached {
-            Some(Ok(found)) => found,
-            Some(Err(())) => None,
+            Some(found) => found,
             None => {
-                let outcome = self.storage.current(&uri).map_err(|_| ());
-                self.remote
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(uri, outcome.clone());
-                outcome.ok().flatten()
+                let found = self.storage.current(&uri).ok().flatten();
+                self.remote().insert(uri, found.clone());
+                found
             }
         };
         Ok(found
@@ -340,10 +322,7 @@ impl Host for Console {
         let file = tempfile::NamedTempFile::new().map_err(|error| io_error(error.to_string()))?;
         std::fs::write(file.path(), bytes).map_err(|error| io_error(error.to_string()))?;
         let uri = path.uri();
-        self.remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&uri);
+        self.remote().remove(&uri);
         self.storage
             .upload(file.path(), &uri)
             .map_err(|error| storage_error(&uri, error))
@@ -358,10 +337,7 @@ impl Host for Console {
         };
         if target.prefix.is_some() {
             let uri = target.uri();
-            self.remote
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&uri);
+            self.remote().remove(&uri);
             return self
                 .storage
                 .upload(&local, &uri)
@@ -1765,6 +1741,17 @@ mod tests {
             "unreadable S3 object keeps existing key"
         );
         assert_eq!(plain.input_digest, None);
+
+        let mut host = super::console(true, &setup, &Default::default());
+        let path = nextflow_evaluator::value::PathValue::parse("s3://bucket/later.fa", "/");
+        assert!(host.metadata(&path).unwrap().is_none());
+        assert!(host.remote_state(&path).unwrap().is_none());
+        *reply.lock().unwrap() =
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".into();
+        assert!(
+            host.metadata(&path).unwrap().is_some(),
+            "a script that waits for a file sees it once it is there"
+        );
 
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(address);

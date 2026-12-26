@@ -486,3 +486,66 @@ workflow {
         task = retried;
     }
 }
+
+/// Plain numbers for `time` (milliseconds) and `memory` (bytes) on retries convert cleanly and
+/// respect `resourceLimits`, as in Nextflow's `TaskConfig.groovy`.
+#[test]
+fn limits_retried_resources() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, _, _) = setup(directory.path());
+    let script = r#"
+process GROW {
+    resourceLimits memory: 3.GB, time: '3h'
+    time { task.attempt > 1 ? task.previousTrace.time * 2 : '1h' }
+    memory { task.attempt > 1 ? task.previousTrace.memory * 2 : 1.GB }
+    errorStrategy 'retry'
+    maxRetries 3
+    script:
+    "echo ${task.time} ${task.memory}"
+}
+
+workflow {
+    GROW()
+}
+"#;
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    std::fs::remove_file(directory.path().join("nextflow.config")).unwrap();
+    let mut native = Nextflow::new(&launch, settings(directory.path())).unwrap();
+    let mut adapter = Adapter::new(&launch, settings(directory.path()), json!({})).unwrap();
+    let call = Call {
+        script: directory
+            .path()
+            .join("main.nf")
+            .to_string_lossy()
+            .into_owned(),
+        process: "GROW".into(),
+        name: "GROW".into(),
+        singleton: true,
+    };
+    let mut task = native.start().unwrap().remove(0);
+    same(
+        &task,
+        &run(adapter.prepare(&call, &[], 1, task.id).unwrap()),
+    );
+    assert_eq!(task.resources.time_seconds, Some(3600));
+    assert_eq!(task.resources.memory_bytes, Some(1 << 30));
+    for (attempt, seconds, gigabytes) in [(1, 7200, 2), (2, 10800, 3)] {
+        let failed = outcome(&task, attempt, 137, &[]);
+        let retried = native.complete(failed.clone()).unwrap().remove(0);
+        let Completed::Retry(again) = adapter.complete(failed).unwrap() else {
+            panic!("a retry")
+        };
+        same(&retried, &again);
+        assert_eq!(
+            retried.resources.time_seconds,
+            Some(seconds),
+            "time after attempt {attempt}"
+        );
+        assert_eq!(
+            retried.resources.memory_bytes.map(|b| b >> 30),
+            Some(gigabytes),
+            "memory after attempt {attempt}"
+        );
+        task = retried;
+    }
+}

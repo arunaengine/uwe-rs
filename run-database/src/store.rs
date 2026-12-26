@@ -67,6 +67,8 @@ pub enum Change<'a> {
     Delivered {
         target: &'a str,
         location: &'a str,
+        /// Whether a file that is at the target already may be replaced.
+        overwrite: bool,
     },
     Replays {
         run: &'a str,

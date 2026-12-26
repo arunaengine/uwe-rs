@@ -624,3 +624,43 @@ fn runs_input_batches() {
         "{error}"
     );
 }
+
+/// Of the profiles in a folder, Snakemake 9.27 takes the one for the newest major version that is
+/// not newer than itself; one without a version counts as the oldest.
+#[test]
+fn chooses_versioned_profiles() {
+    let snakefile = "rule make:\n    output: 'out'\n    threads: 32\n    shell: 'touch {output}'\n";
+    let versions = [
+        ("config.yaml", 1),
+        ("profile.v8+.yaml", 2),
+        ("config.v9+.yaml", 3),
+        ("profile.v10+.yaml", 4),
+        ("profile.v9.yaml", 5),
+    ];
+    for (count, expected) in [(1, 1), (2, 2), (3, 3), (5, 3)] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let profile = folder.path().join("profiles/default");
+        let launch = profile_launch(folder.path(), "{}\n", snakefile);
+        for (name, threads) in &versions[..count] {
+            let settings = format!("max-threads: {threads}\n");
+            std::fs::write(profile.join(name), settings).expect("a profile");
+        }
+        let given = Launch {
+            profiles: vec![profile.to_string_lossy().into_owned()],
+            ..launch.clone()
+        };
+        for launch in [launch, given] {
+            let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+            let task = driver.start().expect("starts").remove(0);
+            assert_eq!(task.resources.cpus, Some(f64::from(expected)), "{count}");
+        }
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    let launch = profile_launch(folder.path(), "{}\n", snakefile);
+    let profile = folder.path().join("profiles/default");
+    std::fs::remove_file(profile.join("config.yaml")).expect("removes the profile");
+    std::fs::write(profile.join("profile.v9+.yaml"), "max-threads: 3\n").expect("a profile");
+    let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+    let task = driver.start().expect("starts").remove(0);
+    assert_eq!(task.resources.cpus, Some(3.0));
+}

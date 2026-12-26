@@ -723,6 +723,7 @@ impl Planner {
             missing: Vec::new(),
             checkpoints,
         };
+        // An update may read the old version of its own output.
         if let Some(target) = target
             && job.input_files().iter().any(|file| file == target)
         {

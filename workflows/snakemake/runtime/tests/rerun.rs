@@ -1014,3 +1014,14 @@ fn spares_ancient_readers() {
     age(&folder.path().join("raw.txt"), 0);
     assert_eq!(ran_steps(folder.path(), snakefile), ["mid", "last"]);
 }
+
+/// A rule may read the old version of the file that it updates, which is no cycle: Snakemake 9.27
+/// leaves `before_update()` inputs out of its check for one.
+#[test]
+fn updates_read_files() {
+    let snakefile = "rule all:\n    input: 'all.txt'\nrule add:\n    input: 'new.txt', before_update('all.txt')\n    output: update('all.txt')\n    shell: 'unused'\n";
+    let files = [("all.txt", 2), ("new.txt", 1)];
+    assert_eq!(first_steps(snakefile, &files), ["add"]);
+    let files = [("all.txt", 1), ("new.txt", 2)];
+    assert!(first_steps(snakefile, &files).is_empty());
+}

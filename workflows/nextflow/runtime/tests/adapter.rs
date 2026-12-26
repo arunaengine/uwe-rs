@@ -424,3 +424,65 @@ fn keeps_published_files() {
         assert_eq!(deliveries[0].overwrite, !kept, "{resume}, {cached}");
     }
 }
+
+/// A retry reads the trace of the attempt before, as the Nextflow documentation shows it.
+#[test]
+fn reads_previous_traces() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, _, _) = setup(directory.path());
+    let script = r#"
+process GROW {
+    tag "sample"
+    cpus 2
+    time '1h'
+    memory { task.attempt > 1 ? task.previousTrace.memory * 2 : 1.GB }
+    errorStrategy { task.previousTrace?.exit in 137..140 ? 'retry' : 'terminate' }
+    maxRetries 3
+    script:
+    def before = task.previousTrace
+    """
+    echo ${before?.exit} ${before?.cpus} ${before?.attempt} ${before?.status} ${before?.name}
+    echo ${before?.process} ${before?.tag} ${before?.time} ${before?.peak_rss}
+    """
+}
+
+workflow {
+    GROW()
+}
+"#;
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    std::fs::remove_file(directory.path().join("nextflow.config")).unwrap();
+    let mut native = Nextflow::new(&launch, settings(directory.path())).unwrap();
+    let mut adapter = Adapter::new(&launch, settings(directory.path()), json!({})).unwrap();
+    let call = Call {
+        script: directory
+            .path()
+            .join("main.nf")
+            .to_string_lossy()
+            .into_owned(),
+        process: "GROW".into(),
+        name: "GROW".into(),
+        singleton: true,
+    };
+    let mut task = native.start().unwrap().remove(0);
+    same(
+        &task,
+        &run(adapter.prepare(&call, &[], 1, task.id).unwrap()),
+    );
+    let gigabytes = |task: &Task| task.resources.memory_bytes.map(|bytes| bytes >> 30);
+    assert_eq!(gigabytes(&task), Some(1));
+    for (attempt, memory) in [(1, 2), (2, 4)] {
+        let failed = outcome(&task, attempt, 137, &[]);
+        let retried = native.complete(failed.clone()).unwrap().remove(0);
+        let Completed::Retry(again) = adapter.complete(failed).unwrap() else {
+            panic!("a retry")
+        };
+        same(&retried, &again);
+        assert_eq!(gigabytes(&retried), Some(memory), "after attempt {attempt}");
+        let script = retried.script.as_deref().unwrap_or_default();
+        let expected =
+            format!("echo 137 2 {attempt} FAILED GROW (sample)\necho GROW sample 3600000 null\n");
+        assert!(script.ends_with(&expected), "{script}");
+        task = retried;
+    }
+}

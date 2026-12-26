@@ -214,6 +214,8 @@ pub(crate) struct Decision {
     pub retries: u32,
     pub message: String,
     pub error: Error,
+    /// The trace of the attempt, which the next one reads as `task.previousTrace`.
+    pub trace: Value,
 }
 
 /// One round's `each` choices, with the first input varying fastest.
@@ -475,18 +477,18 @@ impl ProcessNode {
     /// and asks for it to run unless `when:` skips it.
     fn start_task(&mut self, context: &mut Context, values: Vec<Value>) -> Result<(), Error> {
         self.tasks += 1;
-        self.launch(context, values, self.tasks, None, 1)
+        self.launch(context, values, self.tasks, None, (1, None))
     }
 
     /// Asks for an attempt of a task: the first gets a new id, a retry keeps the id of the
-    /// task and counts its attempt up.
+    /// task, counts its attempt up and has the trace of the attempt before.
     fn launch(
         &mut self,
         context: &mut Context,
         values: Vec<Value>,
         index: u32,
         id: Option<TaskId>,
-        attempt: u32,
+        attempt: (u32, Option<Value>),
     ) -> Result<(), Error> {
         let (interpreter, counter) = context.binder();
         let limits = &mut self.limits;
@@ -636,7 +638,7 @@ impl Binding {
         values: Vec<Value>,
         index: u32,
         id: Option<TaskId>,
-        attempt: u32,
+        (attempt, previous): (u32, Option<Value>),
     ) -> Result<Option<Asked>, Error> {
         // An `exec:` section runs here, in a folder of its own, which it knows as
         // `task.workDir`; so it needs its id first.
@@ -655,7 +657,8 @@ impl Binding {
         let mut frame =
             interpreter.bind_task_as(&self.module, &self.process, &self.name, &values)?;
         let ext = ext_map(&self.settings)?;
-        let base = task_object(&self.name, index, attempt, None, &[], &ext);
+        let previous = previous.as_ref();
+        let base = task_object(&self.name, index, (attempt, previous), None, &[], &ext);
         let directives = self.directives(interpreter, &mut frame, &base)?;
         if index == 1 && attempt == 1 {
             for directive in &directives {
@@ -684,7 +687,14 @@ impl Binding {
                 .and_then(|directive| directive.arguments.last())
                 .is_some_and(Value::truth);
         }
-        let task = task_object(&self.name, index, attempt, None, &directives, &ext);
+        let task = task_object(
+            &self.name,
+            index,
+            (attempt, previous),
+            None,
+            &directives,
+            &ext,
+        );
         if let (Some(work_dir), Value::Map(map)) = (&work_dir, &task) {
             let path = PathValue::parse(&work_dir.to_string_lossy(), "/");
             (map.borrow_mut().entries)
@@ -926,7 +936,9 @@ impl Binding {
         let (name, index, attempt) = (&flight.name, flight.index, flight.attempt);
         let ext = ext_map(&self.settings)?;
         let status = Some(outcome.exit_status);
-        let base = task_object(&self.name, index, attempt, status, &[], &ext);
+        let trace = attempt_trace(&self.name, flight, outcome);
+        let previous = (attempt, Some(&trace));
+        let base = task_object(&self.name, index, previous, status, &[], &ext);
         let directives = self.directives(interpreter, &mut flight.frame, &base)?;
         let (strategy, retries) = strategy::of(&directives);
         let message = format!(
@@ -941,6 +953,7 @@ impl Binding {
             retries,
             message,
             error,
+            trace,
         })
     }
 }
@@ -963,6 +976,7 @@ impl ProcessNode {
             retries,
             message: failure,
             error,
+            trace,
         } = decision;
         let InFlight {
             name,
@@ -994,7 +1008,8 @@ impl ProcessNode {
                 interpreter.print(&format!(
                     "NOTE: {failure} -- Execution is retried ({attempt})\n"
                 ));
-                self.launch(context, values, index, Some(outcome.id), attempt + 1)?;
+                let next = (attempt + 1, Some(trace));
+                self.launch(context, values, index, Some(outcome.id), next)?;
                 Ok(State::Running)
             }
             Strategy::Ignore => {
@@ -1356,12 +1371,47 @@ fn unlimited_errors(value: &Value) -> bool {
     }
 }
 
-/// The `task` object of a task: the directives' values, with Nextflow's defaults, its attempt,
-/// and after a failure its exit status.
+/// What uwe knows of the trace of a failed attempt, by the names and in the units of Nextflow's
+/// trace record: sizes in bytes and times in milliseconds.
+fn attempt_trace(process: &str, flight: &InFlight, outcome: &TaskOutcome) -> Value {
+    let long = |value: i64| Value::Number(nextflow_evaluator::number::Number::Long(value));
+    let mut entries = vec![
+        (Value::string("task_id"), long(outcome.id.0 as i64)),
+        (Value::string("name"), Value::string(flight.name.as_str())),
+        (Value::string("process"), Value::string(process)),
+        (
+            Value::string("attempt"),
+            Value::integer(flight.attempt as i32),
+        ),
+        (Value::string("exit"), Value::integer(outcome.exit_status)),
+        (Value::string("status"), Value::string("FAILED")),
+    ];
+    for name in [
+        "tag",
+        "container",
+        "queue",
+        "cpus",
+        "memory",
+        "disk",
+        "time",
+    ] {
+        let value = match option(&flight.task, name) {
+            Some(Value::MemoryUnit(size)) => long(size),
+            Some(Value::Duration(time)) => long(time),
+            Some(value) => value,
+            None => continue,
+        };
+        entries.push((Value::string(name), value));
+    }
+    Value::map(entries)
+}
+
+/// The `task` object of a task: the directives' values, with Nextflow's defaults, its attempt
+/// with the trace of the one before, and after a failure its exit status.
 fn task_object(
     process: &str,
     index: u32,
-    attempt: u32,
+    (attempt, previous): (u32, Option<&Value>),
     exit_status: Option<i32>,
     directives: &[TaskDirective],
     ext: &Value,
@@ -1379,6 +1429,9 @@ fn task_object(
     ];
     if let Some(status) = exit_status {
         entries.push((Value::string("exitStatus"), Value::integer(status)));
+    }
+    if let Some(previous) = previous {
+        entries.push((Value::string("previousTrace"), previous.clone()));
     }
     for directive in directives {
         let value = match (directive.name.as_ref(), directive.arguments.as_slice()) {

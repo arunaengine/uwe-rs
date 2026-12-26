@@ -130,7 +130,7 @@ impl Adapter {
     ) -> Result<Prepared, DriverError> {
         let binding = self.binding(call)?;
         let values = inputs.iter().map(bridge::from_json).collect();
-        self.attempt(binding, values, index, TaskId(id.0), 1)
+        self.attempt(binding, values, index, TaskId(id.0), (1, None))
     }
 
     /// Reads the files of outcomes, like the standard output of a task, through the files
@@ -262,7 +262,7 @@ impl Adapter {
         values: Vec<Value>,
         index: u32,
         id: TaskId,
-        attempt: u32,
+        attempt: (u32, Option<Value>),
     ) -> Result<Prepared, DriverError> {
         let mut limits = self.limits.get(&binding.name).copied().unwrap_or_default();
         let asked = self.interpret(|interpreter| {
@@ -305,7 +305,8 @@ impl Adapter {
     ) -> Result<Completed, DriverError> {
         enum Next {
             Done(Completed),
-            Retry,
+            /// With the trace of the attempt that failed.
+            Retry(Value),
         }
         let mut trace = None;
         let mut ignored = None;
@@ -347,6 +348,7 @@ impl Adapter {
                 strategy,
                 retries,
                 message,
+                trace: previous,
                 ..
             } = decision;
             let attempt = flight.attempt;
@@ -354,7 +356,7 @@ impl Adapter {
                 Strategy::Retry if attempt <= retries => {
                     let note = format!("NOTE: {message} -- Execution is retried ({attempt})\n");
                     interpreter.print(&note);
-                    Next::Retry
+                    Next::Retry(previous)
                 }
                 Strategy::Ignore => {
                     interpreter.print(&format!("NOTE: {message} -- Error is ignored\n"));
@@ -378,13 +380,17 @@ impl Adapter {
             self.failed.get_or_insert((id, trace));
         }
         self.ignored = self.ignored.take().or(ignored);
-        if let Next::Done(mut completed) = next {
-            if let Completed::Accepted { deliveries, .. } = &mut completed {
-                self.driver.copy_own(deliveries);
+        let trace = match next {
+            Next::Done(mut completed) => {
+                if let Completed::Accepted { deliveries, .. } = &mut completed {
+                    self.driver.copy_own(deliveries);
+                }
+                return Ok(completed);
             }
-            return Ok(completed);
-        }
-        let (values, index, attempt) = (flight.values, flight.index, flight.attempt + 1);
+            Next::Retry(trace) => trace,
+        };
+        let (values, index) = (flight.values, flight.index);
+        let attempt = (flight.attempt + 1, Some(trace));
         Ok(
             match self.attempt(binding, values, index, outcome.id, attempt)? {
                 Prepared::Run(task) => Completed::Retry(task),

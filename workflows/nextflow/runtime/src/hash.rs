@@ -8,6 +8,7 @@ use nextflow_evaluator::interpreter::{Error, Host};
 use nextflow_evaluator::lowered::{Input, Process};
 use nextflow_evaluator::number::Number;
 use nextflow_evaluator::value::{Key, PathValue, State, Value};
+use nextflow_parser::ast::BodyKind;
 use sha2::{Digest as _, Sha256};
 
 /// Stable SHA-256 hex digest of a process's non-staged `val` and `each` inputs, in declaration
@@ -20,12 +21,17 @@ pub(crate) fn input_digest(process: &Process, values: &[Value]) -> Option<String
     if pairs.is_empty() {
         return None;
     }
+    // An `exec:` process has no rendered command to capture list order.
+    let ordered = process
+        .body
+        .as_ref()
+        .is_some_and(|body| body.kind == BodyKind::Exec);
     let mut hasher = Sha256::new();
     hasher.update(b"nextflow-inputs-v1\0");
     hasher.update((pairs.len() as u64).to_le_bytes());
     for (name, value) in pairs {
         write_bytes(&mut hasher, name.as_bytes());
-        encode_value(&value, &mut hasher, 0);
+        encode_value(&value, ordered, &mut hasher, 0);
     }
     Some(to_hex(&hasher.finalize()))
 }
@@ -73,7 +79,7 @@ fn collect_values<'a>(
     }
 }
 
-fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
+fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize) {
     if depth > 128 {
         hasher.update(b"cycle\0");
         return;
@@ -96,15 +102,20 @@ fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
         Value::List(list) => {
             hasher.update(b"list\0");
             let borrowed = list.borrow();
-            if borrowed.items.is_empty()
-                && let Some(range) = &borrowed.range
-            {
-                hasher.update(b"range\0");
-                write_bytes(hasher, range.text().as_bytes());
-            } else {
-                hasher.update((borrowed.items.len() as u64).to_le_bytes());
+            hasher.update((borrowed.items.len() as u64).to_le_bytes());
+            if ordered {
                 for item in &borrowed.items {
-                    encode_value(item, hasher, depth + 1);
+                    encode_value(item, ordered, hasher, depth + 1);
+                }
+            } else {
+                let mut items: Vec<[u8; 32]> = borrowed
+                    .items
+                    .iter()
+                    .map(|item| value_hash(item, ordered, depth + 1))
+                    .collect();
+                items.sort_unstable();
+                for item in items {
+                    hasher.update(item);
                 }
             }
         }
@@ -114,7 +125,7 @@ fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
                 .borrow()
                 .items
                 .iter()
-                .map(|key| value_hash(&key.0, depth + 1))
+                .map(|key| value_hash(&key.0, ordered, depth + 1))
                 .collect();
             items.sort_unstable();
             hasher.update((items.len() as u64).to_le_bytes());
@@ -129,7 +140,12 @@ fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
                 .borrow()
                 .entries
                 .iter()
-                .map(|(key, item)| (value_hash(&key.0, depth + 1), value_hash(item, depth + 1)))
+                .map(|(key, item)| {
+                    (
+                        value_hash(&key.0, ordered, depth + 1),
+                        value_hash(item, ordered, depth + 1),
+                    )
+                })
                 .collect();
             entries.sort_unstable();
             hasher.update((entries.len() as u64).to_le_bytes());
@@ -140,8 +156,8 @@ fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
         }
         Value::MapEntry(entry) => {
             hasher.update(b"entry\0");
-            encode_value(&entry.0, hasher, depth + 1);
-            encode_value(&entry.1, hasher, depth + 1);
+            encode_value(&entry.0, ordered, hasher, depth + 1);
+            encode_value(&entry.1, ordered, hasher, depth + 1);
         }
         Value::MemoryUnit(bytes) => {
             hasher.update(b"memory\0");
@@ -159,7 +175,7 @@ fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
         Value::Object(object) => match &object.borrow().state {
             State::GroupKey(target, size) => {
                 hasher.update(b"group_key\0");
-                encode_value(target, hasher, depth + 1);
+                encode_value(target, ordered, hasher, depth + 1);
                 hasher.update(size.to_le_bytes());
             }
             _ => {
@@ -176,9 +192,9 @@ fn encode_value(value: &Value, hasher: &mut Sha256, depth: usize) {
     }
 }
 
-fn value_hash(value: &Value, depth: usize) -> [u8; 32] {
+fn value_hash(value: &Value, ordered: bool, depth: usize) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    encode_value(value, &mut hasher, depth);
+    encode_value(value, ordered, &mut hasher, depth);
     hasher.finalize().into()
 }
 
@@ -568,6 +584,85 @@ mod tests {
         assert_ne!(
             before, other,
             "another folder with the same name has another digest"
+        );
+    }
+
+    #[test]
+    fn keys_list_order() {
+        let parse = |source: &str| {
+            let parsed = nextflow_parser::parse_script(source);
+            let module = nextflow_evaluator::lower::lower_module(&parsed.tree, source).unwrap();
+            module.processes.into_iter().next().unwrap()
+        };
+        let scripted = parse("process P { input: val ids\n script: 'true' }");
+        let exec = parse("process P { input: val ids\n exec: ids }");
+        let list =
+            |items: &[&str]| Value::list(items.iter().map(|text| Value::string(*text)).collect());
+        let ab = list(&["a", "b"]);
+        let ba = list(&["b", "a"]);
+        assert_eq!(
+            input_digest(&scripted, std::slice::from_ref(&ab)),
+            input_digest(&scripted, std::slice::from_ref(&ba)),
+            "script process ignores list order"
+        );
+        assert_ne!(
+            input_digest(&scripted, std::slice::from_ref(&ab)),
+            input_digest(&scripted, &[list(&["a", "c"])]),
+            "another item changes digest"
+        );
+        assert_ne!(
+            input_digest(&scripted, std::slice::from_ref(&ab)),
+            input_digest(&scripted, &[list(&["a", "b", "c"])]),
+            "one more item changes digest"
+        );
+        assert_ne!(
+            input_digest(&scripted, std::slice::from_ref(&ab)),
+            input_digest(&scripted, &[list(&["a", "a", "b"])]),
+            "a duplicate changes digest"
+        );
+        assert_ne!(
+            input_digest(&scripted, &[list(&["a", "a", "b"])]),
+            input_digest(&scripted, &[list(&["a", "b", "b"])]),
+            "different duplicates give different digests"
+        );
+        let nested_one = Value::list(vec![list(&["a", "b"]), list(&["c", "d"])]);
+        let nested_two = Value::list(vec![list(&["d", "c"]), list(&["b", "a"])]);
+        assert_eq!(
+            input_digest(&scripted, std::slice::from_ref(&nested_one)),
+            input_digest(&scripted, std::slice::from_ref(&nested_two)),
+            "nested lists ignore order for script processes"
+        );
+        let up = Value::range(Value::integer(1), Value::integer(3), false).unwrap();
+        let down = Value::range(Value::integer(3), Value::integer(1), false).unwrap();
+        let plain = Value::list(vec![
+            Value::integer(3),
+            Value::integer(1),
+            Value::integer(2),
+        ]);
+        assert_eq!(
+            input_digest(&scripted, std::slice::from_ref(&up)),
+            input_digest(&scripted, std::slice::from_ref(&down)),
+            "ranges ignore order for script processes"
+        );
+        assert_eq!(
+            input_digest(&scripted, std::slice::from_ref(&up)),
+            input_digest(&scripted, &[plain]),
+            "range matches list of its items"
+        );
+        assert_ne!(
+            input_digest(&exec, &[ab]),
+            input_digest(&exec, &[ba]),
+            "exec process keeps list order"
+        );
+        assert_ne!(
+            input_digest(&exec, &[nested_one]),
+            input_digest(&exec, &[nested_two]),
+            "exec process keeps nested list order"
+        );
+        assert_ne!(
+            input_digest(&exec, &[up]),
+            input_digest(&exec, &[down]),
+            "exec process keeps range order"
         );
     }
 }

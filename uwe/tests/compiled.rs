@@ -960,3 +960,111 @@ fn resumes_changed_presets() {
         assert!(script.contains(expected), "{expected}: {script}");
     }
 }
+
+struct QuietHost(String);
+
+impl nextflow_evaluator::interpreter::Host for QuietHost {
+    fn print(&mut self, _: &str) {}
+
+    fn launch_dir(&self) -> String {
+        self.0.clone()
+    }
+}
+
+fn collected_report(script: &str, compiled: bool, reverse: bool) -> workflow_graph::Task {
+    use workflow_graph::{Launch, Outcome};
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let root = folder.path();
+    std::fs::write(root.join("main.nf"), script).expect("writes the pipeline");
+    let make_settings = |dir: &Path| nextflow_runtime::driver::Settings {
+        host: Box::new(QuietHost(dir.to_string_lossy().into_owned())),
+        ..Default::default()
+    };
+    let launch = |target: &Path| Launch {
+        target: target.to_owned(),
+        scratch: root.join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver: Box<dyn workflow_graph::Driver> = if compiled {
+        let built = nextflow_compiler::compile(&launch(root), make_settings(root), root).unwrap();
+        assert!(built.full(), "{:?}", built.kept);
+        let document = root.join("compiled.wir.json");
+        std::fs::write(&document, serde_json::to_string(&built.document).unwrap()).unwrap();
+        let dir = root.to_owned();
+        let options = wir_runtime::nextflow::Options::new(move |_, _| make_settings(&dir));
+        let mut adapters = wir_runtime::adapter::Adapters::default();
+        wir_runtime::nextflow::register(&mut adapters, options.clone());
+        let settings = wir_runtime::Settings {
+            print: false,
+            nextflow: options,
+            adapters,
+            ..Default::default()
+        };
+        Box::new(wir_runtime::WirDriver::new(&launch(&document), settings).unwrap())
+    } else {
+        Box::new(
+            nextflow_runtime::driver::Nextflow::new(&launch(root), make_settings(root)).unwrap(),
+        )
+    };
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 2, "two WORK tasks start together");
+    let has = |task: &workflow_graph::Task, word: &str| {
+        task.inputs
+            .iter()
+            .find(|input| input.path == ".command.sh")
+            .and_then(|input| input.content.as_deref())
+            .is_some_and(|text| text.contains(word))
+    };
+    tasks.sort_by_key(|task| !has(task, "echo a"));
+    if reverse {
+        tasks.reverse();
+    }
+    let mut report = Vec::new();
+    for task in tasks {
+        let outcome = Outcome {
+            id: task.id,
+            attempt: 1,
+            exit_code: 0,
+            ..Outcome::default()
+        };
+        report.extend(driver.complete(outcome).unwrap());
+    }
+    assert_eq!(report.len(), 1, "one REPORT task starts after collect()");
+    let mut task = report.remove(0);
+    task.id = workflow_graph::TaskId(0);
+    task.after.clear();
+    for input in &mut task.inputs {
+        input.source.clear();
+    }
+    task
+}
+
+/// Collected lists resume from cache when upstream tasks end in reverse order, both natively
+/// and compiled, while an `exec:` process still separates `[a, b]` and `[b, a]`.
+#[test]
+fn resumes_collected_lists() {
+    let scripted = "process WORK {\n    input:\n    val id\n    output:\n    val id\n    script:\n    \"echo ${id}\"\n}\n\nprocess REPORT {\n    input:\n    val ids\n    output:\n    stdout\n    script:\n    \"echo ${ids.size()}\"\n}\n\nworkflow {\n    REPORT(WORK(channel.of('a', 'b')).collect())\n}\n";
+    let exec = "process WORK {\n    input:\n    val id\n    output:\n    val id\n    script:\n    \"echo ${id}\"\n}\n\nprocess REPORT {\n    input:\n    val ids\n    output:\n    val ids\n    exec:\n    ids\n}\n\nworkflow {\n    REPORT(WORK(channel.of('a', 'b')).collect())\n}\n";
+    let keys = |task: &workflow_graph::Task| {
+        let fp = run_database::fingerprint(task, &[]);
+        let req = task_runner::request(task, Some("image@sha256:ab".into()), Vec::new(), None);
+        let key = req.spec.cache_key().unwrap().to_string();
+        (task.input_digest.clone(), fp, key)
+    };
+    for (mode, compiled) in [("native", false), ("compiled", true)] {
+        let forward = collected_report(scripted, compiled, false);
+        let reversed = collected_report(scripted, compiled, true);
+        assert!(forward.input_digest.is_some(), "{mode}");
+        assert_eq!(
+            keys(&forward),
+            keys(&reversed),
+            "{mode}: script REPORT resumes on reversed collect() order"
+        );
+        let exec_first = collected_report(exec, compiled, false);
+        let exec_second = collected_report(exec, compiled, true);
+        assert_ne!(
+            exec_first.input_digest, exec_second.input_digest,
+            "{mode}: exec REPORT still separates [a, b] and [b, a]"
+        );
+    }
+}

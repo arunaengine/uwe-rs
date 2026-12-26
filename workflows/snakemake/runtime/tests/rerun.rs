@@ -1149,7 +1149,11 @@ fn delays_temporary_records() {
         assert!(driver.complete(failed).unwrap().is_empty(), "{extra}");
         assert!(driver.finish().is_err(), "{extra}");
         drop(driver);
-        assert_eq!(ran_steps(folder.path(), &second), ["map", "call"], "{extra}");
+        assert_eq!(
+            ran_steps(folder.path(), &second),
+            ["map", "call"],
+            "{extra}"
+        );
     }
 }
 
@@ -1196,7 +1200,10 @@ fn drops_stale_temporary() {
         steps
     };
     assert_eq!(run(&["prep"], first, "v1"), ["prep"]);
-    assert_eq!(std::fs::read_to_string(folder.path().join("tmp")).unwrap(), "v1");
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v1"
+    );
     let second = first.replace("version=1", "version=2");
     assert_eq!(run(&["finish"], &second, "v2"), ["prep", "finish"]);
     assert!(!folder.path().join("tmp").exists());
@@ -1205,11 +1212,17 @@ fn drops_stale_temporary() {
         "keep"
     );
     assert_eq!(run(&["prep"], &second, "v2"), ["prep"]);
-    assert_eq!(std::fs::read_to_string(folder.path().join("tmp")).unwrap(), "v2");
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v2"
+    );
     let third = first.replace("version=1", "version=3");
     let profile = folder.path().join("profiles/default");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.yaml"), "notemp: true\n").unwrap();
     assert_eq!(run(&["finish"], &third, "v3"), ["prep", "finish"]);
-    assert_eq!(std::fs::read_to_string(folder.path().join("tmp")).unwrap(), "v3");
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "v3"
+    );
 }

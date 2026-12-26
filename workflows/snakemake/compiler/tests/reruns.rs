@@ -181,3 +181,63 @@ fn follows_new_sources() {
     driver.finish().unwrap();
     assert_eq!(std::fs::read_to_string(work.join("x.vcf")).unwrap(), "made");
 }
+
+/// A compiled workflow with a checkpoint names the results of the targets asked for at the end
+/// of the run, including targets discovered after the checkpoint ran.
+#[test]
+fn names_checkpoint_results() {
+    let snakefile = r#"
+def chosen(wildcards):
+    return open(checkpoints.pick.get().output[0]).read().strip()
+rule all:
+    input: final=chosen
+checkpoint pick:
+    output: "choice.txt"
+    shell: "unused"
+rule make:
+    output: "made/{name}.txt"
+    shell: "unused"
+"#;
+    let (folder, work) = working();
+    let target = work.join("Snakefile");
+    std::fs::write(&target, snakefile).unwrap();
+    let run = RunSettings {
+        workdir: Some(work.clone()),
+        shared_workdir: true,
+        ..RunSettings::default()
+    };
+    let scratch = folder.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let launch = Launch {
+        target,
+        scratch: scratch.clone(),
+        output_dir: Some(work.clone()),
+        ..Launch::default()
+    };
+    let compiled =
+        snakemake_compiler::compile(&launch, Settings::default(), run.clone(), &scratch).unwrap();
+    assert!(compiled.full(), "{:?}", compiled.kept);
+    let target = scratch.join("compiled.wir.json");
+    std::fs::write(&target, serde_json::to_string(&compiled.document).unwrap()).unwrap();
+    let mut settings = wir_runtime::Settings::default();
+    settings.snakemake.run = run;
+    wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
+    let mut driver = wir_runtime::driver(&Launch { target, ..launch }, settings).unwrap();
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(steps(&tasks), ["pick"]);
+    end(driver.as_mut(), &mut tasks, "pick", "made/a.txt\n");
+    assert_eq!(steps(&tasks), ["make"]);
+    end(driver.as_mut(), &mut tasks, "make", "ok\n");
+    assert_eq!(steps(&tasks), ["all"]);
+    end(driver.as_mut(), &mut tasks, "all", "");
+    assert!(tasks.is_empty(), "{:?}", steps(&tasks));
+    driver.finish().unwrap();
+    let results = driver.results().expect("run results");
+    assert_eq!(results["final"]["class"], "File", "{results}");
+    assert_eq!(results["final"]["basename"], "a.txt", "{results}");
+    assert_eq!(
+        results["final"]["location"],
+        work.join("made/a.txt").to_string_lossy().as_ref(),
+        "{results}"
+    );
+}

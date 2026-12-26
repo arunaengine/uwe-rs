@@ -2000,7 +2000,10 @@ fn restores_repeated_updates() {
         let work = folder.path().join("work");
         match initial {
             None => assert!(!work.join("acc.txt").exists(), "half made file kept"),
-            Some(before) => assert_eq!(std::fs::read_to_string(work.join("acc.txt")).unwrap(), before),
+            Some(before) => assert_eq!(
+                std::fs::read_to_string(work.join("acc.txt")).unwrap(),
+                before
+            ),
         }
         assert!(!work.join(".snakemake/backups/acc.txt").exists());
     }

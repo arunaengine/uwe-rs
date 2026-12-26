@@ -1809,7 +1809,20 @@ impl Driver for WirDriver {
         }
         let entry = (self.document.graphs.iter()).find(|graph| graph.name == self.document.entry);
         let ports = entry.map_or(&[][..], |graph| &graph.outputs);
-        let results = self.progress.outputs(ports).map_err(DriverError::new)?;
+        let mut results = self.progress.outputs(ports).map_err(DriverError::new)?;
+        if ports.is_empty()
+            && entry.is_some_and(|graph| {
+                graph.ops.len() == 1
+                    && matches!(
+                        &graph.ops[0].kind,
+                        Kind::Dynamic(dynamic)
+                            if matches!(dynamic.planner, Some(wir::reserved::Planner::Snakemake(_)))
+                    )
+            })
+            && let Some(Json::Object(exported)) = self.dialects.exported()
+        {
+            results = exported;
+        }
         if !self.launch.simulated {
             let mut results = Json::Object(results);
             let root = self.output_root();

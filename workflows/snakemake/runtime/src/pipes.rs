@@ -131,8 +131,8 @@ pub fn script(
                     continue;
                 }
                 // A task names an output folder with a slash at its end, and an input without.
-                let made = (other.outputs.iter())
-                    .any(|output| output.trim_end_matches('/') == plain);
+                let made =
+                    (other.outputs.iter()).any(|output| output.trim_end_matches('/') == plain);
                 if !made || pipes.contains(&input.path) {
                     continue;
                 }

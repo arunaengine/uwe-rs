@@ -439,6 +439,9 @@ fn normalizes_relative_targets() {
         let result = Engine::new(&mut executor).run("targets", &mut driver);
         assert!(result.error.is_none(), "{target}: {:?}", result.error);
         let exported = driver.exported().unwrap();
-        assert_eq!(exported["targets"][0]["class"], class, "{target}: {exported}");
+        assert_eq!(
+            exported["targets"][0]["class"], class,
+            "{target}: {exported}"
+        );
     }
 }

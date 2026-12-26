@@ -56,6 +56,8 @@ pub enum Completed {
     Retry(Box<Task>),
     /// The error strategy ignores the failure, or `when:` skips the next attempt.
     Ignored(String),
+    /// It failed with the strategy `finish`: the running tasks end before the run does.
+    Finishing(String),
     Failed(String),
 }
 
@@ -359,12 +361,15 @@ impl Adapter {
                     ignored = Some(message.clone());
                     Next::Done(Completed::Ignored(message))
                 }
-                _ => {
+                strategy => {
                     // As the native driver keeps the task that fails the run.
                     trace = Some(json!({"task_id": outcome.id.0.to_string(),
                         "name": flight.name(), "process": &*binding.name,
                         "exit": outcome.exit_status, "attempt": attempt, "status": "FAILED"}));
-                    Next::Done(Completed::Failed(message))
+                    Next::Done(match strategy {
+                        Strategy::Finish => Completed::Finishing(message),
+                        _ => Completed::Failed(message),
+                    })
                 }
             })
         })?;

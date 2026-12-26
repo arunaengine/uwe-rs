@@ -6,7 +6,9 @@
 use std::path::Path;
 
 use nextflow_runtime::driver::Settings;
-use workflow_graph::{Delivery, DeliveryMode, Engine, Event, Launch, Observer, Simulator};
+use workflow_graph::{
+    Delivery, DeliveryMode, Driver, Engine, Event, Launch, Observer, Outcome, OutputFile, Simulator,
+};
 
 /// A host in the folder of the test that prints nothing.
 struct Quiet(String);
@@ -189,5 +191,50 @@ fn copies_run_files() {
             matches!(delivery.mode, DeliveryMode::Copy),
             "a link into a folder that is gone: {delivery:?}"
         );
+    }
+}
+
+/// With `errorStrategy 'finish'` the running tasks of the process end and publish their files,
+/// while the default strategy stops them.
+#[test]
+fn finishes_running_tasks() {
+    for (strategy, kept) in [("finish", true), ("terminate", false)] {
+        let script = format!(
+            "process P {{\n    errorStrategy '{strategy}'\n    publishDir 'results'\n    input:\n    val x\n    \
+             output:\n    path 'out.txt'\n    script:\n    \"touch out.txt; exit ${{x}}\"\n}}\n\n\
+             workflow {{\n    P(channel.of(1, 0))\n}}\n"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let mut driver = driver(directory.path(), &script, false, "{}");
+        let tasks = driver.start().unwrap();
+        assert_eq!(tasks.len(), 2, "{strategy}");
+        let failed = Outcome {
+            id: tasks[0].id,
+            attempt: 1,
+            exit_code: 1,
+            ..Outcome::default()
+        };
+        assert!(driver.complete(failed).unwrap().is_empty());
+        assert!(driver.draining(), "{strategy}: no more tasks start");
+        let stopped = driver.cancellations();
+        assert_eq!(stopped.is_empty(), kept, "{strategy}: {stopped:?}");
+        if !kept {
+            continue;
+        }
+        let ended = Outcome {
+            id: tasks[1].id,
+            attempt: 1,
+            files: vec![OutputFile {
+                path: "out.txt".into(),
+                location: "/work/out.txt".into(),
+                ..OutputFile::default()
+            }],
+            ..Outcome::default()
+        };
+        assert!(driver.complete(ended).unwrap().is_empty());
+        assert!(driver.take_acceptance(tasks[1].id, 1));
+        assert_eq!(driver.deliveries().len(), 1, "the file of the other task");
+        let error = driver.finish().unwrap_err();
+        assert!(error.message.contains("exit status (1)"), "{error}");
     }
 }

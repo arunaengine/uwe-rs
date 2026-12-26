@@ -64,6 +64,8 @@ pub enum Ending {
     Skipped(Map<String, Json>),
     /// Its failure is ignored: its outputs close empty.
     Ignored(String),
+    /// It failed, and the running tasks still end, as with Nextflow's `errorStrategy 'finish'`.
+    Finishing(String),
     Failed(String),
     /// It could not run.
     Errored(String),

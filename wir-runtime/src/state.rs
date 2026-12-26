@@ -56,6 +56,8 @@ pub struct Progress {
     omitted: Vec<HashSet<String>>,
     /// Why ops failed, for those failures that no dependency waits for.
     pub failures: Vec<String>,
+    /// Whether a failed process lets its running rounds end instead of cancelling them.
+    pub finishing: bool,
     defs: Vec<TypeDef>,
     /// The nodes that may handle a failure of a node with a status, once they succeed: a
     /// `handles` of theirs, or an `after` dependency on that status.
@@ -99,6 +101,7 @@ impl Progress {
             omitted_inputs: HashSet::new(),
             omitted: Vec::new(),
             failures: Vec::new(),
+            finishing: false,
             defs,
             candidates: HashMap::new(),
             held: Vec::new(),

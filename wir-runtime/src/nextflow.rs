@@ -364,6 +364,7 @@ impl Tasks {
                 Ending::Succeeded { values, empty }
             }
             Completed::Ignored(message) => Ending::Ignored(message),
+            Completed::Finishing(message) => Ending::Finishing(message),
             Completed::Failed(message) => Ending::Failed(message),
         };
         self.calls.remove(&id);

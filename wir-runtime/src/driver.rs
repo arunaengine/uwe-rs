@@ -1372,6 +1372,10 @@ impl WirDriver {
                     let empty = empty.collect();
                     (self.progress).end_with(at, Status::Succeeded, Map::new(), empty);
                 }
+                Ending::Finishing(why) => {
+                    self.progress.finishing = true;
+                    (self.progress).end(at, Status::Failed, Map::new(), failed(why));
+                }
                 Ending::Failed(why) => {
                     self.progress
                         .end(at, Status::Failed, Map::new(), failed(why))

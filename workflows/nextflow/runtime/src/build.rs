@@ -1392,11 +1392,14 @@ impl Builder<'_> {
                         .operator_directory()?
                         .resolve(&format!("collect-file/{}", output.0)),
                 };
-                let chosen = option(&options, "storeDir").is_some() || explicit_name.is_some();
-                // A name with a directory also chooses where the file goes.
+                let has_store = option(&options, "storeDir").is_some();
+                let chosen = has_store || explicit_name.is_some();
+                // A name with a directory chooses the folder only when `storeDir` is unset.
                 if let Some(text) = explicit_name {
                     let path = PathValue::parse(&text, &launch);
-                    if let Some(parent) = path.parent() {
+                    if !has_store
+                        && let Some(parent) = path.parent()
+                    {
                         directory = parent;
                     }
                     name = Some(path.name().to_owned());

@@ -846,6 +846,26 @@ fn preserves_collection_sorting() {
     );
 }
 
+/// When `collectFile` sets both `name: 'a/b/x'` and `storeDir: 'kept'`, `storeDir` wins over
+/// the parent of `name`, writing `kept/x`, as in Nextflow's `CollectFileOp.groovy`.
+#[test]
+fn collect_prefers_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let kept = root.join("kept");
+    let nested = root.join("a/b/x");
+    let script = format!(
+        "channel.of('hello').collectFile(name: '{}', storeDir: '{}').view()",
+        nested.display(),
+        kept.display()
+    );
+    let shown = run(&script).unwrap();
+    let expected = kept.join("x");
+    assert_eq!(shown.trim(), expected.to_string_lossy());
+    assert_eq!(std::fs::read_to_string(&expected).unwrap(), "hello");
+    assert!(!nested.exists(), "must not write under name's parent");
+}
+
 #[test]
 fn matches_hash_sorting() {
     for sort in ["hash", "deep"] {

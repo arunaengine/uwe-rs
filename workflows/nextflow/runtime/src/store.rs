@@ -47,7 +47,10 @@ pub(crate) fn files(
     {
         return Ok(None);
     }
-    let mut stored = TaskOutcome::default();
+    let mut stored = TaskOutcome {
+        cached: true,
+        ..TaskOutcome::default()
+    };
     for part in outputs.iter().flat_map(|output| &output.parts) {
         match part {
             RenderedPart::Value(_) => {}

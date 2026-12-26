@@ -457,3 +457,30 @@ fn follows_output_options() {
     assert_eq!(ended(root.path(), &body, &made, false), "x[1].txt\n");
     assert!(other.join("x[1].txt").exists() && !other.join("x1.txt").exists());
 }
+
+/// A result reused from `storeDir` counts as cached, so `publishDir` does not overwrite an
+/// existing published file unless `overwrite: true` is set.
+#[test]
+fn keeps_published_stored() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    let published = root.path().join("published");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("out.txt"), "stored").unwrap();
+    for (option, expected) in [("", false), (", overwrite: true", true)] {
+        let source = format!(
+            "process P {{\n storeDir '{}'\n publishDir '{}' {option}\n output:\n path 'out.txt'\n script:\n 'exit 9'\n}}\nworkflow {{ P() }}",
+            store.display(),
+            published.display()
+        );
+        let parsed = parse_script(&source);
+        let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+        let mut output = Output::default();
+        let (mut run, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+        assert!(requests.is_empty());
+        let deliveries = run.take_deliveries();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].overwrite, expected, "option: {option:?}");
+        run.finish(&mut output).unwrap();
+    }
+}

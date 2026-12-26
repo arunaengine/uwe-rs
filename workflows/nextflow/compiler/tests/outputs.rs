@@ -71,12 +71,23 @@ fn deliveries(folder: &Path, script: &str, simulated: bool, inputs: &str) -> Vec
 
 /// The driver of a run of the compiled pipeline `script`.
 fn driver(folder: &Path, script: &str, simulated: bool, inputs: &str) -> wir_runtime::WirDriver {
+    driver_mode(folder, script, simulated, inputs, false)
+}
+
+fn driver_mode(
+    folder: &Path,
+    script: &str,
+    simulated: bool,
+    inputs: &str,
+    keep_going: bool,
+) -> wir_runtime::WirDriver {
     std::fs::write(folder.join("inputs.json"), inputs).unwrap();
     std::fs::write(folder.join("main.nf"), script).unwrap();
     let launch = |target: &Path| Launch {
         target: target.to_owned(),
         scratch: folder.join("scratch"),
         simulated,
+        keep_going,
         ..Launch::default()
     };
     let compiled = nextflow_compiler::compile(&launch(folder), settings(folder), folder).unwrap();
@@ -337,4 +348,51 @@ fn keeps_collected_folders() {
     let directory = tempfile::tempdir().unwrap();
     let found = delivered(directory.path(), script, false);
     assert_eq!(found, ["/collect-file/kept/all.txt"]);
+}
+
+/// With `-keep-going` and `errorStrategy 'finish'`, an independent branch still starts its
+/// downstream process after another process fails, matching the native runtime.
+#[test]
+fn keeps_going_finish() {
+    let script = "process FAIL {\n    errorStrategy 'finish'\n    output:\n    val 1\n    script:\n    'exit 1'\n}\n\nprocess SLOW {\n    output:\n    path 'slow.txt'\n    script:\n    'echo slow > slow.txt'\n}\n\nprocess LATER {\n    input:\n    path f\n    output:\n    path 'later.txt'\n    script:\n    \"cp ${f} later.txt\"\n}\n\nworkflow {\n    FAIL()\n    LATER(SLOW())\n}\n";
+    let directory = tempfile::tempdir().unwrap();
+    let mut driver = driver_mode(directory.path(), script, false, "{}", true);
+    let tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let fail = tasks.iter().find(|t| t.step.ends_with("FAIL")).unwrap().id;
+    let slow = tasks.iter().find(|t| t.step.ends_with("SLOW")).unwrap().id;
+    let failed = Outcome {
+        id: fail,
+        attempt: 1,
+        exit_code: 1,
+        ..Outcome::default()
+    };
+    assert!(driver.complete(failed).unwrap().is_empty());
+    assert!(!driver.draining(), "keep_going overrides finish drain");
+    let ended = Outcome {
+        id: slow,
+        attempt: 1,
+        files: vec![OutputFile {
+            path: "slow.txt".into(),
+            location: "/work/slow.txt".into(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    let next = driver.complete(ended).unwrap();
+    assert_eq!(next.len(), 1, "LATER must start after SLOW");
+    assert!(next[0].step.ends_with("LATER"), "{}", next[0].step);
+    let later = Outcome {
+        id: next[0].id,
+        attempt: 1,
+        files: vec![OutputFile {
+            path: "later.txt".into(),
+            location: "/work/later.txt".into(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    assert!(driver.complete(later).unwrap().is_empty());
+    let error = driver.finish().unwrap_err();
+    assert!(error.message.contains("exit status (1)"), "{error}");
 }

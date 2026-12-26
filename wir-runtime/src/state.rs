@@ -450,14 +450,9 @@ impl Progress {
         }
     }
 
-    /// Whether an unhandled failure will fail the run once running ops end.
-    pub fn failing(&self) -> bool {
-        !self.failures.is_empty() || self.inner.iter().any(|(call, _)| self.fatal_call(*call))
-    }
-
     /// Moves fatal inner failures into `failures` when finishing before a call could close.
     pub fn promote_inner(&mut self) {
-        if !self.failures.is_empty() {
+        if !self.finishing || !self.failures.is_empty() {
             return;
         }
         let fatal: Vec<String> = self

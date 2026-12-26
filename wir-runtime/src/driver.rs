@@ -1983,8 +1983,7 @@ impl Driver for WirDriver {
     /// A failure that no dependency waits for stops new ops unless the run keeps going; a
     /// block that drains stops new tasks of the whole run, as it would alone.
     fn draining(&self) -> bool {
-        (self.progress.failing() && !self.launch.keep_going)
-            || self.progress.finishing
+        (!self.launch.keep_going && (!self.progress.failures.is_empty() || self.progress.finishing))
             || self.children.iter().any(|(_, child)| child.draining())
     }
 }

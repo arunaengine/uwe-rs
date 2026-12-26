@@ -531,3 +531,43 @@ fn keeps_existing_files() {
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+const CALLED_BRANCHES: &str = r#"  entrypoint: main
+  templates:
+  - name: main
+    steps:
+    - - name: run
+        template: sub
+  - name: sub
+    dag:
+      failFast: false
+      tasks:
+      - {name: check, template: say}
+      - {name: prepare, template: say}
+      - {name: publish, template: say, depends: prepare.Succeeded}
+  - name: say
+    container: {image: alpine:3.20, command: [echo, hi]}
+"#;
+
+#[test]
+fn finishes_called_branches() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let file = workflow(root, CALLED_BRANCHES);
+    let failing = |folder| Writer {
+        fails: "check",
+        ..Writer::new(folder)
+    };
+    let (one, other) = both(root, &file, &[], failing);
+    assert!(one.0.is_err(), "{one:?}");
+    assert_eq!(
+        one.1,
+        [
+            "runs[0].run.check",
+            "runs[0].run.prepare",
+            "runs[0].run.publish"
+        ]
+    );
+    assert!(other.0.is_err(), "{other:?}");
+    assert_eq!(other.1, one.1);
+}

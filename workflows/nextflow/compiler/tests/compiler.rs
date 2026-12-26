@@ -387,8 +387,7 @@ fn pads_join_remainders() {
     let document = full(script);
     let main = graph(&document, "main");
     let join = op(main, "join.2");
-    let shape = json!({"tuple": ["dynamic", "dynamic"]});
-    assert_eq!(join["inputs"][0]["type"], shape, "the key and one list");
+    assert_eq!(join["kind"]["join"]["remainder"], true);
     assert!(join["kind"]["join"]["body"]["code"].is_string());
     let split = &op(main, "join.2/left")["kind"]["transform"]["body"]["code"];
     assert!(split.as_str().unwrap().contains("[0].collect"), "{split}");

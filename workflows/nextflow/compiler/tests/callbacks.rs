@@ -235,6 +235,39 @@ fn fails_ignored_runs() {
     }
 }
 
+/// An outer join gives the tuples of the native run: a side with values of only its key adds no
+/// null for a missing partner.
+#[test]
+fn joins_match_native() {
+    for (left, right, expected) in [
+        (
+            "['c', 0], ['a', 1], ['d']",
+            "['b', 9], ['a', 2], ['e', 5, 6]",
+            "[a, 1, 2] [b, 9] [c, 0, null] [d, null] [e, 5, 6]",
+        ),
+        ("['a'], ['b']", "['b', 1]", "[a, null] [b, 1]"),
+        (
+            "['a', 1], ['b', 2]",
+            "['a', 3], ['c', 4]",
+            "[a, 1, 3] [b, 2, null] [c, null, 4]",
+        ),
+        ("'a', 'b'", "'b', 'c'", "a b c"),
+        ("['a', 1, 2]", "['b', 3]", "[a, 1, 2, null] [b, null, 3]"),
+    ] {
+        let script = format!(
+            "workflow {{\n    channel.of({left})\n        \
+             .join(channel.of({right}), remainder: true).view()\n}}\n"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path();
+        std::fs::write(folder.join("main.nf"), script).unwrap();
+        let text = printed(folder, "{}", "joins");
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines.join(" "), expected, "{left} and {right}");
+    }
+}
+
 #[test]
 fn failed_calls_capture() {
     let directory = tempfile::tempdir().unwrap();

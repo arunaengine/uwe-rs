@@ -559,38 +559,43 @@ fn pair(path: &str, kind: &str, payload: Json) -> Piece {
     }
 }
 
-/// A `join` with `remainder` that pads as Nextflow does: each side becomes its key fields and
-/// one list of its other fields, and the body rebuilds the native tuple from those lists.
+/// A `join` with `remainder` that pads as Nextflow does. Each side becomes its key fields and one
+/// pair of its number and its other fields, with a second field when it has only the key: the
+/// widest item sets the nulls for a missing partner, so two of them mean that no null comes.
 fn padded(path: &str, by: &[usize], mut payload: Json) -> Piece {
     let mut sorted = by.to_vec();
     sorted.sort_unstable();
     let count = sorted.len();
     let keys = format!("{sorted:?}");
-    let split = format!(
-        "{{ it -> def items = it instanceof List ? it : [it]; \
-         {keys}.collect {{ i -> items[i] }} + [(0..<items.size()).findAll {{ i -> !(i in {keys}) }}\
-         .collect {{ i -> items[i] }}] }}"
-    );
+    let split = |side: usize| {
+        format!(
+            "{{ it -> def items = it instanceof List ? it : [it]; \
+             def rest = (0..<items.size()).findAll {{ i -> !(i in {keys}) }}\
+             .collect {{ i -> items[i] }}; \
+             {keys}.collect {{ i -> items[i] }} + (rest ? [[{side}, rest]] : [[{side}, rest], []]) }}"
+        )
+    };
     let body = format!(
-        "{{ item -> def keys = item.take({count}); def l = item[{count}]; \
-         def r = item[{}]; if (l != null && r != null) {{ def all = keys + l + r; \
+        "{{ item -> def keys = item.take({count}); def rest = item.drop({count}); \
+         def sides = rest.findAll {{ it }}; def values = sides.collectMany {{ it[1] }}; \
+         if (sides.size() == 2) {{ def all = keys + values; \
          return all.size() == 1 ? all[0] : all }}; \
-         if ((l != null ? l : r).isEmpty()) return keys[0]; \
-         keys + (l == null ? [null] : l) + (r == null ? [null] : r) }}",
-        count + 1
+         def nulls = rest.count {{ it == null }}; \
+         if (nulls == 2 || (nulls == 0 && values.isEmpty())) \
+         return values.isEmpty() ? keys[0] : keys + values; \
+         sides[0][0] == 0 ? keys + values + [null] : keys + [null] + values }}"
     );
     payload["by"] = json!((0..count).collect::<Vec<_>>());
     payload["body"] = written(body);
-    let shape = json!({"tuple": vec![json!("dynamic"); count + 1]});
     let mut ops = Vec::new();
     let mut edges = Vec::new();
     let mut inputs = Vec::new();
-    for side in ["left", "right"] {
+    for (number, side) in ["left", "right"].into_iter().enumerate() {
         let at = format!("{path}/{side}");
         let mut op = unary(
             &at,
             "transform",
-            json!({"body": written(split.clone())}),
+            json!({"body": written(split(number))}),
             true,
             true,
         );
@@ -598,11 +603,7 @@ fn padded(path: &str, by: &[usize], mut payload: Json) -> Piece {
         inputs.push(end(&at, "source", true));
         edges.push(edge(&at, "out", path, side));
     }
-    let mut join = pair(path, "join", payload).ops.remove(0);
-    for index in 0..2 {
-        join["inputs"][index]["type"] = shape.clone();
-    }
-    ops.insert(0, join);
+    ops.insert(0, pair(path, "join", payload).ops.remove(0));
     Piece {
         ops,
         edges,

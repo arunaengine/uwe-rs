@@ -545,6 +545,63 @@ fn publishes_equal_names() {
     assert_eq!(index, format!("\"{one}\",\"{two}\"\n"));
 }
 
+/// Two published files with the same path in different storages (`s3://data/run/x` and
+/// `/data/run/x`) keep their own targets and index entries.
+#[test]
+fn separates_storage_paths() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    output:\n    path 'x'\n    script:\n    'touch x'\n}}\n"
+        )
+    };
+    let script = format!(
+        "{}{}workflow {{\n    main:\n    pairs = ONE().combine(TWO())\n    publish:\n    pairs = pairs\n}}\n\
+         output {{\n    pairs {{\n        path {{ one, two ->\n            one >> 'remote.txt'\n            \
+         two >> 'local.txt'\n        }}\n        index {{\n            path 'pairs.csv'\n        }}\n    }}\n}}\n",
+        process("ONE"),
+        process("TWO")
+    );
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    let results = directory.path().join("results");
+    let mut driver = nextflow_runtime::driver(&Launch {
+        target: directory.path().join("main.nf"),
+        output_dir: Some(results.clone()),
+        ..Launch::default()
+    })
+    .unwrap();
+    let mut places = std::collections::BTreeMap::new();
+    for task in driver.start().unwrap() {
+        let location = match task.step.as_str() {
+            "ONE" => "s3://data/run/x",
+            _ => "/data/run/x",
+        };
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files: vec![workflow_graph::OutputFile {
+                path: "x".into(),
+                location: location.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        driver.complete(outcome).unwrap();
+        for delivery in driver.deliveries() {
+            places.insert(delivery.location, delivery.target);
+        }
+    }
+    driver.finish().unwrap();
+    let place = |name: &str| results.join(name).to_string_lossy().into_owned();
+    let (remote, local) = (place("remote.txt"), place("local.txt"));
+    let expected = [
+        ("s3://data/run/x".to_owned(), remote.clone()),
+        ("/data/run/x".to_owned(), local.clone()),
+    ];
+    assert_eq!(places, expected.into());
+    let index = std::fs::read_to_string(results.join("pairs.csv")).unwrap();
+    assert_eq!(index, format!("\"{remote}\",\"{local}\"\n"));
+}
+
 #[test]
 fn excludes_work_directory() {
     let directory = tempfile::tempdir().expect("a temporary directory");

@@ -104,19 +104,20 @@ impl Publish {
         let mut deliveries = Vec::new();
         let mut places = HashMap::new();
         for file in files {
-            let Some(name) = context.task_file(&file.path) else {
+            let address = file.uri();
+            let Some(name) = context.task_file(&address) else {
                 continue;
             };
             let place = match &target {
                 Target::Folder(folder) => folder.join(&name),
-                Target::Files(targets) => match targets.get(&file.path) {
+                Target::Files(targets) => match targets.get(&address) {
                     Some(place) => place.clone(),
                     None => continue,
                 },
             };
-            places.insert(file.path.clone(), place.clone());
+            places.insert(address.clone(), place.clone());
             deliveries.push(Delivery {
-                location: file.uri(),
+                location: address,
                 target: place.to_string_lossy().into_owned(),
                 mode: self.mode,
                 overwrite: self.overwrite,
@@ -158,14 +159,15 @@ impl Publish {
                 }
             };
             for source in sources {
-                let Some(name) = context.task_file(&source.path) else {
+                let address = source.uri();
+                let Some(name) = context.task_file(&address) else {
                     continue;
                 };
                 let place = match target.ends_with('/') {
                     true => format!("{target}{name}"),
                     false => target.clone(),
                 };
-                places.insert(source.path.clone(), self.directory.join(place));
+                places.insert(address, self.directory.join(place));
             }
         }
         Ok(places)
@@ -233,7 +235,7 @@ fn collect(value: &Value, files: &mut Vec<PathValue>) {
 /// A value with its published files at their new places.
 fn normalized(value: &Value, places: &HashMap<String, PathBuf>) -> Value {
     match value {
-        Value::Path(path) => match places.get(&path.path) {
+        Value::Path(path) => match places.get(&path.uri()) {
             Some(place) => Value::Path(Rc::new(PathValue::parse(&place.to_string_lossy(), "/"))),
             None => value.clone(),
         },

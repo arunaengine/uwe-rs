@@ -235,7 +235,7 @@ impl<'h> Context<'_, '_, 'h> {
         files: &[(String, nextflow_evaluator::value::PathValue)],
     ) {
         for (name, location) in files {
-            self.task_files.insert(location.path.clone(), name.clone());
+            self.task_files.insert(location.uri(), name.clone());
         }
     }
 

@@ -550,9 +550,7 @@ fn publishes_equal_names() {
 #[test]
 fn separates_storage_paths() {
     let process = |name: &str| {
-        format!(
-            "process {name} {{\n    output:\n    path 'x'\n    script:\n    'touch x'\n}}\n"
-        )
+        format!("process {name} {{\n    output:\n    path 'x'\n    script:\n    'touch x'\n}}\n")
     };
     let script = format!(
         "{}{}workflow {{\n    main:\n    pairs = ONE().combine(TWO())\n    publish:\n    pairs = pairs\n}}\n\

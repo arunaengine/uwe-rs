@@ -403,8 +403,14 @@ mod tests {
         let one = request(&first, Some("image@sha256:ab".into()), Vec::new(), None);
         let two = request(&second, Some("image@sha256:ab".into()), Vec::new(), None);
         assert_eq!(one.spec.namespace, format!("inputs-{}", "1".repeat(64)));
-        assert_ne!(one.spec.canonical().unwrap(), base.spec.canonical().unwrap());
-        assert_ne!(one.spec.cache_key().unwrap(), base.spec.cache_key().unwrap());
+        assert_ne!(
+            one.spec.canonical().unwrap(),
+            base.spec.canonical().unwrap()
+        );
+        assert_ne!(
+            one.spec.cache_key().unwrap(),
+            base.spec.cache_key().unwrap()
+        );
         assert_ne!(one.spec.cache_key().unwrap(), two.spec.cache_key().unwrap());
     }
 }

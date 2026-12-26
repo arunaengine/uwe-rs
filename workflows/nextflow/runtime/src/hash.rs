@@ -204,8 +204,7 @@ fn encode_number(number: &Number, hasher: &mut Sha256) {
             let text = serde_json::Number::from_f64(number.to_f64())
                 .map(|n| n.to_string())
                 .filter(|text| {
-                    Number::parse_decimal(text)
-                        .is_ok_and(|parsed| number.compare(&parsed).is_eq())
+                    Number::parse_decimal(text).is_ok_and(|parsed| number.compare(&parsed).is_eq())
                 })
                 .unwrap_or_else(|| number.to_string());
             hasher.update(b"dec\0");

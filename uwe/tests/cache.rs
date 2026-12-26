@@ -120,8 +120,18 @@ fn store_entries(store: &Path) -> usize {
     let base = store.join("ac/v1");
     let namespaces = std::fs::read_dir(base).map_or(Vec::new(), |entries| entries.collect());
     (namespaces.iter().flatten())
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("network-denied"))
-        .flat_map(|dir| std::fs::read_dir(dir.path()).into_iter().flatten().flatten())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("network-denied")
+        })
+        .flat_map(|dir| {
+            std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
         .count()
 }
@@ -772,7 +782,12 @@ fn keys(cache: &Path) -> std::collections::BTreeSet<String> {
     let base = cache.join("uwe/store/ac/v1");
     let namespaces = std::fs::read_dir(base).map_or(Vec::new(), |entries| entries.collect());
     (namespaces.iter().flatten())
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("network-denied"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("network-denied")
+        })
         .flat_map(|dir| {
             let ns = dir.file_name().to_string_lossy().into_owned();
             std::fs::read_dir(dir.path())

@@ -760,9 +760,18 @@ fn resumes_value_modes() {
         let sub = each_root.join(kind);
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("main.nf"), script).unwrap();
-        assert!(!last_task(&sub, &["main.nf", "-resume", "--choice", "x"]).1, "{kind} first");
-        assert!(last_task(&sub, &["main.nf", "-resume", "--choice", "x"]).1, "{kind} same");
-        assert!(!last_task(&sub, &["main.nf", "-resume", "--choice", "y"]).1, "{kind} changed");
+        assert!(
+            !last_task(&sub, &["main.nf", "-resume", "--choice", "x"]).1,
+            "{kind} first"
+        );
+        assert!(
+            last_task(&sub, &["main.nf", "-resume", "--choice", "x"]).1,
+            "{kind} same"
+        );
+        assert!(
+            !last_task(&sub, &["main.nf", "-resume", "--choice", "y"]).1,
+            "{kind} changed"
+        );
     }
 }
 
@@ -836,17 +845,16 @@ fn keeps_other_keys() {
         let tasks = database.tasks(&run).unwrap();
         let detail = database.task(&run, tasks[0].id).unwrap().unwrap();
         let mut task = detail.description;
-        assert!(task.input_digest.is_none(), "{lang}: {:?}", task.input_digest);
+        assert!(
+            task.input_digest.is_none(),
+            "{lang}: {:?}",
+            task.input_digest
+        );
         for input in &mut task.inputs {
             input.source.clear();
         }
         let fp = run_database::fingerprint(&task, &[]);
-        let req = task_runner::request(
-            &task,
-            Some("image@sha256:ab".into()),
-            Vec::new(),
-            None,
-        );
+        let req = task_runner::request(&task, Some("image@sha256:ab".into()), Vec::new(), None);
         let key = req.spec.cache_key().unwrap().to_string();
         let pair = format!("{fp}|{key}");
         if pair != expected {

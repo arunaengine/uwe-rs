@@ -347,7 +347,11 @@ fn keeps_earlier_reports() {
 #[test]
 fn keeps_overwrite_setting() {
     for kind in ["trace", "timeline", "report", "dag"] {
-        for (setting, expected) in [("", false), ("overwrite = false", false), ("overwrite = true", true)] {
+        for (setting, expected) in [
+            ("", false),
+            ("overwrite = false", false),
+            ("overwrite = true", true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let folder = directory.path();
             std::fs::write(folder.join("main.nf"), PIPELINE).unwrap();
@@ -370,7 +374,11 @@ fn keeps_overwrite_setting() {
             let execution = Engine::new(&mut executor)
                 .observer(&mut deliveries)
                 .run("main.nf", &mut driver);
-            assert!(execution.error.is_none(), "{kind}, {setting}: {:?}", execution.error);
+            assert!(
+                execution.error.is_none(),
+                "{kind}, {setting}: {:?}",
+                execution.error
+            );
             assert_eq!(deliveries.0.len(), 1, "{kind}, {setting}");
             assert_eq!(deliveries.0[0].overwrite, expected, "{kind}, {setting}");
         }

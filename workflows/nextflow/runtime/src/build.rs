@@ -1397,9 +1397,7 @@ impl Builder<'_> {
                 // A name with a directory chooses the folder only when `storeDir` is unset.
                 if let Some(text) = explicit_name {
                     let path = PathValue::parse(&text, &launch);
-                    if !has_store
-                        && let Some(parent) = path.parent()
-                    {
+                    if !has_store && let Some(parent) = path.parent() {
                         directory = parent;
                     }
                     name = Some(path.name().to_owned());

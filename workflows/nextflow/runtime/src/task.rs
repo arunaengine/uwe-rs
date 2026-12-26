@@ -264,11 +264,10 @@ pub fn resources(request: &TaskRequest) -> Result<Resources, String> {
         let number = match value {
             Value::Null => return Ok(None),
             Value::Number(number) => {
-                let amount = nonnegative(
-                    checked_i64(number).ok_or_else(|| {
+                let amount =
+                    nonnegative(checked_i64(number).ok_or_else(|| {
                         invalid("value is outside the signed 64-bit range".into())
-                    })?,
-                )?;
+                    })?)?;
                 if name == "time" {
                     amount / 1_000
                 } else {

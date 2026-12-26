@@ -352,6 +352,51 @@ rule split:
     assert!(reader.contains("while [ ! -f"), "{script}");
 }
 
+/// A grouped job reading `before_update("d")` does not wait for the grouped job that updates `d`.
+#[test]
+fn skips_before_wait() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir(folder.path().join("d")).unwrap();
+    std::fs::write(folder.path().join("d/old"), "old").unwrap();
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        r#"
+rule all:
+    input: 'd', 'stamp'
+rule read_old:
+    input: before_update('d')
+    output: 'stamp'
+    group: 'work'
+    shell: 'ls {input} > {output}'
+rule write_new:
+    input: 'stamp'
+    output: update(directory('d'))
+    group: 'work'
+    shell: 'cp {input} {output}/new'
+"#,
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let script = tasks[0].script.as_deref().unwrap();
+    let reader = script
+        .lines()
+        .find(|line| line.contains("ls d"))
+        .expect("reader line");
+    let writer = script
+        .lines()
+        .find(|line| line.contains("cp stamp"))
+        .expect("writer line");
+    assert!(!reader.contains("while [ ! -f"), "{script}");
+    assert!(writer.contains("while [ ! -f"), "{script}");
+}
+
 /// A group job runs as one task, whose jobs uwe does not measure several times.
 #[test]
 fn refuses_repeated_benchmarks() {

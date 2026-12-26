@@ -2742,11 +2742,19 @@ impl Session {
             false => vec![0; jobs.len()],
         };
         let usage = crate::scheduling::combined(&usages, &layers);
+        let prior: Vec<Vec<String>> = (jobs.iter())
+            .map(|job| {
+                (planner.jobs[*job].input.values.iter())
+                    .filter(|value| value.tag("before_update").is_some())
+                    .filter_map(|value| value.as_str().map(|s| s.trim_end_matches('/').to_owned()))
+                    .collect()
+            })
+            .collect();
         if !self.admit(jobs[0], retry.is_some(), &usage) {
             return Ok(None);
         }
         let combine = |members: &mut Vec<Task>| {
-            crate::groups::combine(members, id, &pipes, &services).map_err(DriverError::new)
+            crate::groups::combine(members, id, &pipes, &services, &prior).map_err(DriverError::new)
         };
         let Some(mut task) = self.share(jobs, members, combine)? else {
             return Ok(None);

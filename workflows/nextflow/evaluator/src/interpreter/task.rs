@@ -250,14 +250,9 @@ impl Interpreter<'_> {
                 };
                 let stage_as = option("stageAs").or_else(|| option("name"));
                 // One file is a path, not a list, unless the arity allows more.
-                let single = option("arity").is_none_or(|arity| {
-                    let arity = arity.to_string();
-                    let most = arity
-                        .rsplit("..")
-                        .next()
-                        .unwrap_or(&arity)
-                        .trim()
-                        .to_owned();
+                let arity = option("arity").map(|arity| arity.to_string());
+                let single = arity.as_ref().is_none_or(|arity| {
+                    let most = arity.rsplit("..").next().unwrap_or(arity).trim().to_owned();
                     most == "1"
                 });
                 let name = match (pattern, stage_as) {
@@ -273,7 +268,21 @@ impl Interpreter<'_> {
                     (true, _) => value.clone(),
                     (false, _) => self.file_values(task, value)?,
                 };
+                let before = task.staged.len();
                 let mut staged = stage(task, &value, name.as_deref(), single, span)?;
+                let count = task.staged.len() - before;
+                // The arity of a typed input only says whether it takes one file or a list.
+                if let Some(arity) = arity.filter(|arity| !listed && !fits_arity(arity, count)) {
+                    let message = format!(
+                        "Incorrect number of input files for process `{}` -- expected {arity}, \
+                         found {count}",
+                        task.process
+                    );
+                    return Err(thrown(
+                        Exception::new("IllegalArityException", message),
+                        span,
+                    ));
+                }
                 if let (true, Value::List(list)) = (listed, &staged) {
                     let items = list.borrow().items.clone();
                     staged = Value::list(items);
@@ -734,6 +743,13 @@ impl Interpreter<'_> {
         }
         Ok(outputs)
     }
+}
+
+/// Whether a number of files fits an arity like `2` or `1..*`.
+fn fits_arity(arity: &str, count: usize) -> bool {
+    let (least, most) = arity.split_once("..").unwrap_or((arity, arity));
+    let bound = |text: &str| text.trim().parse::<usize>().ok();
+    bound(least).is_none_or(|least| count >= least) && bound(most).is_none_or(|most| count <= most)
 }
 
 /// The staged form of an input value: a path, or a `BlankSeparatedList` of paths, which is

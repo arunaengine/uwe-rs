@@ -797,6 +797,37 @@ fn shapes_path_arity() {
 }
 
 #[test]
+fn enforces_input_arity() {
+    let taken = |arity: &str, files: &str| {
+        let source = format!(
+            "process P {{\n    input:\n    path reads, arity: '{arity}'\n    script:\n    'true'\n}}\nworkflow {{\n    P({files})\n}}"
+        );
+        run(&source, &Options::default()).map(|(requests, _)| requests.len())
+    };
+    let two = "[file('/d/a.txt'), file('/d/b.txt')]";
+    for (arity, files, found) in [
+        ("2", "file('/d/a.txt')", 1),
+        ("1", two, 2),
+        ("1..*", "[]", 0),
+        ("3..4", two, 2),
+    ] {
+        let error = taken(arity, files).unwrap_err();
+        let expected = format!(
+            "Incorrect number of input files for process `P` -- expected {arity}, found {found}"
+        );
+        assert!(error.contains(&expected), "{error}");
+    }
+    for (arity, files) in [
+        ("2", two),
+        ("1", "file('/d/a.txt')"),
+        ("0..*", "[]"),
+        ("1..2", two),
+    ] {
+        assert_eq!(taken(arity, files), Ok(1), "{arity}");
+    }
+}
+
+#[test]
 fn enforces_output_arity() {
     let collect = |arity: &str, count: usize| -> Result<String, String> {
         let source = format!(

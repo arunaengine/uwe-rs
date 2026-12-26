@@ -28,6 +28,8 @@ pub struct Options {
     /// The files that tasks made, by location, with their names in the work folder of their
     /// task, which workflow outputs publish by.
     pub(crate) names: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// The folders of the process adapters, which go with them at the end of the run.
+    folders: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     /// The folder that the code of the run starts in, else the working folder.
     pub(crate) launch: Option<PathBuf>,
 }
@@ -37,6 +39,7 @@ impl Options {
         Options {
             settings: Arc::new(settings),
             names: Arc::default(),
+            folders: Arc::default(),
             launch: None,
         }
     }
@@ -60,6 +63,12 @@ impl Options {
     pub(crate) fn task_file(&self, location: &str) -> Option<String> {
         let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
         names.get(location).cloned()
+    }
+
+    /// Whether a file is in a folder that goes at the end of the run, so that no link leads to it.
+    pub(crate) fn temporary(&self, location: &str) -> bool {
+        let folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        (folders.iter()).any(|folder| Path::new(location).starts_with(folder))
     }
 }
 
@@ -141,6 +150,11 @@ fn open(opening: &Opening, options: &Options) -> Result<Box<dyn TaskAdapter>, Dr
     if let Some(files) = opening.files.clone() {
         adapter.use_files(files);
     }
+    (options
+        .folders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner))
+    .push(adapter.folder());
     // The observers of the run hear of the processes of the pipeline, as in a native run.
     let folder = (opening.source.parent()).map_or_else(PathBuf::new, Path::to_owned);
     let processes = (opening.observers.iter()).flat_map(|observers| &observers.processes);

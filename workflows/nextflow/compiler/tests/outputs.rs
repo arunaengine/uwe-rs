@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use nextflow_runtime::driver::Settings;
-use workflow_graph::{Engine, Event, Launch, Observer, Simulator};
+use workflow_graph::{Delivery, DeliveryMode, Engine, Event, Launch, Observer, Simulator};
 
 /// A host in the folder of the test that prints nothing.
 struct Quiet(String);
@@ -26,14 +26,14 @@ fn settings(folder: &Path) -> Settings {
     }
 }
 
-/// The targets of the deliveries of a run.
+/// The deliveries of a run.
 #[derive(Default)]
-struct Targets(Vec<String>);
+struct Deliveries(Vec<Delivery>);
 
-impl Observer for Targets {
+impl Observer for Deliveries {
     fn event(&mut self, event: Event<'_>) {
         if let Event::Delivered { delivery } = event {
-            self.0.push(delivery.target.clone());
+            self.0.push(delivery.clone());
         }
     }
 }
@@ -46,6 +46,29 @@ fn delivered(folder: &Path, script: &str, simulated: bool) -> Vec<String> {
 
 /// The delivery targets of [`delivered`] for a run with these inputs.
 fn delivered_with(folder: &Path, script: &str, simulated: bool, inputs: &str) -> Vec<String> {
+    let deliveries = deliveries(folder, script, simulated, inputs);
+    let mut found: Vec<String> = (deliveries.iter())
+        .filter_map(|delivery| {
+            let target = delivery.target.strip_prefix(&*folder.to_string_lossy())?;
+            Some(target.to_owned())
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The deliveries of such a run, once it ended and its driver is gone.
+fn deliveries(folder: &Path, script: &str, simulated: bool, inputs: &str) -> Vec<Delivery> {
+    let mut driver = driver(folder, script, simulated, inputs);
+    let mut simulator = Simulator::new(folder.join("simulator"));
+    let mut deliveries = Deliveries::default();
+    let engine = Engine::new(&mut simulator).observer(&mut deliveries);
+    engine.run("outputs", &mut driver).into_result().unwrap();
+    deliveries.0
+}
+
+/// The driver of a run of the compiled pipeline `script`.
+fn driver(folder: &Path, script: &str, simulated: bool, inputs: &str) -> wir_runtime::WirDriver {
     std::fs::write(folder.join("inputs.json"), inputs).unwrap();
     std::fs::write(folder.join("main.nf"), script).unwrap();
     let launch = |target: &Path| Launch {
@@ -76,16 +99,7 @@ fn delivered_with(folder: &Path, script: &str, simulated: bool, inputs: &str) ->
         inputs: Some(folder.join("inputs.json")),
         ..launch(&document)
     };
-    let mut driver = wir_runtime::WirDriver::new(&run, wir).unwrap();
-    let mut simulator = Simulator::new(folder.join("simulator"));
-    let mut targets = Targets::default();
-    let engine = Engine::new(&mut simulator).observer(&mut targets);
-    engine.run("outputs", &mut driver).into_result().unwrap();
-    let mut found: Vec<String> = (targets.0.iter())
-        .filter_map(|target| Some(target.strip_prefix(&*folder.to_string_lossy())?.to_owned()))
-        .collect();
-    found.sort();
-    found
+    wir_runtime::WirDriver::new(&run, wir).unwrap()
 }
 
 #[test]
@@ -152,4 +166,28 @@ fn records_simulated_writes() {
     );
     let written = directory.path().join("info").join("params.json");
     assert!(!written.exists(), "and copies nothing");
+}
+
+/// The files of an `exec:` section go with the driver, so they are published as copies.
+#[test]
+fn copies_run_files() {
+    let script = "process P {\n    publishDir 'results'\n    output:\n    path 'made.txt'\n    exec:\n    \
+                  task.workDir.resolve('made.txt').text = 'made'\n}\n\n\
+                  workflow {\n    main:\n    P()\n    publish:\n    made = P.out\n}\n\n\
+                  output {\n    made {\n        path 'out'\n    }\n}\n";
+    let directory = tempfile::tempdir().unwrap();
+    let mut found = deliveries(directory.path(), script, false, "{}");
+    found.sort_by(|a, b| a.target.cmp(&b.target));
+    let targets: Vec<&str> = (found.iter())
+        .filter_map(|delivery| delivery.target.rsplit_once("/results/"))
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(targets, ["made.txt", "out/made.txt"]);
+    for delivery in &found {
+        assert!(!Path::new(&delivery.location).exists(), "{delivery:?}");
+        assert!(
+            matches!(delivery.mode, DeliveryMode::Copy),
+            "a link into a folder that is gone: {delivery:?}"
+        );
+    }
 }

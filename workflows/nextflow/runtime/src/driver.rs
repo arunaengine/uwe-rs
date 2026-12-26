@@ -703,8 +703,24 @@ impl Nextflow {
         Ok(())
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         run_folder(&self.launch.scratch, &self.settings.run_name)
+    }
+
+    /// Publishes files of the run's own folder as copies: the folder goes with the driver, and
+    /// a link into it with it.
+    pub(crate) fn copy_own(&self, deliveries: &mut [Delivery]) {
+        let folder = self.folder();
+        for delivery in deliveries {
+            if Path::new(&delivery.location).starts_with(&folder)
+                && matches!(
+                    delivery.mode,
+                    DeliveryMode::Link | DeliveryMode::RelativeLink
+                )
+            {
+                delivery.mode = DeliveryMode::Copy;
+            }
+        }
     }
 
     /// The error of a failed run, remembering the message of its first exception.
@@ -867,18 +883,7 @@ impl Driver for Nextflow {
             None => Vec::new(),
         };
         deliveries.append(&mut self.report_deliveries);
-        // The folder of the run goes with the driver, and a link into it with it.
-        let folder = self.folder();
-        for delivery in &mut deliveries {
-            if Path::new(&delivery.location).starts_with(&folder)
-                && matches!(
-                    delivery.mode,
-                    DeliveryMode::Link | DeliveryMode::RelativeLink
-                )
-            {
-                delivery.mode = DeliveryMode::Copy;
-            }
-        }
+        self.copy_own(&mut deliveries);
         deliveries
     }
 

@@ -541,6 +541,12 @@ fn publish(
         };
         let place = place.to_string_lossy().into_owned();
         places.insert(location.clone(), place.clone());
+        let mode = match mode {
+            DeliveryMode::Link | DeliveryMode::RelativeLink if options.temporary(&location) => {
+                DeliveryMode::Copy
+            }
+            mode => mode,
+        };
         deliveries.push(Delivery {
             location,
             target: place,

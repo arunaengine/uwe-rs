@@ -137,6 +137,11 @@ impl Adapter {
         Driver::use_files(&mut self.driver, files);
     }
 
+    /// The folder with the files that `exec:` sections make, which goes with the adapter.
+    pub fn folder(&self) -> std::path::PathBuf {
+        self.driver.folder()
+    }
+
     /// The `maxForks` and `fair` directives of a call, once its first task fixed them.
     pub fn limits(&self, call: &Call) -> (Option<usize>, bool) {
         let limits = self
@@ -362,7 +367,10 @@ impl Adapter {
             self.failed.get_or_insert((id, trace));
         }
         self.ignored = self.ignored.take().or(ignored);
-        if let Next::Done(completed) = next {
+        if let Next::Done(mut completed) = next {
+            if let Completed::Accepted { deliveries, .. } = &mut completed {
+                self.driver.copy_own(deliveries);
+            }
             return Ok(completed);
         }
         let (values, index, attempt) = (flight.values, flight.index, flight.attempt + 1);

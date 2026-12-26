@@ -353,3 +353,61 @@ fn reports_ambiguous_files() {
     let ordered = format!("ruleorder: one > two\n{snakefile}");
     assert_eq!(plan_error(&ordered, "used.txt", &["made.txt"]), None);
 }
+
+/// Snakemake 9.27 makes a missing log or benchmark that was asked for by its path, although the
+/// outputs of the rule are there, and a missing benchmark of a rule that was asked for by name.
+#[test]
+fn makes_missing_logs() {
+    let snakefile = "rule make:\n    output: 'made.txt'\n    log: 'make.log'\n    benchmark: 'make.tsv'\n    shell: 'unused'\n";
+    let all = ["made.txt", "make.log", "make.tsv"];
+    for (target, missing, runs) in [
+        ("make.log", "make.log", true),
+        ("make.tsv", "make.tsv", true),
+        ("make", "make.tsv", true),
+        ("make", "make.log", false),
+        ("made.txt", "make.log", false),
+        ("made.txt", "make.tsv", false),
+        ("make.log", "", false),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        for name in all.into_iter().filter(|name| *name != missing) {
+            std::fs::write(folder.path().join(name), name).unwrap();
+        }
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec![target.into()],
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+        assert_eq!(tasks.len(), usize::from(runs), "{target} without {missing}");
+    }
+}
+
+/// A run that `until` ends before a target names no result for it: a file of an earlier run there
+/// is none of this run.
+#[test]
+fn leaves_unplanned_results() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), WORKFLOW).unwrap();
+    std::fs::write(folder.path().join("b.x"), "old").unwrap();
+    for (until, expected) in [(vec!["a.x".to_owned()], 0), (Vec::new(), 1)] {
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec!["b.x".into()],
+            until: until.clone(),
+            scratch: folder.path().join("scratch"),
+            simulated: true,
+            ..Launch::default()
+        };
+        let (settings, run) = (Default::default(), Default::default());
+        let mut driver = snakemake_runtime::spawn_driver(&launch, settings, run).unwrap();
+        let mut executor = Simulator::new(folder.path().join("simulator"));
+        let result = Engine::new(&mut executor).run("until", &mut driver);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let exported = driver.exported().unwrap();
+        let named = exported["targets"].as_array().map_or(0, Vec::len);
+        assert_eq!(named, expected, "{until:?}: {exported}");
+    }
+}

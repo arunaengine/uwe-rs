@@ -3077,6 +3077,15 @@ impl Session {
         let mut groups = Vec::new();
         for target in &targets {
             if !planner.rules.iter().any(|rule| rule.name == *target) {
+                // A file behind `until` or `omit-from` is none that this run brought up to date.
+                let limited = !self.launch.until.is_empty() || !self.launch.omit_from.is_empty();
+                let mut planned = self
+                    .order
+                    .iter()
+                    .map(|job| planner.jobs[*job].output_files());
+                if limited && !planned.any(|files| files.contains(target)) {
+                    continue;
+                }
                 let mut made =
                     (self.order.iter()).flat_map(|job| &planner.jobs[*job].output.values);
                 let directory = made.any(|value| {

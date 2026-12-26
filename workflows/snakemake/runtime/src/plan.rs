@@ -141,6 +141,8 @@ pub struct Planner {
     pub allowed: Option<Vec<String>>,
     /// The `batch` of a profile: the rule, the batch and the number of batches.
     pub batch: Option<(String, usize, usize)>,
+    /// The rules and files that the last plan was asked for.
+    asked: Vec<String>,
 }
 
 impl Planner {
@@ -175,6 +177,7 @@ impl Planner {
             made_folders: Vec::new(),
             allowed: None,
             batch: None,
+            asked: Vec::new(),
         }
     }
 
@@ -238,6 +241,7 @@ impl Planner {
     ) -> Result<Vec<usize>, Error> {
         let mut roots = Vec::new();
         let extras: Vec<String> = until.iter().chain(&self.forcerun).cloned().collect();
+        self.asked = targets.iter().chain(&extras).cloned().collect();
         for (target, extra) in targets
             .iter()
             .map(|target| (target, false))
@@ -1022,12 +1026,20 @@ impl Planner {
                     .input_files()
                     .iter()
                     .any(|file| !self.exists(interpreter, file)));
+        // A log or benchmark counts when it was asked for by its path, a benchmark also when its
+        // rule was asked for by name.
+        let benchmark = self.jobs[job].benchmark.as_ref().and_then(Value::as_str);
+        let asked = |file: &String| {
+            let rule = &self.rules[self.jobs[job].rule].name;
+            self.asked.contains(file)
+                || benchmark == Some(file.as_str()) && self.asked.contains(rule)
+        };
         needed |= no_output
             || target && self.jobs[job].incomplete
             || target
                 && outputs
                     .iter()
-                    .filter(|file| own_outputs.contains(file))
+                    .filter(|file| own_outputs.contains(file) || asked(file))
                     .any(|file| !self.exists(interpreter, file));
         needed = needed
             || (times.get(&job))

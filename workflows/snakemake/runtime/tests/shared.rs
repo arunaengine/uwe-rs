@@ -2080,3 +2080,44 @@ fn replaces_stale_benchmark() {
     assert!(!text.contains("stale"), "{text}");
     assert!(text.contains("\n2.00\t"), "{text}");
 }
+
+/// A failing forced rerun in the shared working directory keeps the old benchmark file.
+#[test]
+fn keeps_failed_benchmark() {
+    let folder = folder();
+    let work = folder.path().join("work");
+    std::fs::write(
+        work.join("Snakefile"),
+        "rule make:\n    output: 'out.txt'\n    benchmark: 'times.tsv'\n    shell: 'unused'\n",
+    )
+    .unwrap();
+    std::fs::write(work.join("out.txt"), "old\n").unwrap();
+    std::fs::write(work.join("times.tsv"), "s\told\n99.00\tstale\n").unwrap();
+    let launch = Launch {
+        target: work.clone(),
+        scratch: folder.path().join("scratch"),
+        forceall: true,
+        ..Launch::default()
+    };
+    let options = snakemake_runtime::RunSettings {
+        shared_workdir: true,
+        ..Default::default()
+    };
+    let mut driver = snakemake_runtime::driver_with_options(&launch, Default::default(), options)
+        .expect("a driver");
+    let store = folder.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let steps: [(&str, Step); 1] = [("make", |_| 1)];
+    let mut host = Host {
+        steps: steps.into_iter().collect(),
+        store,
+        tasks: Vec::new(),
+        cached: false,
+    };
+    let execution = Engine::new(&mut host).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_some());
+    assert_eq!(
+        std::fs::read_to_string(work.join("times.tsv")).expect("old benchmark kept"),
+        "s\told\n99.00\tstale\n"
+    );
+}

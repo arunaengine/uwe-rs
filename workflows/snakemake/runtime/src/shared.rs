@@ -76,6 +76,11 @@ pub fn prepare(
         }
         _ => None,
     };
+    if let Some(benchmark) = benchmark {
+        let plain = benchmark.trim_end_matches('/');
+        task.outputs
+            .retain(|declared| declared.trim_end_matches('/') != plain);
+    }
     for declared in &task.outputs {
         let plain = declared.trim_end_matches('/');
         let base = match &folder {
@@ -336,8 +341,7 @@ pub fn remove_outputs(workdir: &Path, job: &Job, logs: bool) -> std::io::Result<
     let logs = if logs { &job.log.values[..] } else { &[] };
     let outputs = (job.output.values.iter())
         .filter(|value| value.tag("update").is_none())
-        .chain(logs)
-        .chain(&job.benchmark);
+        .chain(logs);
     for value in outputs {
         let Some(output) = value.as_str() else {
             continue;

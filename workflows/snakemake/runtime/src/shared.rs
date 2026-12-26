@@ -336,7 +336,8 @@ pub fn remove_outputs(workdir: &Path, job: &Job, logs: bool) -> std::io::Result<
     let logs = if logs { &job.log.values[..] } else { &[] };
     let outputs = (job.output.values.iter())
         .filter(|value| value.tag("update").is_none())
-        .chain(logs);
+        .chain(logs)
+        .chain(&job.benchmark);
     for value in outputs {
         let Some(output) = value.as_str() else {
             continue;

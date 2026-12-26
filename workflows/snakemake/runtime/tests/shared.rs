@@ -2005,3 +2005,75 @@ fn restores_repeated_updates() {
         assert!(!work.join(".snakemake/backups/acc.txt").exists());
     }
 }
+
+/// A stale benchmark file in the shared working directory is removed before a new run so the
+/// run writes fresh measurements instead of keeping the old numbers.
+#[test]
+fn replaces_stale_benchmark() {
+    struct LocalHost(PathBuf);
+    impl Executor for LocalHost {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let task = &attempt.task;
+            let folder = PathBuf::from(task.workdir.clone().unwrap_or_default());
+            std::fs::write(folder.join("out.txt"), "new\n").unwrap();
+            let mut files = Vec::new();
+            for output in &task.outputs {
+                let path = Path::new(output.trim_end_matches('/'));
+                let Ok(metadata) = std::fs::metadata(path) else {
+                    continue;
+                };
+                let location = self.0.join(format!("{}-{}", task.id, files.len()));
+                if metadata.is_file() {
+                    std::fs::copy(path, &location).unwrap();
+                }
+                files.push(OutputFile {
+                    path: output.clone(),
+                    location: location.to_string_lossy().into_owned(),
+                    directory: metadata.is_dir(),
+                    ..OutputFile::default()
+                });
+            }
+            let started = std::time::SystemTime::UNIX_EPOCH;
+            let ended = started + std::time::Duration::from_secs(2);
+            Running::ended(Ok(Outcome {
+                id: task.id,
+                files,
+                started: Some(started),
+                ended: Some(ended),
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let folder = folder();
+    let work = folder.path().join("work");
+    std::fs::write(
+        work.join("Snakefile"),
+        "rule make:\n    output: 'out.txt'\n    benchmark: 'times.tsv'\n    shell: 'unused'\n",
+    )
+    .unwrap();
+    std::fs::write(work.join("times.tsv"), "s\told\n99.00\tstale\n").unwrap();
+    let launch = Launch {
+        target: work.clone(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let options = snakemake_runtime::RunSettings {
+        shared_workdir: true,
+        ..Default::default()
+    };
+    let mut driver = snakemake_runtime::driver_with_options(&launch, Default::default(), options)
+        .expect("a driver");
+    let store = folder.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let mut host = LocalHost(store);
+    let execution = Engine::new(&mut host).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let text = std::fs::read_to_string(work.join("times.tsv")).unwrap();
+    assert!(!text.contains("stale"), "{text}");
+    assert!(text.contains("\n2.00\t"), "{text}");
+}

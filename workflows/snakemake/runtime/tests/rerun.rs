@@ -1152,3 +1152,64 @@ fn delays_temporary_records() {
         assert_eq!(ran_steps(folder.path(), &second), ["map", "call"], "{extra}");
     }
 }
+
+/// Without a shared folder, a stale local file of a temporary output is removed at the good end
+/// of the run that remade it, so asking for its rule later does not keep the old file.
+#[test]
+fn drops_stale_temporary() {
+    let first = "rule finish:\n    input: 'tmp'\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    params: version=1\n    shell: 'unused'\nrule other:\n    output: temp('other.tmp')\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("other.tmp"), "keep").unwrap();
+    let run = |targets: &[&str], snakefile: &str, text: &str| {
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: targets.iter().map(|name| (*name).into()).collect(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut steps = Vec::new();
+        let mut tasks = driver.start().unwrap();
+        while let Some(task) = tasks.pop() {
+            let made = folder.path().join(format!("made-{}", task.step));
+            std::fs::write(&made, text).unwrap();
+            let file = workflow_graph::OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let outcome = workflow_graph::Outcome {
+                id: task.id,
+                files: vec![file],
+                ..Default::default()
+            };
+            tasks.extend(driver.complete(outcome).unwrap());
+            for delivery in driver.deliveries() {
+                workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+            steps.push(task.step);
+        }
+        driver.finish().unwrap();
+        steps
+    };
+    assert_eq!(run(&["prep"], first, "v1"), ["prep"]);
+    assert_eq!(std::fs::read_to_string(folder.path().join("tmp")).unwrap(), "v1");
+    let second = first.replace("version=1", "version=2");
+    assert_eq!(run(&["finish"], &second, "v2"), ["prep", "finish"]);
+    assert!(!folder.path().join("tmp").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("other.tmp")).unwrap(),
+        "keep"
+    );
+    assert_eq!(run(&["prep"], &second, "v2"), ["prep"]);
+    assert_eq!(std::fs::read_to_string(folder.path().join("tmp")).unwrap(), "v2");
+    let third = first.replace("version=1", "version=3");
+    let profile = folder.path().join("profiles/default");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "notemp: true\n").unwrap();
+    assert_eq!(run(&["finish"], &third, "v3"), ["prep", "finish"]);
+    assert_eq!(std::fs::read_to_string(folder.path().join("tmp")).unwrap(), "v3");
+}

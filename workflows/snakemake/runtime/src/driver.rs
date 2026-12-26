@@ -3163,6 +3163,23 @@ impl Session {
                 |error| DriverError::new(format!("cannot record output {output}: {error}")),
             )?;
         }
+        // Remove stale local files of undelivered temporary outputs remade in this run.
+        if !self.shared && !self.launch.simulated && !self.state.borrow().profile.notemp {
+            for job in self.done.iter().copied() {
+                if !self.needrun.get(&job).copied().unwrap_or(false) {
+                    continue;
+                }
+                for file in planner.jobs[job].temporary_files() {
+                    if self.kept.contains(&file) {
+                        continue;
+                    }
+                    let path = self.interpreter.host.resolve(file.trim_end_matches('/'));
+                    crate::shared::remove(&path).map_err(|error| {
+                        DriverError::new(format!("cannot remove temporary output {file}: {error}"))
+                    })?;
+                }
+            }
+        }
         self.release_temporary(&[])?;
         if self.shared {
             self.clean_folders();

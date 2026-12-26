@@ -1416,3 +1416,109 @@ fn clears_temp_incomplete() {
     );
     assert!(ran_steps(folder.path(), snakefile).is_empty());
 }
+
+/// A checkpoint whose output has an incomplete marker is not finished, so a resumed run makes
+/// it again instead of reading its half-written output.
+#[test]
+fn reruns_incomplete_checkpoints() {
+    use workflow_graph::{Files, LocalFiles, Outcome, OutputFile};
+
+    let snakefile = r#"
+def selected(wildcards):
+    with open(checkpoints.pick.get().output[0]) as manifest:
+        return manifest.read().strip() + ".txt"
+rule aggregate:
+    input: selected
+    output: "aggregate.txt"
+    shell: "cat {input} > {output}"
+checkpoint pick:
+    input: "source.txt"
+    output: "selection.txt"
+    shell: "cp {input} {output}"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    std::fs::write(folder.path().join("source.txt"), "A").unwrap();
+    std::fs::write(folder.path().join("A.txt"), "good\n").unwrap();
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut first = snakemake_runtime::driver(&launch).unwrap();
+    let task = first.start().unwrap().remove(0);
+    assert_eq!(task.step, "pick");
+    let made = folder.path().join("made-half");
+    std::fs::write(&made, "BAD").unwrap();
+    let outcome = Outcome {
+        id: task.id,
+        files: vec![OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    let _ = first.complete(outcome);
+    for delivery in first.deliveries() {
+        LocalFiles.deliver(&delivery).unwrap();
+    }
+    drop(first);
+    // The resumed run must plan the checkpoint again without reading the half-written file.
+    let mut second = snakemake_runtime::driver(&launch).unwrap();
+    let tasks = second
+        .start()
+        .expect("resumed run plans incomplete checkpoint again");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].step, "pick");
+    let fresh = folder.path().join("made-fresh");
+    std::fs::write(&fresh, "A").unwrap();
+    let next = second
+        .complete(Outcome {
+            id: tasks[0].id,
+            files: vec![OutputFile {
+                path: tasks[0].outputs[0].clone(),
+                location: fresh.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            }],
+            ..Outcome::default()
+        })
+        .unwrap();
+    for delivery in second.deliveries() {
+        LocalFiles.deliver(&delivery).unwrap();
+        second.delivered(&delivery).unwrap();
+    }
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].step, "aggregate");
+    assert!(next[0].inputs.iter().any(|input| input.path == "A.txt"));
+    drop(second);
+
+    // A Snakemake incomplete marker blocks by default and reruns with rerun-incomplete.
+    let marker = folder
+        .path()
+        .join(".snakemake/incomplete/c2VsZWN0aW9uLnR4dA==");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(folder.path().join("selection.txt"), "BAD").unwrap();
+    std::fs::write(&marker, r#"{"external_jobid": null}"#).unwrap();
+    let error = snakemake_runtime::driver(&launch)
+        .unwrap()
+        .start()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("IncompleteFilesException"),
+        "unexpected error: {error}"
+    );
+    let profile = folder.path().join("profile");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "rerun-incomplete: true\n").unwrap();
+    let rerun = Launch {
+        profiles: vec![profile.to_string_lossy().into_owned()],
+        ..launch
+    };
+    let tasks = snakemake_runtime::driver(&rerun)
+        .unwrap()
+        .start()
+        .expect("rerun-incomplete plans checkpoint again");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].step, "pick");
+}

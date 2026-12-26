@@ -343,6 +343,19 @@ impl Planner {
         interpreter.host.stat(&path).is_some()
     }
 
+    fn has_incomplete(&self, interpreter: &Interpreter, root: usize) -> bool {
+        self.ordered_jobs(&[root]).into_iter().any(|job| {
+            !self.fixed.contains(&job)
+                && self.jobs[job]
+                    .output
+                    .values
+                    .iter()
+                    .filter(|value| value.tag("service").is_none())
+                    .filter_map(Value::as_str)
+                    .any(|output| crate::metadata::is_incomplete(interpreter, output))
+        })
+    }
+
     /// Snakemake's `Ruleorder.compare`: positive when `b` has priority over `a`.
     fn compare(&self, a: usize, b: usize) -> i32 {
         let (name_a, name_b) = (&self.rules[a].name, &self.rules[b].name);
@@ -637,8 +650,12 @@ impl Planner {
                     Err(_) if self.exists(interpreter, file) => None,
                     Err(failure) => return Err(failure),
                 };
+                let unfinished = files
+                    .iter()
+                    .any(|output| crate::metadata::is_incomplete(interpreter, output));
                 if producer.is_none()
                     && self.exists(interpreter, file)
+                    && !unfinished
                     && self.checkpoints_ready.borrow_mut().insert(file.clone())
                 {
                     newly_ready = true;
@@ -651,6 +668,8 @@ impl Planner {
                         checkpoint_dependencies.push((file.clone(), producer));
                     }
                     if !self.checkpoints_ready.borrow().contains(file)
+                        && !unfinished
+                        && !self.has_incomplete(interpreter, producer)
                         && !self
                             .needrun(interpreter, &[producer])
                             .get(&producer)

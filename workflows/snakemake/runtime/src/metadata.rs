@@ -32,6 +32,19 @@ pub(crate) fn snakemake_incomplete(workdir: &Path, output: &str) -> PathBuf {
     workdir.join(record_path(output).replacen(FOLDER, ".snakemake/incomplete", 1))
 }
 
+/// Whether an output has an incomplete marker from an interrupted run.
+pub(crate) fn is_incomplete(interpreter: &Interpreter, output: &str) -> bool {
+    let record = record_path(output);
+    [".snakemake/incomplete", ".snakemake/uwe-incomplete"]
+        .iter()
+        .any(|folder| {
+            let path = interpreter
+                .host
+                .resolve(&record.replacen(FOLDER, folder, 1));
+            interpreter.host.stat(&path).is_some()
+        })
+}
+
 pub(crate) fn mark_incomplete(workdir: &Path, output: &str) -> std::io::Result<()> {
     write_mark(workdir, &incomplete_path(workdir, output), b"")
 }

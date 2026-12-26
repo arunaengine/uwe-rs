@@ -48,10 +48,14 @@ fn rejects_missing_header() {
 
 /// What the entry workflow prints, or the error.
 fn run(body: &str) -> Result<String, String> {
-    let source = format!("workflow {{\n{body}\n}}");
-    let parsed = parse_script(&source);
+    run_source(&format!("workflow {{\n{body}\n}}"))
+}
+
+/// What a script prints, or the error.
+fn run_source(source: &str) -> Result<String, String> {
+    let parsed = parse_script(source);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-    let module = Rc::new(lower_module(&parsed.tree, &source).expect("lowers"));
+    let module = Rc::new(lower_module(&parsed.tree, source).expect("lowers"));
     let mut output = Output::default();
     nextflow_runtime::run(&module, &mut output).map_err(|error| error.to_string())?;
     Ok(output.0)
@@ -480,6 +484,29 @@ fn converts_comparator_results() {
         lines("channel.of(3, 1, 2).toSortedList { a, b -> 0.5 }.view()"),
         ["[3, 1, 2]"]
     );
+}
+
+/// `nextflow.enable.strict` makes a `join` fail for a value without a partner and for a key that
+/// comes twice; with `remainder` the values without a partner stay.
+#[test]
+fn checks_strict_joins() {
+    let joined = |flag: &str, left: &str, options: &str| {
+        let right = "channel.of(['a', 'x'])";
+        run_source(&format!(
+            "{flag}\nworkflow {{\n    channel.of({left}).join({right}{options}).view()\n}}"
+        ))
+    };
+    let strict = "nextflow.enable.strict = true";
+    let error = joined(strict, "['a', 1], ['b', 2]", "").unwrap_err();
+    assert!(error.contains("Join mismatch"), "{error}");
+    let error = joined(strict, "['a', 1], ['a', 2]", "").unwrap_err();
+    assert!(error.contains("join duplicate key"), "{error}");
+    let kept = joined(strict, "['a', 1], ['b', 2]", ", remainder: true").unwrap();
+    assert_eq!(kept, "[a, 1, x]\n[b, 2, null]\n");
+    for flag in ["", "nextflow.enable.strict = false"] {
+        let kept = joined(flag, "['a', 1], ['b', 2]", "").unwrap();
+        assert_eq!(kept, "[a, 1, x]\n", "{flag:?}");
+    }
 }
 
 #[test]

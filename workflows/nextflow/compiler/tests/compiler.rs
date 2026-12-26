@@ -395,6 +395,16 @@ fn pads_join_remainders() {
 }
 
 #[test]
+fn compiles_strict_joins() {
+    let script = "nextflow.enable.strict = true\nworkflow {\n    channel.of([1, 'a'], [2, 'b'])\n        \
+                  .join(channel.of([1, 'x'])).view()\n}\n";
+    let document = full(script);
+    let join = &op(graph(&document, "main"), "join.2")["kind"]["join"];
+    assert_eq!(join["mismatch_error"], true, "{join}");
+    assert_eq!(join["duplicate_error"], true, "{join}");
+}
+
+#[test]
 fn topics_follow_readers() {
     let script = "process A {\n    output:\n    val 'a', topic: names\n    script:\n    'true'\n}\n\n\
                   process B {\n    output:\n    val 'b', topic: names\n    script:\n    'true'\n}\n\n\

@@ -101,6 +101,8 @@ pub(crate) struct Builder<'a> {
     pub base: &'a mut dyn Host,
     /// Whether tasks run their `stub:` section.
     pub stub: bool,
+    /// Whether the main script turns on the strict mode of Nextflow.
+    pub strict: bool,
     pub config: &'a Config,
     /// The output directory of the workflow outputs from `-output-dir`, over `outputDir`.
     pub output_dir: Option<String>,
@@ -1268,13 +1270,14 @@ impl Builder<'_> {
                     ));
                 }
                 let output = queue(self);
+                let fail_on_duplicate =
+                    option(&options, "failOnDuplicate").is_some_and(|value| value.truth());
                 let node = Join {
                     output,
                     by: indexes(&options, "by").unwrap_or(vec![0]),
                     remainder,
-                    fail_on_duplicate: option(&options, "failOnDuplicate")
-                        .is_some_and(|value| value.truth()),
-                    fail_on_mismatch,
+                    fail_on_duplicate: fail_on_duplicate || self.strict,
+                    fail_on_mismatch: fail_on_mismatch || (self.strict && !remainder),
                     matched: Default::default(),
                     pending: Default::default(),
                     keys: Default::default(),

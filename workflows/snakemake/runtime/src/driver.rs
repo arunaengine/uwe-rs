@@ -1884,7 +1884,10 @@ impl Session {
                 .files
                 .local_location(Path::new(&file.location))
                 .and_then(|local| {
-                    crate::shared::remove(&target)?;
+                    match file.directory {
+                        true => crate::shared::remove(&target)?,
+                        false => crate::shared::remove_output(&target, &file.path)?,
+                    }
                     crate::shared::copy_restored(&local, &target, &self.workdir)?;
                     // The store keeps its files read-only; the job's own outputs are not.
                     crate::shared::make_writable(&target)
@@ -2109,7 +2112,18 @@ impl Session {
             if waiting || self.kept.contains(&file) {
                 continue;
             }
-            crate::shared::remove(&self.workdir.join(&file)).map_err(|error| {
+            let whole = planner.jobs[producer].output.values.iter().any(|value| {
+                value.as_str() == Some(file.as_str())
+                    && ["directory", "pipe", "service"]
+                        .iter()
+                        .any(|flag| value.tag(flag).is_some())
+            });
+            let path = self.workdir.join(file.trim_end_matches('/'));
+            let removed = match whole {
+                true => crate::shared::remove(&path),
+                false => crate::shared::remove_output(&path, &file),
+            };
+            removed.map_err(|error| {
                 DriverError::new(format!("cannot remove temporary output {file}: {error}"))
             })?;
         }

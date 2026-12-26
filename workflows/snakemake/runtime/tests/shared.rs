@@ -2121,3 +2121,48 @@ fn keeps_failed_benchmark() {
         "s\told\n99.00\tstale\n"
     );
 }
+
+/// Releasing a temporary plain file output in the shared directory leaves a non-empty user
+/// folder of that name alone, while `temp(directory())` still removes its folder.
+#[test]
+fn keeps_shared_folder() {
+    let snakefile = r#"
+rule all:
+    input: "out.txt"
+rule make_tmp:
+    output: temp("tmp")
+    shell: "unused"
+rule make_dir:
+    output: temp(directory("d"))
+    shell: "unused"
+rule consume:
+    input: "tmp", "d"
+    output: "out.txt"
+    shell: "unused"
+"#;
+    let folder = folder();
+    let work = folder.path().join("work");
+    std::fs::create_dir(work.join("tmp")).unwrap();
+    std::fs::write(work.join("tmp/keep.txt"), "important\n").unwrap();
+    let steps: [(&str, Step); 2] = [
+        ("make_dir", |folder| {
+            std::fs::create_dir_all(folder.join("d")).unwrap();
+            std::fs::write(folder.join("d/inner.txt"), "temp\n").unwrap();
+            0
+        }),
+        ("consume", |folder| {
+            std::fs::write(folder.join("out.txt"), "done\n").unwrap();
+            0
+        }),
+    ];
+    let (folder, host, error) = run(folder, snakefile, &steps);
+    assert!(error.is_none(), "{error:?}");
+    let ran: Vec<&str> = host.tasks.iter().map(|task| task.step.as_str()).collect();
+    assert_eq!(ran, ["make_dir", "consume", "all"]);
+    let work = folder.path().join("work");
+    assert_eq!(
+        std::fs::read_to_string(work.join("tmp/keep.txt")).expect("user file kept"),
+        "important\n"
+    );
+    assert!(!work.join("d").exists(), "temp directory removed");
+}

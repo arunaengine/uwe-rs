@@ -26,6 +26,7 @@ pub struct Placed {
 pub struct Shadow {
     pub folder: PathBuf,
     pub outputs: Vec<String>,
+    pub directories: Vec<String>,
     pub logs: Vec<String>,
 }
 
@@ -67,9 +68,14 @@ pub fn prepare(
             command.append(&mut task.command);
             task.command = command;
             let outputs = texts(&job.output.values);
+            let directories = (job.output.values.iter())
+                .filter(|value| value.tag("directory").is_some())
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect();
             placed.shadows.push(Shadow {
                 folder: folder.clone(),
                 outputs,
+                directories,
                 logs: logs.clone(),
             });
             Some(folder)
@@ -105,9 +111,21 @@ pub fn reset(
     placed: Option<&Placed>,
 ) -> std::io::Result<()> {
     // The backups stay until the job ends, as a failure here also gives the outputs back.
-    for output in updated(job) {
+    for value in job
+        .output
+        .values
+        .iter()
+        .filter(|value| value.tag("update").is_some())
+    {
+        let Some(output) = value.as_str() else {
+            continue;
+        };
         if std::fs::symlink_metadata(backup_path(workdir, output)).is_err() {
-            remove(&workdir.join(output.trim_end_matches('/')))?;
+            let path = workdir.join(output.trim_end_matches('/'));
+            match value.tag("directory") {
+                Some(_) => remove(&path)?,
+                None => remove_output(&path, output)?,
+            }
         }
     }
     remove_outputs(workdir, job, true)?;
@@ -318,7 +336,7 @@ pub fn finish(placed: Placed, outcome: &mut Outcome, succeeded: bool) -> std::io
             false => shadow.logs.iter().collect(),
         };
         for file in files {
-            unshadow(&shadow.folder, file)?;
+            unshadow(&shadow.folder, file, shadow.directories.contains(file))?;
         }
         let _ = std::fs::remove_dir_all(&shadow.folder);
     }
@@ -639,8 +657,9 @@ fn link_tree(workdir: &Path, folder: &Path, shadow: &Path) -> std::io::Result<()
 
 /// Moves an output of a shadow directory to its place; an absolute link becomes relative to
 /// the shadow directory first, as in Snakemake.
-fn unshadow(folder: &Path, file: &str) -> std::io::Result<()> {
-    let shadowed = folder.join(file);
+fn unshadow(folder: &Path, file: &str, directory: bool) -> std::io::Result<()> {
+    let plain = file.trim_end_matches('/');
+    let shadowed = folder.join(plain);
     let Some(real) = folder
         .parent()
         .and_then(Path::parent)
@@ -648,7 +667,7 @@ fn unshadow(folder: &Path, file: &str) -> std::io::Result<()> {
     else {
         return Ok(());
     };
-    let real = real.join(file);
+    let real = real.join(plain);
     if let Ok(target) = std::fs::read_link(&shadowed)
         && target.is_absolute()
     {
@@ -665,7 +684,10 @@ fn unshadow(folder: &Path, file: &str) -> std::io::Result<()> {
     {
         return Ok(());
     }
-    remove(&real)?;
+    match directory {
+        true => remove(&real)?,
+        false => remove_output(&real, file)?,
+    }
     if let Some(parent) = real.parent() {
         std::fs::create_dir_all(parent)?;
     }

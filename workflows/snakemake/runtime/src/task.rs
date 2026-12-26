@@ -471,6 +471,8 @@ pub fn build(
             ("bench_iteration".into(), Value::None),
         ],
     };
+    // A module has a config of its own, in the globals of its Snakefile.
+    let config = (rule.globals.get("config")).unwrap_or_else(|| setting.state.config.clone());
     // The values that scripts, wrappers, notebooks and `run:` blocks get.
     let context = |interpreter: &mut Interpreter| Context {
         input: named(data::files("InputFiles", &job.input)),
@@ -480,7 +482,7 @@ pub fn build(
         threads,
         resources: Context::resources(interpreter, threads, &resources),
         log: named(data::files("Log", &job.log)),
-        config: data::from_value(interpreter, &setting.state.config),
+        config: data::from_value(interpreter, &config),
         rule: rule.name.clone(),
         bench_iteration: None,
         scriptdir: String::new(),
@@ -778,7 +780,7 @@ pub fn build(
             let variables = [
                 ("params", params.clone()),
                 ("wildcards", wildcards.clone()),
-                ("config", setting.state.config.clone()),
+                ("config", config.clone()),
                 ("input", input.clone()),
             ];
             let template = Template {

@@ -955,3 +955,46 @@ checkpoint split:
         driver.finish().unwrap();
     }
 }
+
+/// Snakemake 9.27 also records jobs whose outputs are all temporary, so a changed rule makes them
+/// and the results after them again; a run that failed before those results leaves this to the next.
+#[test]
+fn notices_temporary_changes() {
+    let first = "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    shell: 'unused'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    params: depth=1\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    assert_eq!(ran_steps(folder.path(), first), ["map", "call"]);
+    assert!(ran_steps(folder.path(), first).is_empty());
+    let second = first.replace("depth=1", "depth=2");
+    assert_eq!(ran_steps(folder.path(), &second), ["map", "call"]);
+    assert!(ran_steps(folder.path(), &second).is_empty());
+    let third = first.replace("depth=1", "depth=3");
+    std::fs::write(folder.path().join("Snakefile"), &third).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let map = driver.start().unwrap().remove(0);
+    let file = workflow_graph::OutputFile {
+        path: map.outputs[0].clone(),
+        location: folder.path().join("made-map").to_string_lossy().into(),
+        ..Default::default()
+    };
+    let made = workflow_graph::Outcome {
+        id: map.id,
+        files: vec![file],
+        ..Default::default()
+    };
+    let call = driver.complete(made).unwrap().remove(0);
+    let failed = workflow_graph::Outcome {
+        id: call.id,
+        exit_code: 1,
+        ..Default::default()
+    };
+    assert!(driver.complete(failed).unwrap().is_empty());
+    assert!(driver.finish().is_err());
+    drop(driver);
+    assert_eq!(ran_steps(folder.path(), &third), ["map", "call"]);
+}

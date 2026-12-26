@@ -2071,9 +2071,6 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)[delivery_start..]
             .to_vec();
-        if deliveries.is_empty() && !self.shared {
-            return Ok(());
-        }
         let planner = self
             .planner
             .as_ref()
@@ -2104,10 +2101,14 @@ impl Session {
             }
             return Ok(());
         }
-        for (output, _) in &records {
-            crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
-                DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
-            })?;
+        // Without a delivery, as for temporary outputs alone, the records wait until the run ends
+        // well: a job after this one may fail, and only an old record makes the next run repeat it.
+        if !deliveries.is_empty() {
+            for (output, _) in &records {
+                crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
+                    DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
+                })?;
+            }
         }
         self.publications.push(SignaturePublication {
             deliveries,
@@ -3039,6 +3040,12 @@ impl Session {
         Ok(())
     }
 
+        let undelivered = (self.publications.iter()).filter(|kept| kept.deliveries.is_empty());
+        for (output, signature) in undelivered.flat_map(|kept| &kept.records) {
+            crate::metadata::publish_signature(&self.workdir, output, signature).map_err(
+                |error| DriverError::new(format!("cannot record output {output}: {error}")),
+            )?;
+        }
     /// The files of the targets, as [`Session::outputs`] names them: the items of the target
     /// jobs, their inputs where they have no outputs, like those of `all`, and target files.
     pub(crate) fn target_files(&self) -> serde_json::Value {

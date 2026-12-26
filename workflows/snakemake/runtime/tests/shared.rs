@@ -1965,3 +1965,43 @@ fn keeps_unstarted_updates() {
     assert_eq!(text, "first");
     assert!(!work.join(".snakemake/backups/acc.txt").exists());
 }
+
+/// A repeated benchmark backs up `update()` outputs once before the first run, so a failed
+/// second run removes a newly created file or restores the content from before the first run.
+#[test]
+fn restores_repeated_updates() {
+    let snakefile = "rule add:\n    input: 'in.txt'\n    output: update('acc.txt')\n    benchmark: repeat('times.tsv', 3)\n    shell: 'unused'\n";
+    let steps: [(&str, Step); 1] = [("add", |folder| {
+        let marker = folder.join("seen");
+        if !marker.exists() {
+            std::fs::write(&marker, "1").unwrap();
+            std::fs::write(folder.join("acc.txt"), "first").unwrap();
+            0
+        } else {
+            std::fs::write(folder.join("acc.txt"), "half").unwrap();
+            1
+        }
+    })];
+    for initial in [None, Some("before")] {
+        let folder = folder();
+        let acc = folder.path().join("work/acc.txt");
+        if let Some(before) = initial {
+            std::fs::write(&acc, before).unwrap();
+            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::File::open(&acc)
+                .unwrap()
+                .set_modified(hour_ago)
+                .unwrap();
+        }
+        std::fs::write(folder.path().join("work/in.txt"), "new").unwrap();
+        let (folder, host, error) = run(folder, snakefile, &steps);
+        assert!(error.is_some(), "{initial:?}: the second run fails");
+        assert_eq!(host.tasks.len(), 2, "{initial:?}");
+        let work = folder.path().join("work");
+        match initial {
+            None => assert!(!work.join("acc.txt").exists(), "half made file kept"),
+            Some(before) => assert_eq!(std::fs::read_to_string(work.join("acc.txt")).unwrap(), before),
+        }
+        assert!(!work.join(".snakemake/backups/acc.txt").exists());
+    }
+}

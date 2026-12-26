@@ -1829,7 +1829,8 @@ impl Session {
         for (job, task) in jobs.iter().zip(&mut members) {
             let entry = &planner.jobs[*job];
             let shadow = planner.rules[entry.rule].shadow.as_deref();
-            crate::shared::prepare(&self.workdir, entry, shadow, task, &mut placed)
+            let backup = !self.measured.contains_key(job);
+            crate::shared::prepare(&self.workdir, entry, shadow, backup, task, &mut placed)
                 .map_err(|error| DriverError::new(format!("cannot prepare a job: {error}")))?;
             // Outputs in place are incomplete until the job ended well, so that a run that
             // stops meanwhile makes them again, as Snakemake's incomplete markers do.

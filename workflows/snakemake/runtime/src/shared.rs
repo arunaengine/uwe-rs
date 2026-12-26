@@ -36,11 +36,14 @@ pub fn prepare(
     workdir: &Path,
     job: &Job,
     shadow: Option<&str>,
+    backup: bool,
     task: &mut Task,
     placed: &mut Placed,
 ) -> std::io::Result<()> {
     remove_outputs(workdir, job, true)?;
-    back_up(workdir, job)?;
+    if backup {
+        back_up(workdir, job)?;
+    }
     let logs = texts(&job.log.values);
     let benchmark = job.benchmark.as_ref().and_then(Value::as_str);
     let mut files = texts(&job.output.values);

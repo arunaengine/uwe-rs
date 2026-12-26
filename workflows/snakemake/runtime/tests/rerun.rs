@@ -1104,3 +1104,51 @@ fn drops_outdated_records() {
     write("first", 15);
     assert_eq!(ran_steps(folder.path(), snakefile), ["make"]);
 }
+
+/// Delivering a log or benchmark beside a temporary output must not publish the temporary
+/// output's signature before the run ends well.
+#[test]
+fn delays_temporary_records() {
+    for extra in ["log: 'map.log'", "benchmark: 'map.tsv'"] {
+        let first = format!(
+            "rule call:\n    input: 'x.bam'\n    output: 'x.vcf'\n    shell: 'unused'\nrule map:\n    input: 'raw.txt'\n    output: temp('x.bam')\n    {extra}\n    params: depth=1\n    shell: 'unused'\n"
+        );
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+        assert_eq!(ran_steps(folder.path(), &first), ["map", "call"], "{extra}");
+        let second = first.replace("depth=1", "depth=2");
+        std::fs::write(folder.path().join("Snakefile"), &second).unwrap();
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let map = driver.start().unwrap().remove(0);
+        let file = workflow_graph::OutputFile {
+            path: "x.bam".into(),
+            location: folder.path().join("made-map").to_string_lossy().into(),
+            ..Default::default()
+        };
+        let made = workflow_graph::Outcome {
+            id: map.id,
+            files: vec![file],
+            ..Default::default()
+        };
+        let call = driver.complete(made).unwrap().remove(0);
+        let deliveries = driver.deliveries();
+        assert!(!deliveries.is_empty(), "{extra}");
+        for delivery in deliveries {
+            driver.delivered(&delivery).unwrap();
+        }
+        let failed = workflow_graph::Outcome {
+            id: call.id,
+            exit_code: 1,
+            ..Default::default()
+        };
+        assert!(driver.complete(failed).unwrap().is_empty(), "{extra}");
+        assert!(driver.finish().is_err(), "{extra}");
+        drop(driver);
+        assert_eq!(ran_steps(folder.path(), &second), ["map", "call"], "{extra}");
+    }
+}

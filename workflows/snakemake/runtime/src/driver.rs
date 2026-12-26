@@ -2133,21 +2133,41 @@ impl Session {
             .planner
             .as_ref()
             .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
-        let mut records = Vec::new();
+        let (mut sent, mut kept) = (Vec::new(), Vec::new());
         for job in jobs {
-            if let Some(signature) = self.signatures.get(job) {
-                for value in &planner.jobs[*job].output.values {
-                    if value.tag("service").is_none()
-                        && let Some(output) = value.as_str()
-                    {
-                        records.push((output.to_owned(), signature.clone()));
-                    }
+            let Some(signature) = self.signatures.get(job) else {
+                continue;
+            };
+            for value in &planner.jobs[*job].output.values {
+                if value.tag("service").is_some() {
+                    continue;
+                }
+                let Some(output) = value.as_str() else {
+                    continue;
+                };
+                let target = value
+                    .tag(crate::storage::TAG)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        self.interpreter
+                            .host
+                            .resolve(output.trim_end_matches('/'))
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                let delivered = deliveries.iter().any(|delivery| {
+                    delivery.target.trim_end_matches('/') == target.trim_end_matches('/')
+                });
+                match self.shared || delivered {
+                    true => sent.push((output.to_owned(), signature.clone())),
+                    false => kept.push((output.to_owned(), signature.clone())),
                 }
             }
         }
         // In the shared directory the outputs are in place already.
         if self.shared {
-            for (output, signature) in &records {
+            for (output, signature) in &sent {
                 crate::metadata::publish_signature(&self.workdir, output, signature).map_err(
                     |error| {
                         DriverError::new(format!(
@@ -2159,19 +2179,24 @@ impl Session {
             }
             return Ok(());
         }
-        // Without a delivery, as for temporary outputs alone, the records wait until the run ends
-        // well: a job after this one may fail, and only an old record makes the next run repeat it.
-        if !deliveries.is_empty() {
-            for (output, _) in &records {
+        if !sent.is_empty() {
+            for (output, _) in &sent {
                 crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
                     DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
                 })?;
             }
+            self.publications.push(SignaturePublication {
+                deliveries,
+                records: sent,
+            });
         }
-        self.publications.push(SignaturePublication {
-            deliveries,
-            records,
-        });
+        // Undelivered outputs wait until the run ends well, so a later failure still repeats them.
+        if !kept.is_empty() {
+            self.publications.push(SignaturePublication {
+                deliveries: Vec::new(),
+                records: kept,
+            });
+        }
         Ok(())
     }
 

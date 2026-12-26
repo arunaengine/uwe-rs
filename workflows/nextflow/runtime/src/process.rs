@@ -757,7 +757,7 @@ impl Binding {
             },
             directives,
             staged: frame.staged.clone(),
-            input_digest: crate::hash::input_digest(&self.process, &values),
+            input_digest: crate::hash::input_digest(&self.process, &values, interpreter.host()),
             values: values.clone(),
             declared: rendered.outputs.iter().map(declared).collect(),
             input_environment: frame.input_environment.clone(),

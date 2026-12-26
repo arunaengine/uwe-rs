@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, Interpreter};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, Interpreter, RemoteState};
 use nextflow_evaluator::lowered::{Module, Process};
 use nextflow_evaluator::value::{PathValue, Value};
 use nextflow_plugins::observer;
@@ -68,6 +68,7 @@ pub struct Adapter {
     options: Options,
     workflow: Value,
     operator_directory: Option<PathValue>,
+    remote: HashMap<String, Option<RemoteState>>,
     calls: HashMap<Call, Rc<Binding>>,
     /// The `maxForks` and `fair` of each call, which its first task fixes, by call name.
     limits: HashMap<Rc<str>, Limits>,
@@ -104,6 +105,7 @@ impl Adapter {
             options,
             workflow,
             operator_directory: None,
+            remote: HashMap::new(),
             calls: HashMap::new(),
             limits: HashMap::new(),
             flights: HashMap::new(),
@@ -429,6 +431,7 @@ impl Adapter {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
+            remote: None,
         };
         let mut interpreter = Interpreter::new(&mut session);
         crate::set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -458,6 +461,7 @@ impl Adapter {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
+            remote: None,
         };
         session.finish_plugins(&self.workflow);
     }
@@ -488,6 +492,7 @@ impl Adapter {
             options: &self.options,
             network: Some(&network),
             operator_directory: &mut self.operator_directory,
+            remote: None,
         };
         let mut interpreter = Interpreter::new(&mut session);
         crate::set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -517,6 +522,7 @@ impl Adapter {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
+            remote: Some(&mut self.remote),
         };
         let mut interpreter = Interpreter::new(&mut session);
         crate::set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -600,6 +606,10 @@ impl Host for Printed<'_> {
 
     fn metadata(&mut self, path: &PathValue) -> Result<Option<FileMetadata>, Error> {
         self.base.metadata(path)
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        self.base.remote_state(path)
     }
 
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {

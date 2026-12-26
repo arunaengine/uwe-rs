@@ -2,11 +2,12 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use nextflow_evaluator::exception::Exception;
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, RemoteState};
 use nextflow_evaluator::lowered::{Module, Process};
 use nextflow_evaluator::value::{PathValue, Value};
 
@@ -41,6 +42,7 @@ pub(crate) struct Session<'a> {
     /// The network once it has run, whose value channels completion handlers read.
     pub network: Option<&'a Network>,
     pub operator_directory: &'a mut Option<PathValue>,
+    pub remote: Option<&'a mut HashMap<String, Option<RemoteState>>>,
 }
 
 impl Session<'_> {
@@ -110,11 +112,30 @@ impl Host for Session<'_> {
         self.base.metadata(path)
     }
 
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        let Some(cache) = self.remote.as_deref_mut() else {
+            return self.base.remote_state(path);
+        };
+        let uri = path.uri();
+        if let Some(found) = cache.get(&uri) {
+            return Ok(found.clone());
+        }
+        let found = self.base.remote_state(path).ok().flatten();
+        cache.insert(uri, found.clone());
+        Ok(found)
+    }
+
     fn write(&mut self, path: &PathValue, bytes: &[u8]) -> Result<(), Error> {
+        if let Some(cache) = self.remote.as_deref_mut() {
+            cache.remove(&path.uri());
+        }
         self.base.write(path, bytes)
     }
 
     fn copy_file(&mut self, source: &PathValue, target: &PathValue) -> Result<(), Error> {
+        if let Some(cache) = self.remote.as_deref_mut() {
+            cache.remove(&target.uri());
+        }
         self.base.copy_file(source, target)
     }
 

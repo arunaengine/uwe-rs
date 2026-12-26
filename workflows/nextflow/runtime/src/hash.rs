@@ -13,7 +13,11 @@ use sha2::{Digest as _, Sha256};
 
 /// Stable SHA-256 hex digest of a process's non-staged `val` and `each` inputs, in declaration
 /// order. Returns `None` when the process has no such inputs, keeping existing task keys.
-pub(crate) fn input_digest(process: &Process, values: &[Value]) -> Option<String> {
+pub(crate) fn input_digest(
+    process: &Process,
+    values: &[Value],
+    host: &mut dyn Host,
+) -> Option<String> {
     let mut pairs = Vec::new();
     for (input, value) in process.inputs.iter().zip(values) {
         collect_values(process, input, value, &mut pairs);
@@ -31,7 +35,7 @@ pub(crate) fn input_digest(process: &Process, values: &[Value]) -> Option<String
     hasher.update((pairs.len() as u64).to_le_bytes());
     for (name, value) in pairs {
         write_bytes(&mut hasher, name.as_bytes());
-        encode_value(&value, ordered, &mut hasher, 0);
+        encode_value(&value, ordered, host, &mut hasher, 0);
     }
     Some(to_hex(&hasher.finalize()))
 }
@@ -99,7 +103,8 @@ fn encode_json(value: &serde_json::Value, hasher: &mut Sha256) {
         }
         Json::Object(map) => {
             hasher.update(b"obj\0");
-            let mut entries: Vec<(&str, &Json)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut entries: Vec<(&str, &Json)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             entries.sort_unstable_by_key(|(key, _)| *key);
             hasher.update((entries.len() as u64).to_le_bytes());
             for (key, item) in entries {
@@ -153,7 +158,13 @@ fn collect_values<'a>(
     }
 }
 
-fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize) {
+fn encode_value(
+    value: &Value,
+    ordered: bool,
+    host: &mut dyn Host,
+    hasher: &mut Sha256,
+    depth: usize,
+) {
     if depth > 128 {
         hasher.update(b"cycle\0");
         return;
@@ -179,13 +190,13 @@ fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize)
             hasher.update((borrowed.items.len() as u64).to_le_bytes());
             if ordered {
                 for item in &borrowed.items {
-                    encode_value(item, ordered, hasher, depth + 1);
+                    encode_value(item, ordered, host, hasher, depth + 1);
                 }
             } else {
                 let mut items: Vec<[u8; 32]> = borrowed
                     .items
                     .iter()
-                    .map(|item| value_hash(item, ordered, depth + 1))
+                    .map(|item| value_hash(item, ordered, host, depth + 1))
                     .collect();
                 items.sort_unstable();
                 for item in items {
@@ -199,7 +210,7 @@ fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize)
                 .borrow()
                 .items
                 .iter()
-                .map(|key| value_hash(&key.0, ordered, depth + 1))
+                .map(|key| value_hash(&key.0, ordered, host, depth + 1))
                 .collect();
             items.sort_unstable();
             hasher.update((items.len() as u64).to_le_bytes());
@@ -216,8 +227,8 @@ fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize)
                 .iter()
                 .map(|(key, item)| {
                     (
-                        value_hash(&key.0, ordered, depth + 1),
-                        value_hash(item, ordered, depth + 1),
+                        value_hash(&key.0, ordered, host, depth + 1),
+                        value_hash(item, ordered, host, depth + 1),
                     )
                 })
                 .collect();
@@ -230,8 +241,8 @@ fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize)
         }
         Value::MapEntry(entry) => {
             hasher.update(b"entry\0");
-            encode_value(&entry.0, ordered, hasher, depth + 1);
-            encode_value(&entry.1, ordered, hasher, depth + 1);
+            encode_value(&entry.0, ordered, host, hasher, depth + 1);
+            encode_value(&entry.1, ordered, host, hasher, depth + 1);
         }
         Value::MemoryUnit(bytes) => {
             hasher.update(b"memory\0");
@@ -245,11 +256,11 @@ fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize)
             hasher.update(b"date\0");
             hasher.update(millis.to_le_bytes());
         }
-        Value::Path(path) => encode_path(path, hasher),
+        Value::Path(path) => encode_path(path, host, hasher),
         Value::Object(object) => match &object.borrow().state {
             State::GroupKey(target, size) => {
                 hasher.update(b"group_key\0");
-                encode_value(target, ordered, hasher, depth + 1);
+                encode_value(target, ordered, host, hasher, depth + 1);
                 hasher.update(size.to_le_bytes());
             }
             _ => {
@@ -266,9 +277,9 @@ fn encode_value(value: &Value, ordered: bool, hasher: &mut Sha256, depth: usize)
     }
 }
 
-fn value_hash(value: &Value, ordered: bool, depth: usize) -> [u8; 32] {
+fn value_hash(value: &Value, ordered: bool, host: &mut dyn Host, depth: usize) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    encode_value(value, ordered, &mut hasher, depth);
+    encode_value(value, ordered, host, &mut hasher, depth);
     hasher.finalize().into()
 }
 
@@ -303,19 +314,31 @@ fn encode_number(number: &Number, hasher: &mut Sha256) {
     }
 }
 
-fn encode_path(path: &PathValue, hasher: &mut Sha256) {
+fn encode_path(path: &PathValue, host: &mut dyn Host, hasher: &mut Sha256) {
     hasher.update(b"path\0");
     write_bytes(hasher, path.uri().as_bytes());
-    if path.prefix.is_none()
-        && let Ok(metadata) = std::fs::metadata(&path.path)
+    if path.prefix.is_none() {
+        if let Ok(metadata) = std::fs::metadata(&path.path) {
+            hasher.update(metadata.len().to_le_bytes());
+            if let Ok(modified) = metadata.modified() {
+                let millis = match modified.duration_since(UNIX_EPOCH) {
+                    Ok(duration) => duration.as_millis() as i64,
+                    Err(error) => -(error.duration().as_millis() as i64),
+                };
+                hasher.update(millis.to_le_bytes());
+            }
+        }
+    } else if !host.simulated()
+        && let Ok(Some(state)) = host.remote_state(path)
     {
-        hasher.update(metadata.len().to_le_bytes());
-        if let Ok(modified) = metadata.modified() {
-            let millis = match modified.duration_since(UNIX_EPOCH) {
-                Ok(duration) => duration.as_millis() as i64,
-                Err(error) => -(error.duration().as_millis() as i64),
-            };
-            hasher.update(millis.to_le_bytes());
+        if let Some(version) = state.version.as_deref().filter(|text| !text.is_empty()) {
+            hasher.update(b"version\0");
+            write_bytes(hasher, version.as_bytes());
+        } else {
+            hasher.update(state.size.to_le_bytes());
+            if let Some(modified) = state.modified {
+                hasher.update(modified.to_le_bytes());
+            }
         }
     }
 }
@@ -646,10 +669,11 @@ mod tests {
         let path_val = |path: &std::path::Path| {
             Value::Path(PathValue::parse(&path.to_string_lossy(), "/").into())
         };
-        let before = input_digest(process, &[path_val(&first)]).expect("a digest");
+        let before = input_digest(process, &[path_val(&first)], &mut Silent).expect("a digest");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = input_digest(process, &[path_val(&first)]).expect("no read needed");
-        let other = input_digest(process, &[path_val(&second)]).expect("a digest");
+        let unreadable =
+            input_digest(process, &[path_val(&first)], &mut Silent).expect("no read needed");
+        let other = input_digest(process, &[path_val(&second)], &mut Silent).expect("a digest");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             before, unreadable,
@@ -675,35 +699,35 @@ mod tests {
         let ab = list(&["a", "b"]);
         let ba = list(&["b", "a"]);
         assert_eq!(
-            input_digest(&scripted, std::slice::from_ref(&ab)),
-            input_digest(&scripted, std::slice::from_ref(&ba)),
+            input_digest(&scripted, std::slice::from_ref(&ab), &mut Silent),
+            input_digest(&scripted, std::slice::from_ref(&ba), &mut Silent),
             "script process ignores list order"
         );
         assert_ne!(
-            input_digest(&scripted, std::slice::from_ref(&ab)),
-            input_digest(&scripted, &[list(&["a", "c"])]),
+            input_digest(&scripted, std::slice::from_ref(&ab), &mut Silent),
+            input_digest(&scripted, &[list(&["a", "c"])], &mut Silent),
             "another item changes digest"
         );
         assert_ne!(
-            input_digest(&scripted, std::slice::from_ref(&ab)),
-            input_digest(&scripted, &[list(&["a", "b", "c"])]),
+            input_digest(&scripted, std::slice::from_ref(&ab), &mut Silent),
+            input_digest(&scripted, &[list(&["a", "b", "c"])], &mut Silent),
             "one more item changes digest"
         );
         assert_ne!(
-            input_digest(&scripted, std::slice::from_ref(&ab)),
-            input_digest(&scripted, &[list(&["a", "a", "b"])]),
+            input_digest(&scripted, std::slice::from_ref(&ab), &mut Silent),
+            input_digest(&scripted, &[list(&["a", "a", "b"])], &mut Silent),
             "a duplicate changes digest"
         );
         assert_ne!(
-            input_digest(&scripted, &[list(&["a", "a", "b"])]),
-            input_digest(&scripted, &[list(&["a", "b", "b"])]),
+            input_digest(&scripted, &[list(&["a", "a", "b"])], &mut Silent),
+            input_digest(&scripted, &[list(&["a", "b", "b"])], &mut Silent),
             "different duplicates give different digests"
         );
         let nested_one = Value::list(vec![list(&["a", "b"]), list(&["c", "d"])]);
         let nested_two = Value::list(vec![list(&["d", "c"]), list(&["b", "a"])]);
         assert_eq!(
-            input_digest(&scripted, std::slice::from_ref(&nested_one)),
-            input_digest(&scripted, std::slice::from_ref(&nested_two)),
+            input_digest(&scripted, std::slice::from_ref(&nested_one), &mut Silent),
+            input_digest(&scripted, std::slice::from_ref(&nested_two), &mut Silent),
             "nested lists ignore order for script processes"
         );
         let up = Value::range(Value::integer(1), Value::integer(3), false).unwrap();
@@ -714,28 +738,28 @@ mod tests {
             Value::integer(2),
         ]);
         assert_eq!(
-            input_digest(&scripted, std::slice::from_ref(&up)),
-            input_digest(&scripted, std::slice::from_ref(&down)),
+            input_digest(&scripted, std::slice::from_ref(&up), &mut Silent),
+            input_digest(&scripted, std::slice::from_ref(&down), &mut Silent),
             "ranges ignore order for script processes"
         );
         assert_eq!(
-            input_digest(&scripted, std::slice::from_ref(&up)),
-            input_digest(&scripted, &[plain]),
+            input_digest(&scripted, std::slice::from_ref(&up), &mut Silent),
+            input_digest(&scripted, &[plain], &mut Silent),
             "range matches list of its items"
         );
         assert_ne!(
-            input_digest(&exec, &[ab]),
-            input_digest(&exec, &[ba]),
+            input_digest(&exec, &[ab], &mut Silent),
+            input_digest(&exec, &[ba], &mut Silent),
             "exec process keeps list order"
         );
         assert_ne!(
-            input_digest(&exec, &[nested_one]),
-            input_digest(&exec, &[nested_two]),
+            input_digest(&exec, &[nested_one], &mut Silent),
+            input_digest(&exec, &[nested_two], &mut Silent),
             "exec process keeps nested list order"
         );
         assert_ne!(
-            input_digest(&exec, &[up]),
-            input_digest(&exec, &[down]),
+            input_digest(&exec, &[up], &mut Silent),
+            input_digest(&exec, &[down], &mut Silent),
             "exec process keeps range order"
         );
     }

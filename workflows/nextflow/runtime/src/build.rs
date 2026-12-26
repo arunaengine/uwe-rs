@@ -8,7 +8,7 @@ use std::rc::Rc;
 use nextflow_config::Config;
 use nextflow_evaluator::exception::Exception;
 use nextflow_evaluator::interpreter::glob::{FileType, GlobOptions, glob, is_glob, no_match};
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, OutputOptions};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, OutputOptions, RemoteState};
 use nextflow_evaluator::lowered::{Expression, ExpressionKind, Input, Module, Process};
 use nextflow_evaluator::split::{Splitter, positive};
 use nextflow_evaluator::value::{ChannelId, ChannelOut, ListKind, PathValue, Value};
@@ -179,6 +179,10 @@ impl Host for Builder<'_> {
             self.keep_digest(location, format!("{known:?}").as_bytes());
         }
         Ok(metadata)
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        self.base.remote_state(path)
     }
 
     /// Writes, or for the compiler keeps the file, which the compiled run writes when it starts.

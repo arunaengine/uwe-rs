@@ -37,11 +37,12 @@ mod strategy;
 pub mod task;
 mod workflow;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nextflow_config::{Config, tree};
 use nextflow_evaluator::exception::Exception;
-use nextflow_evaluator::interpreter::{Error, Host, Interpreter};
+use nextflow_evaluator::interpreter::{Error, Host, Interpreter, RemoteState};
 use nextflow_evaluator::lowered::Module;
 use nextflow_evaluator::value::{PathValue, Value};
 
@@ -125,6 +126,7 @@ pub struct Run {
     on_complete_called: bool,
     on_error_called: bool,
     operator_directory: Option<PathValue>,
+    remote: HashMap<String, Option<RemoteState>>,
     /// What the entry workflow emits.
     emits: Vec<emits::Emit>,
 }
@@ -153,12 +155,14 @@ impl Run {
         }
         let workflow = workflow::metadata(options, &host.launch_dir());
         let mut operator_directory = None;
+        let mut remote = HashMap::new();
         let mut emits = Vec::new();
         let mut session = Session {
             base: host,
             options,
             network: None,
             operator_directory: &mut operator_directory,
+            remote: Some(&mut remote),
         };
         let started = (|| {
             if !session.start_plugins()? {
@@ -206,6 +210,7 @@ impl Run {
             on_complete_called: false,
             on_error_called: false,
             operator_directory,
+            remote,
             emits,
         };
         (run, started)
@@ -222,6 +227,7 @@ impl Run {
             options: &self.options,
             network: None,
             operator_directory: &mut self.operator_directory,
+            remote: Some(&mut self.remote),
         };
         let mut interpreter = Interpreter::new(&mut session);
         set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -353,6 +359,7 @@ impl Run {
             options: &self.options,
             network: Some(&self.network),
             operator_directory: &mut self.operator_directory,
+            remote: None,
         };
         let mut interpreter = Interpreter::new(&mut session);
         set_globals(&mut interpreter, &self.options, &self.workflow);
@@ -408,6 +415,7 @@ pub fn export(
         options,
         network: None,
         operator_directory: &mut operator_directory,
+        remote: None,
     };
     let mut builder = build::Builder {
         network: &mut network,

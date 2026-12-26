@@ -66,6 +66,8 @@ pub enum Ending {
     Ignored(String),
     /// It failed, and the running tasks still end, as with Nextflow's `errorStrategy 'finish'`.
     Finishing(String),
+    /// It failed, and no other task of the whole run starts, as with Nextflow's default.
+    Stopping(String),
     Failed(String),
     /// It could not run.
     Errored(String),

@@ -365,7 +365,7 @@ impl Tasks {
             }
             Completed::Ignored(message) => Ending::Ignored(message),
             Completed::Finishing(message) => Ending::Finishing(message),
-            Completed::Failed(message) => Ending::Failed(message),
+            Completed::Failed(message) => Ending::Stopping(message),
         };
         self.calls.remove(&id);
         // A task from its `storeDir` ran nothing.

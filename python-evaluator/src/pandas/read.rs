@@ -15,7 +15,7 @@ use crate::interpreter::Interpreter;
 use crate::value::{Args, Value};
 
 /// The texts that pandas reads as missing values by default.
-const DEFAULT_MISSING: &[&str] = &[
+pub(super) const DEFAULT_MISSING: &[&str] = &[
     "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
     "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null",
 ];
@@ -250,15 +250,22 @@ pub(super) fn read(
         Error::type_error("read_csv() missing 1 required positional argument: 'filepath_or_buffer'")
     })?;
     let text = source_text(interpreter, &source, &encoding, &errors)?;
+    let comment = text_option(interpreter, args.take_keyword("comment"))?
+        .and_then(|text| text.chars().next());
     let separator = match args
         .take_keyword("sep")
         .or_else(|| args.take_keyword("delimiter"))
     {
-        Some(value) if value.is_none() => Some(
-            crate::modules::csv::sniff_delimiter(&text, "\t,;| ")
-                .unwrap_or(',')
-                .to_string(),
-        ),
+        Some(value) if value.is_none() => {
+            let cut = |line: &str| match comment {
+                Some(comment) => line.split(comment).next().unwrap_or_default().to_owned(),
+                None => line.to_owned(),
+            };
+            let sample: Vec<String> = text.lines().map(cut).collect();
+            crate::modules::csv::sniff_delimiter(&sample.join("\n"), "\t,;| ")
+                .or(Some(','))
+                .map(String::from)
+        }
         Some(value) => Some(interpreter.to_str(&value)?),
         None => None,
     };
@@ -317,8 +324,6 @@ pub(super) fn read(
         None | Some(Value::Int(0)) => quote,
         Some(_) => return Err(Error::unsupported("pandas.read_csv quoting mode")),
     };
-    let comment = text_option(interpreter, args.take_keyword("comment"))?
-        .and_then(|text| text.chars().next());
     let options = Options {
         separator,
         quote,

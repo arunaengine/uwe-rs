@@ -89,6 +89,25 @@ fn accepts_csv_engines() {
         .unwrap_or_else(|error| panic!("engine={engine}: {error}"));
         assert_eq!(output, read, "engine={engine}");
     }
+    // The rows that pandas 3.1.2 reads with Python's engine from tables with comments.
+    let output = evaluate(
+        r##"
+import pandas as pd
+from io import StringIO
+for text, sep in [
+    ('a,b,c\nS1,"#N/A",x\nS2,#N/A,y # z\n', ','),
+    ('# "first\na,b # c\n"#off",x\nS2,y\n #n\n', ','),
+    ('# x, y\na\tb\nS1\tx\n', None),
+]:
+    f = pd.read_csv(StringIO(text), engine='python', comment='#', sep=sep)
+    print([[str(value).strip() for value in f[name].tolist()] for name in f.columns])
+"##,
+    )
+    .expect("comments with python engine");
+    assert_eq!(
+        output,
+        "[['S1', 'S2'], ['nan', 'nan'], ['x', 'y']]\n[['S2'], ['y']]\n[['S1'], ['x']]\n"
+    );
     for bad in ["'bogus'", "123"] {
         let error = evaluate(&format!(
             "import pandas as pd\nfrom io import StringIO\npd.read_csv(StringIO('a\\n1\\n'), engine={bad})\n"

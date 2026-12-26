@@ -492,6 +492,59 @@ fn publishes_workflow_outputs() {
     );
 }
 
+/// Two files of one name from two tasks each go where their publish statement says, also in the
+/// index.
+#[test]
+fn publishes_equal_names() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    output:\n    path 'out.txt'\n    script:\n    'touch out.txt'\n}}\n"
+        )
+    };
+    let script = format!(
+        "{}{}workflow {{\n    main:\n    pairs = ONE().combine(TWO())\n    publish:\n    pairs = pairs\n}}\n\
+         output {{\n    pairs {{\n        path {{ one, two ->\n            one >> 'one.txt'\n            \
+         two >> 'two/'\n        }}\n        index {{\n            path 'pairs.csv'\n        }}\n    }}\n}}\n",
+        process("ONE"),
+        process("TWO")
+    );
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    let results = directory.path().join("results");
+    let mut driver = nextflow_runtime::driver(&Launch {
+        target: directory.path().join("main.nf"),
+        output_dir: Some(results.clone()),
+        ..Launch::default()
+    })
+    .unwrap();
+    let mut places = std::collections::BTreeMap::new();
+    for task in driver.start().unwrap() {
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files: vec![workflow_graph::OutputFile {
+                path: "out.txt".into(),
+                location: format!("/work/{}/out.txt", task.step),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        driver.complete(outcome).unwrap();
+        for delivery in driver.deliveries() {
+            places.insert(delivery.location, delivery.target);
+        }
+    }
+    driver.finish().unwrap();
+    let place = |name: &str| results.join(name).to_string_lossy().into_owned();
+    let (one, two) = (place("one.txt"), place("two/out.txt"));
+    let expected = [
+        ("/work/ONE/out.txt".to_owned(), one.clone()),
+        ("/work/TWO/out.txt".to_owned(), two.clone()),
+    ];
+    assert_eq!(places, expected.into());
+    let index = std::fs::read_to_string(results.join("pairs.csv")).unwrap();
+    assert_eq!(index, format!("\"{one}\",\"{two}\"\n"));
+}
+
 #[test]
 fn excludes_work_directory() {
     let directory = tempfile::tempdir().expect("a temporary directory");

@@ -103,6 +103,25 @@ fn keeps_task_folders() {
 }
 
 #[test]
+fn publishes_equal_names() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    output:\n    path 'out.txt'\n    script:\n    'touch out.txt'\n}}\n"
+        )
+    };
+    let script = format!(
+        "{}{}workflow {{\n    main:\n    pairs = ONE().combine(TWO())\n    publish:\n    pairs = pairs\n}}\n\
+         output {{\n    pairs {{\n        path {{ one, two ->\n            one >> 'one.txt'\n            \
+         two >> 'two/'\n        }}\n    }}\n}}\n",
+        process("ONE"),
+        process("TWO")
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let found = delivered(directory.path(), &script, true);
+    assert_eq!(found, ["/results/one.txt", "/results/two/out.txt"]);
+}
+
+#[test]
 fn delivers_reports() {
     let script = "process P {\n    input:\n    val name\n    output:\n    path(\"${name}.txt\")\n    \
                   script:\n    \"touch ${name}.txt\"\n}\n\nworkflow {\n    P(channel.of('a'))\n}\n";

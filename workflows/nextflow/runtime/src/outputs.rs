@@ -19,7 +19,7 @@ use crate::network::{Behaviour, Context, State};
 enum Target {
     /// A folder; each file keeps its name below it.
     Folder(PathBuf),
-    /// Each file by its name, from publish statements.
+    /// Each file by its path, from publish statements: two tasks may make files of one name.
     Files(HashMap<String, PathBuf>),
 }
 
@@ -109,7 +109,7 @@ impl Publish {
             };
             let place = match &target {
                 Target::Folder(folder) => folder.join(&name),
-                Target::Files(targets) => match targets.get(&name) {
+                Target::Files(targets) => match targets.get(&file.path) {
                     Some(place) => place.clone(),
                     None => continue,
                 },
@@ -165,7 +165,7 @@ impl Publish {
                     true => format!("{target}{name}"),
                     false => target.clone(),
                 };
-                places.insert(name, self.directory.join(place));
+                places.insert(source.path.clone(), self.directory.join(place));
             }
         }
         Ok(places)

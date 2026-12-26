@@ -500,7 +500,7 @@ pub fn output(
     }
 }
 
-/// Where the files of one item go: a folder they keep their names in, or a place by name.
+/// Where the files of one item go: a folder they keep their names in, or a place by location.
 enum Target {
     Folder(PathBuf),
     Files(HashMap<String, PathBuf>),
@@ -533,7 +533,7 @@ fn publish(
         let name = name.as_str();
         let place = match &target {
             Target::Folder(folder) => folder.join(name),
-            Target::Files(places) => match places.get(name) {
+            Target::Files(places) => match places.get(&location) {
                 Some(place) => place.clone(),
                 None => return,
             },
@@ -601,7 +601,7 @@ fn targets(
                 true => format!("{target}{name}"),
                 false => target.clone(),
             };
-            places.insert(name, directory.join(place));
+            places.insert(location, directory.join(place));
         }
     }
     Ok(Target::Files(places))

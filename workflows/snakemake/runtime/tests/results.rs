@@ -666,3 +666,40 @@ fn exports_target_folders() {
     let items = schema.expect("a schema")["properties"]["targets"]["items"].clone();
     assert_eq!(items["format"], "directory-path", "{items}");
 }
+
+/// `ensure(file, True)` asks for a file with content, as `non_empty` is the second argument of
+/// Snakemake's `ensure`, and `sha256` the third.
+#[test]
+fn ensures_positional_options() {
+    for (options, content, fails) in [
+        ("True", "", true),
+        ("True", "x", false),
+        ("False, 'abc'", "x", true),
+    ] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let snakefile =
+            format!("rule make:\n    output: ensure('out.txt', {options})\n    shell: 'unused'\n");
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let task = driver.start().expect("starts").remove(0);
+        let made = folder.path().join("made");
+        std::fs::write(&made, content).expect("writes");
+        let file = OutputFile {
+            path: "out.txt".into(),
+            location: made.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        };
+        let outcome = Outcome {
+            id: task.id,
+            files: vec![file],
+            ..Outcome::default()
+        };
+        driver.complete(outcome).expect("takes the outcome");
+        assert_eq!(driver.finish().is_err(), fails, "{options}: {content:?}");
+    }
+}

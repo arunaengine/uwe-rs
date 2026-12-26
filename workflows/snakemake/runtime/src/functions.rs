@@ -798,12 +798,10 @@ fn subpath(interpreter: &mut Interpreter, mut args: Args) -> Result<Value, Error
 fn lookup(interpreter: &mut Interpreter, mut args: Args) -> Result<Value, Error> {
     let mut query = args.take(0, "query").filter(|value| !value.is_none());
     let mut dpath = args.take(1, "dpath").filter(|value| !value.is_none());
-    let cols = args.take_keyword("cols").filter(|value| !value.is_none());
-    let is_nrows = args
-        .take_keyword("is_nrows")
-        .filter(|value| !value.is_none());
-    let within = args.take_keyword("within").filter(|value| !value.is_none());
-    let default = args.take_keyword("default");
+    let cols = args.take(2, "cols").filter(|value| !value.is_none());
+    let is_nrows = args.take(3, "is_nrows").filter(|value| !value.is_none());
+    let within = args.take(4, "within").filter(|value| !value.is_none());
+    let default = args.take(5, "default");
     let namespace = args.keywords.clone();
     let Some(within) = within else {
         return Err(lookup_error(
@@ -942,17 +940,15 @@ fn format_with(
     }
 }
 
-/// `dpath.get` on nested mappings with paths like `a/b/0`; `*` and `**` segments give the
-/// values of all matches, as `dpath.values` does.
+/// `dpath.get` on nested mappings with paths like `a/b/0`; `*` and `**` segments that match
+/// several values give all of them, as `dpath.values` does.
 fn dpath_get(interpreter: &mut Interpreter, within: &Value, path: &str) -> Result<Value, Error> {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let mut current = vec![within.clone()];
-    let mut glob = false;
     for part in parts {
         let mut next = Vec::new();
         for value in &current {
             if part == "*" || part.contains(['*', '?', '[']) {
-                glob = true;
                 let regex = fancy_regex::Regex::new(&format!(
                     "^{}",
                     python_evaluator::modules::glob_regex(part)
@@ -985,9 +981,6 @@ fn dpath_get(interpreter: &mut Interpreter, within: &Value, path: &str) -> Resul
             }
         }
         current = next;
-    }
-    if glob {
-        return Ok(Value::list(current));
     }
     match current.len() {
         1 => Ok(current.remove(0)),
@@ -1348,8 +1341,11 @@ pub fn install(globals: &Rc<Scope>, state: &Rc<RefCell<State>>) {
         Value::builtin("ensure", |interpreter, mut args| {
             let value = args.positional.first().cloned().unwrap_or(Value::None);
             let mut options = Dict::default();
-            for key in ["non_empty", "sha256", "md5", "sha1"] {
-                options.insert(key, args.take_keyword(key).unwrap_or(Value::None));
+            for (index, key) in ["non_empty", "sha256", "md5", "sha1"]
+                .into_iter()
+                .enumerate()
+            {
+                options.insert(key, args.take(index + 1, key).unwrap_or(Value::None));
             }
             flag(interpreter, &value, "ensure", Value::dict(options))
         }),

@@ -3839,8 +3839,13 @@ pub fn spawn_driver(
                     Request::Finish => {
                         let result = session.finish().map(|()| Vec::new());
                         ended = result.is_ok();
+                        let pending = !session
+                            .deliveries
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_empty();
                         let _ = channel.replies.send(result);
-                        if ended && session.publications.is_empty() {
+                        if ended && !pending {
                             break;
                         }
                         continue;

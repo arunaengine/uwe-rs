@@ -204,8 +204,7 @@ impl Adapter {
     }
 
     /// Starts the observers and reports of the run, which the config turns on, with the
-    /// process graph of the pipeline that the compiler recorded. A run whose report would
-    /// replace an earlier one does not start.
+    /// process graph of the pipeline that the compiler recorded.
     pub fn start(&mut self, processes: Vec<observer::Process>) -> Result<(), DriverError> {
         self.driver.reports_started(&self.options, processes)
     }

@@ -291,7 +291,7 @@ impl nextflow_evaluator::interpreter::Host for Printed {
 }
 
 /// A run replaces a report of an earlier run only with the `overwrite` of its scope, as in
-/// Nextflow 26.04.6: it does not start, or goes on without a new trace.
+/// Nextflow 26.04.6: otherwise the run goes on, keeps the old file and warns.
 #[test]
 fn keeps_earlier_reports() {
     for kind in ["trace", "timeline", "report", "dag"] {
@@ -323,25 +323,20 @@ fn keeps_earlier_reports() {
             let (case, error) = (format!("{kind}, {overwrite:?}"), execution.error);
             let option = format!("`{kind}.overwrite`");
             let replaced = overwrite.ends_with("true");
+            assert!(error.is_none(), "{case}: {error:?}");
+            assert!(!execution.graph.nodes.is_empty(), "{case}: tasks ran");
             assert_eq!(deliveries.0.len(), usize::from(replaced), "{case}");
-            match (replaced, kind) {
-                (true, _) => assert!(error.is_none(), "{case}: {error:?}"),
-                (false, "trace") => {
-                    assert!(error.is_none(), "{case}: {error:?}");
-                    assert!(
-                        printed.borrow().contains(&option),
-                        "{case}: {}",
-                        printed.borrow()
-                    );
-                }
-                (false, _) => {
-                    let error = error.expect("an error").to_string();
-                    assert!(
-                        error.contains("old.html") && error.contains(&option),
-                        "{error}"
-                    );
-                    assert!(execution.graph.nodes.is_empty(), "{case}: no task ran");
-                }
+            if !replaced {
+                let text = printed.borrow();
+                assert!(
+                    text.contains("old.html") && text.contains(&option),
+                    "{case}: {text}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(folder.join("old.html")).unwrap(),
+                    "old",
+                    "{case}"
+                );
             }
         }
     }

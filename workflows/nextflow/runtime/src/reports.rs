@@ -218,8 +218,8 @@ impl Reports {
     }
 
     /// Keeps the reports of an earlier run, unless the `overwrite` of their scope is set: as in
-    /// Nextflow, the run goes on without a new trace, and does not start for another report.
-    pub fn keep_earlier(&mut self, host: &mut dyn Host) -> Result<(), String> {
+    /// Nextflow, the run goes on without writing a new report and warns.
+    pub fn keep_earlier(&mut self, host: &mut dyn Host) {
         for (kind, target, overwrite) in std::mem::take(&mut self.wanted) {
             if overwrite || !target.exists() {
                 self.wanted.push((kind, target, overwrite));
@@ -236,12 +236,8 @@ impl Reports {
                  config to replace it",
                 target.display()
             );
-            match kind {
-                Kind::Trace => host.print(&format!("WARN: {message}\n")),
-                _ => return Err(message),
-            }
+            host.print(&format!("WARN: {message}\n"));
         }
-        Ok(())
     }
 
     /// Tells the observers that the run starts, with its options, its processes and where

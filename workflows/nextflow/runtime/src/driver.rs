@@ -670,7 +670,7 @@ impl Nextflow {
         let launch_dir = launch_folder(self.settings.host.as_ref());
         if let Some(reports) = &mut self.reports {
             let host = self.settings.host.as_mut();
-            reports.keep_earlier(host).map_err(DriverError::new)?;
+            reports.keep_earlier(host);
             let repository = self.settings.repository.as_ref();
             reports.run_started(options, &launch_dir, processes, repository);
         }
@@ -767,7 +767,7 @@ impl Driver for Nextflow {
             notes: &mut self.notes,
         };
         if let Some(reports) = &mut self.reports {
-            reports.keep_earlier(&mut host).map_err(DriverError::new)?;
+            reports.keep_earlier(&mut host);
         }
         let (run, requests) = Run::start_retained(&loaded.module, &options, &mut host);
         // Observers hear the start once the network is built, so they get the process graph.

@@ -274,3 +274,38 @@ fn writes_cwl_outputs() {
     let sorted = std::fs::metadata(work.join("sorted.txt")).expect("the output");
     assert!(!sorted.permissions().readonly());
 }
+
+/// A `cwl:` rule with `repeat()` is refused before its old outputs are removed.
+#[test]
+fn refuses_repeated_cwl() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let work = folder.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("sort.cwl"), TOOL).expect("a tool");
+    std::fs::write(work.join("test.txt"), "b 2\na 1\n").expect("an input");
+    std::fs::write(work.join("sorted.txt"), "old\n").expect("an old output");
+    std::fs::write(
+        work.join("Snakefile"),
+        "rule all:\n    input: 'sorted.txt'\nrule a:\n    input: input=['test.txt']\n    output: output='sorted.txt'\n    benchmark: repeat('times.tsv', 3)\n    params: key=['2']\n    cwl: 'sort.cwl'\n",
+    )
+    .expect("a Snakefile");
+    let launch = Launch {
+        target: work.clone(),
+        scratch: folder.path().join("scratch"),
+        forceall: true,
+        ..Launch::default()
+    };
+    let options = snakemake_runtime::RunSettings {
+        shared_workdir: true,
+        ..Default::default()
+    };
+    let mut driver = snakemake_runtime::driver_with_options(&launch, Default::default(), options)
+        .expect("a driver");
+    let error = driver.start().unwrap_err();
+    assert!(error.unsupported, "{error}");
+    assert!(error.message.contains("repeat()"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("sorted.txt")).expect("old output kept"),
+        "old\n"
+    );
+}

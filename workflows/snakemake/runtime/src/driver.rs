@@ -1003,6 +1003,16 @@ impl Session {
             self.kept.extend(own.filter(|file| !read(file)));
         }
         self.roots = roots;
+        let cwl: Vec<usize> = (self.order.iter().copied())
+            .filter(|job| {
+                self.needrun.get(job).copied().unwrap_or(false)
+                    && matches!(
+                        planner.rules[planner.jobs[*job].rule].action,
+                        crate::rule::Action::Cwl(_)
+                    )
+            })
+            .collect();
+        self.check_repeats(&cwl)?;
         Ok(())
     }
 

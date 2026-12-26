@@ -1381,6 +1381,10 @@ impl WirDriver {
                     self.progress.finishing = true;
                     (self.progress).end(at, Status::Failed, Map::new(), failed(why));
                 }
+                Ending::Stopping(why) => {
+                    self.progress.stopping = true;
+                    (self.progress).end(at, Status::Failed, Map::new(), failed(why));
+                }
                 Ending::Failed(why) => {
                     self.progress
                         .end(at, Status::Failed, Map::new(), failed(why))
@@ -2000,7 +2004,9 @@ impl Driver for WirDriver {
     /// A failure that no dependency waits for stops new ops unless the run keeps going; a
     /// block that drains stops new tasks of the whole run, as it would alone.
     fn draining(&self) -> bool {
-        (!self.launch.keep_going && (!self.progress.failures.is_empty() || self.progress.finishing))
+        let progress = &self.progress;
+        let ending = !progress.failures.is_empty() || progress.finishing || progress.stopping;
+        (ending && !self.launch.keep_going)
             || self.children.iter().any(|(_, child)| child.draining())
     }
 }

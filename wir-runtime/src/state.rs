@@ -58,6 +58,8 @@ pub struct Progress {
     pub failures: Vec<String>,
     /// Whether a failed process lets its running rounds end instead of cancelling them.
     pub finishing: bool,
+    /// Whether a failed process stops the whole run, also from inside a call.
+    pub stopping: bool,
     defs: Vec<TypeDef>,
     /// The nodes that may handle a failure of a node with a status, once they succeed: a
     /// `handles` of theirs, or an `after` dependency on that status.
@@ -102,6 +104,7 @@ impl Progress {
             omitted: Vec::new(),
             failures: Vec::new(),
             finishing: false,
+            stopping: false,
             defs,
             candidates: HashMap::new(),
             held: Vec::new(),
@@ -452,7 +455,7 @@ impl Progress {
 
     /// Moves fatal inner failures into `failures` when finishing before a call could close.
     pub fn promote_inner(&mut self) {
-        if !self.finishing || !self.failures.is_empty() {
+        if !(self.finishing || self.stopping) || !self.failures.is_empty() {
             return;
         }
         let fatal: Vec<String> = self

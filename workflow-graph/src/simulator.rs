@@ -529,36 +529,56 @@ pub fn file_name(pattern: &str) -> String {
     name
 }
 
-/// First balanced `{a,b}` group in `pattern` with at least one top-level comma.
+/// First balanced `{a,b}` group in `pattern` with at least one top-level comma, skipping
+/// bracketed character classes like `[{]`.
 fn brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
-    let mut start = 0;
-    while let Some(offset) = pattern[start..].find('{') {
-        let open = start + offset;
-        let mut depth = 0;
-        let mut choices = Vec::new();
-        let mut from = open + 1;
-        for (inner, character) in pattern[open..].char_indices() {
-            let index = open + inner;
-            match character {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        choices.push(&pattern[from..index]);
-                        if choices.len() > 1 {
-                            return Some((open, index, choices));
-                        }
-                        break;
-                    }
+    let bytes = pattern.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'[' => {
+                if let Some(end) = pattern[index + 1..].find(']') {
+                    index += end + 2;
+                    continue;
                 }
-                ',' if depth == 1 => {
-                    choices.push(&pattern[from..index]);
-                    from = index + 1;
-                }
-                _ => {}
             }
+            b'{' => {
+                let open = index;
+                let mut depth = 1usize;
+                let mut choices = Vec::new();
+                let mut from = open + 1;
+                let mut cursor = open + 1;
+                while cursor < bytes.len() {
+                    match bytes[cursor] {
+                        b'[' => {
+                            if let Some(end) = pattern[cursor + 1..].find(']') {
+                                cursor += end + 2;
+                                continue;
+                            }
+                        }
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                choices.push(&pattern[from..cursor]);
+                                if choices.len() > 1 {
+                                    return Some((open, cursor, choices));
+                                }
+                                break;
+                            }
+                        }
+                        b',' if depth == 1 => {
+                            choices.push(&pattern[from..cursor]);
+                            from = cursor + 1;
+                        }
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+            }
+            _ => {}
         }
-        start = open + 1;
+        index += 1;
     }
     None
 }
@@ -655,5 +675,19 @@ mod tests {
             );
         }
         assert_eq!(super::file_name("{a,{b,c}}.txt"), "a.txt");
+    }
+
+    #[test]
+    fn skips_bracketed_braces() {
+        assert_eq!(super::file_name("[{]a,b}.txt"), "{a,b}.txt");
+        assert!(super::glob_matches("[{]a,b}.txt", "{a,b}.txt"));
+        assert!(!super::glob_matches("[{]a,b}.txt", "a.txt"));
+        assert_eq!(super::file_name("{[{],b}.txt"), "{.txt");
+        assert!(super::glob_matches("{[{],b}.txt", "{.txt"));
+        assert!(super::glob_matches("{[{],b}.txt", "b.txt"));
+        assert_eq!(super::file_name("{[}],[,],x}.txt"), "}.txt");
+        assert!(super::glob_matches("{[}],[,],x}.txt", "}.txt"));
+        assert!(super::glob_matches("{[}],[,],x}.txt", ",.txt"));
+        assert_eq!(super::file_name("[a-z]{1,2}.txt"), "a1.txt");
     }
 }

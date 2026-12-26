@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, Interpreter};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, Interpreter, RemoteState};
 use nextflow_evaluator::lowered::{Module, Process};
 use nextflow_evaluator::value::{PathValue, Value};
 use nextflow_plugins::observer;
@@ -600,6 +600,10 @@ impl Host for Printed<'_> {
 
     fn metadata(&mut self, path: &PathValue) -> Result<Option<FileMetadata>, Error> {
         self.base.metadata(path)
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        self.base.remote_state(path)
     }
 
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {

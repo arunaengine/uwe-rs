@@ -757,7 +757,7 @@ impl Binding {
             },
             directives,
             staged: frame.staged.clone(),
-            input_digest: crate::hash::input_digest(&self.process, &values),
+            input_digest: crate::hash::input_digest(&self.process, &values, interpreter.host()),
             values: values.clone(),
             declared: rendered.outputs.iter().map(declared).collect(),
             input_environment: frame.input_environment.clone(),
@@ -1025,7 +1025,7 @@ impl ProcessNode {
                 self.finish_if_done(context)
             }
             Strategy::Finish => {
-                context.fail(error);
+                context.drain(error);
                 self.finish_if_done(context)
             }
             // A run that keeps going goes on as if the task was ignored, and fails at its end.

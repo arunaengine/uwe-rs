@@ -510,7 +510,7 @@ impl Reports {
         }
         std::fs::create_dir_all(folder)?;
         let mut deliveries = Vec::new();
-        for (kind, target, _) in &self.wanted {
+        for (kind, target, overwrite) in &self.wanted {
             let text = match kind {
                 Kind::Trace => self.trace(),
                 Kind::Timeline => self.timeline(),
@@ -526,7 +526,7 @@ impl Reports {
                 location: written.to_string_lossy().into_owned(),
                 target: target.to_string_lossy().into_owned(),
                 mode: DeliveryMode::Copy,
-                overwrite: true,
+                overwrite: *overwrite,
             });
         }
         Ok(deliveries)

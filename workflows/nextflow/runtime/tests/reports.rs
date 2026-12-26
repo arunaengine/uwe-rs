@@ -341,3 +341,38 @@ fn keeps_earlier_reports() {
         }
     }
 }
+
+/// Report deliveries carry the scope's `overwrite` flag so a report cannot replace a file
+/// created during the run when `overwrite` is false.
+#[test]
+fn keeps_overwrite_setting() {
+    for kind in ["trace", "timeline", "report", "dag"] {
+        for (setting, expected) in [("", false), ("overwrite = false", false), ("overwrite = true", true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let folder = directory.path();
+            std::fs::write(folder.join("main.nf"), PIPELINE).unwrap();
+            let config = format!(
+                "{kind} {{\n    enabled = true\n    file = 'new.html'\n    {setting}\n}}\n"
+            );
+            std::fs::write(folder.join("nextflow.config"), config).unwrap();
+            let settings = nextflow_runtime::driver::Settings {
+                host: Box::new(Printed(folder.to_owned(), Default::default())),
+                ..Default::default()
+            };
+            let launch = Launch {
+                target: folder.to_owned(),
+                scratch: folder.join("scratch"),
+                ..Launch::default()
+            };
+            let mut driver = nextflow_runtime::driver::Nextflow::new(&launch, settings).unwrap();
+            let mut executor = Simulator::new(folder.join("simulator"));
+            let mut deliveries = Deliveries::default();
+            let execution = Engine::new(&mut executor)
+                .observer(&mut deliveries)
+                .run("main.nf", &mut driver);
+            assert!(execution.error.is_none(), "{kind}, {setting}: {:?}", execution.error);
+            assert_eq!(deliveries.0.len(), 1, "{kind}, {setting}");
+            assert_eq!(deliveries.0[0].overwrite, expected, "{kind}, {setting}");
+        }
+    }
+}

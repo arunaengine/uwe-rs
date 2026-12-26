@@ -347,19 +347,19 @@ impl Planner {
     }
 
     fn exists(&self, interpreter: &Interpreter, file: &str) -> bool {
-        let made = self.fixed.iter().any(|job| {
-            !self.running.contains(job)
-                && self.jobs[*job]
-                    .output
-                    .values
-                    .iter()
-                    .any(|value| value.as_str() == Some(file))
-        });
-        if !made && crate::metadata::is_undelivered(interpreter, file) {
+        let path = interpreter.host.resolve(file);
+        if interpreter.host.stat(&path).is_none() {
             return false;
         }
-        let path = interpreter.host.resolve(file);
-        interpreter.host.stat(&path).is_some()
+        !crate::metadata::is_undelivered(interpreter, file)
+            || self.fixed.iter().any(|job| {
+                !self.running.contains(job)
+                    && self.jobs[*job]
+                        .output
+                        .values
+                        .iter()
+                        .any(|value| value.as_str() == Some(file))
+            })
     }
 
     fn has_incomplete(&self, interpreter: &Interpreter, root: usize) -> bool {

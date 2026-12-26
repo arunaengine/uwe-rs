@@ -1388,7 +1388,8 @@ impl Hook {
     fn check_wildcards(&self, rule: &Rule) -> Result<(), Error> {
         let mut expected: Option<Vec<String>> = None;
         let mut products: Vec<String> = Vec::new();
-        for value in rule.output.values.iter().chain(rule.log.values.iter()) {
+        let files = rule.output.values.iter().chain(rule.log.values.iter());
+        for value in files.chain(&rule.benchmark) {
             if let Some(text) = value.as_str() {
                 products.push(text.to_owned());
             }

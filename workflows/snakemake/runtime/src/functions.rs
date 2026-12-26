@@ -184,6 +184,15 @@ fn flag_function(name: &'static str) -> Value {
             ));
         }
         let flag_name = if name == "temporary" { "temp" } else { name };
+        if [("temp", "protected"), ("protected", "temp")]
+            .iter()
+            .any(|(new, old)| flag_name == *new && value.tag(old).is_some())
+        {
+            return Err(Error::new(
+                "SyntaxError",
+                "Protected and temporary flags are mutually exclusive.",
+            ));
+        }
         flag(interpreter, &value, flag_name, Value::Bool(true))
     })
 }

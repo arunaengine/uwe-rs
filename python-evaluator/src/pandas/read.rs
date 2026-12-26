@@ -15,7 +15,7 @@ use crate::interpreter::Interpreter;
 use crate::value::{Args, Value};
 
 /// The texts that pandas reads as missing values by default.
-const DEFAULT_MISSING: &[&str] = &[
+pub(super) const DEFAULT_MISSING: &[&str] = &[
     "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
     "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null",
 ];
@@ -190,12 +190,19 @@ pub(super) fn read(
             return Err(Error::unsupported(format!("pandas.read_csv {name}")));
         }
     }
-    if let Some(engine) = args.take_keyword("engine")
-        && !engine.is_none()
-        && engine.as_str() != Some("c")
-    {
-        return Err(Error::unsupported("pandas.read_csv engine"));
-    }
+    let python_engine = match args.take_keyword("engine") {
+        Some(engine) if !engine.is_none() => match engine.as_str() {
+            Some("c" | "pyarrow") => false,
+            Some("python" | "python-fast") => true,
+            _ => {
+                return Err(Error::value_error(format!(
+                    "The 'engine' option is not supported with the value {}",
+                    crate::format::plain_repr(&engine)
+                )));
+            }
+        },
+        _ => false,
+    };
     for name in ["parse_dates", "date_format", "iterator", "chunksize"] {
         if let Some(value) = args.take_keyword(name) {
             let requested = if name == "chunksize" || name == "date_format" {
@@ -243,15 +250,20 @@ pub(super) fn read(
         Error::type_error("read_csv() missing 1 required positional argument: 'filepath_or_buffer'")
     })?;
     let text = source_text(interpreter, &source, &encoding, &errors)?;
+    let comment = text_option(interpreter, args.take_keyword("comment"))?
+        .and_then(|text| text.chars().next());
     let separator = match args
         .take_keyword("sep")
         .or_else(|| args.take_keyword("delimiter"))
     {
-        Some(value) if value.is_none() => Some(
-            crate::modules::csv::sniff_delimiter(&text, "\t,;| ")
-                .unwrap_or(',')
-                .to_string(),
-        ),
+        Some(value) if value.is_none() => {
+            let sample: Vec<&str> = (text.lines())
+                .filter(|line| comment.is_none_or(|comment| !line.starts_with(comment)))
+                .collect();
+            crate::modules::csv::sniff_delimiter(&sample.join("\n"), "\t,;| ")
+                .or(Some(','))
+                .map(String::from)
+        }
         Some(value) => Some(interpreter.to_str(&value)?),
         None => None,
     };
@@ -310,12 +322,11 @@ pub(super) fn read(
         None | Some(Value::Int(0)) => quote,
         Some(_) => return Err(Error::unsupported("pandas.read_csv quoting mode")),
     };
-    let comment = text_option(interpreter, args.take_keyword("comment"))?
-        .and_then(|text| text.chars().next());
     let options = Options {
         separator,
         quote,
         comment,
+        python_engine,
         header,
         names,
         skip_rows,

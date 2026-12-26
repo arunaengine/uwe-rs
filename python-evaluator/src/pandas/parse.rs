@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::read::DEFAULT_MISSING;
 use super::{DtypeKind, nan};
 use crate::error::Error;
 use crate::value::Value;
@@ -18,6 +19,9 @@ pub(super) struct Options {
     pub(super) separator: Separator,
     pub(super) quote: Option<char>,
     pub(super) comment: Option<char>,
+    /// Python's engine splits a row first and cuts it at the first field with a comment, also
+    /// inside quotes.
+    pub(super) python_engine: bool,
     pub(super) header: Option<usize>,
     pub(super) names: Option<Vec<Value>>,
     pub(super) skip_rows: Vec<usize>,
@@ -51,6 +55,17 @@ fn fields(record: &str, options: &Options) -> Vec<String> {
             *field = field.trim_start().to_owned();
         }
     }
+    if options.python_engine
+        && let Some(comment) = options.comment
+        && let Some(index) = fields
+            .iter()
+            .position(|field| field.contains(comment) && !DEFAULT_MISSING.contains(&field.as_str()))
+    {
+        let kept = fields[index].split(comment).next().unwrap_or_default();
+        let kept = Some(kept.to_owned()).filter(|kept| !kept.is_empty());
+        fields.truncate(index);
+        fields.extend(kept);
+    }
     fields
 }
 
@@ -71,7 +86,7 @@ fn records(text: &str, options: &Options) -> Vec<(usize, String)> {
         let mut characters = line.chars().peekable();
         let mut commented = false;
         while let Some(character) = characters.next() {
-            if !quoted && Some(character) == options.comment {
+            if !quoted && !options.python_engine && Some(character) == options.comment {
                 commented = true;
                 break;
             }
@@ -132,6 +147,12 @@ pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
     let mut rows: Vec<(usize, Vec<String>)> = records
         .iter()
         .map(|(line, record)| (*line, fields(record, options)))
+        .filter(|(_, fields)| {
+            // Python's engine drops a row of which nothing is left before the comment.
+            !options.python_engine
+                || fields.len() > 1
+                || (fields.iter()).any(|field| !options.skip_blank || !field.trim().is_empty())
+        })
         .collect();
     // A file without any line has no columns, with or without a header row.
     if rows.is_empty() && options.names.is_none() {

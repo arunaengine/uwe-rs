@@ -56,7 +56,6 @@ fn rejects_csv_options() {
         "lineterminator=';'",
         "on_bad_lines='skip'",
         "compression='zip'",
-        "engine='pyarrow'",
         "dtype_backend='pyarrow'",
         "header=[0, 1]",
         "quoting=2",
@@ -66,6 +65,57 @@ fn rejects_csv_options() {
         assert!(error.is_unsupported(), "{option}: {error}");
     }
     assert!(evaluate("import pandas as pd\nfrom io import StringIO\npd.read_csv(StringIO('date\\n2026\\n'), parse_dates=False, chunksize=None, iterator=False)\n").is_ok());
+}
+
+#[test]
+fn accepts_csv_engines() {
+    for engine in ["None", "'c'", "'python'", "'python-fast'", "'pyarrow'"] {
+        let output = evaluate(&format!(
+            "import pandas as pd\nfrom io import StringIO\nf = pd.read_csv(StringIO('a,b\\n1,2\\n'), engine={engine})\nprint(f['a'].tolist(), f['b'].tolist())\n"
+        ))
+        .unwrap_or_else(|error| panic!("engine={engine}: {error}"));
+        assert_eq!(output, "[1] [2]\n", "engine={engine}");
+    }
+    let output = evaluate(
+        "import pandas as pd\nfrom io import StringIO\nf = pd.read_csv(StringIO('a::b\\n1::2\\n'), sep='::', engine='python')\nprint(f['a'].tolist(), f['b'].tolist())\n",
+    )
+    .expect("regex separator with python engine");
+    assert_eq!(output, "[1] [2]\n");
+    // Only Python's engine cuts a comment inside quotes, with the rest of the row.
+    for (engine, read) in [("c", "['A#1'] ['x']\n"), ("python", "['A'] [nan]\n")] {
+        let output = evaluate(&format!(
+            "import pandas as pd\nfrom io import StringIO\nf = pd.read_csv(StringIO('a,b\\n\"A#1\",x # y\\n'), engine='{engine}', comment='#')\nprint(f['a'].tolist(), [str(b).strip() if isinstance(b, str) else b for b in f['b']])\n"
+        ))
+        .unwrap_or_else(|error| panic!("engine={engine}: {error}"));
+        assert_eq!(output, read, "engine={engine}");
+    }
+    // The rows that pandas 3.1.2 reads with Python's engine from tables with comments.
+    let output = evaluate(
+        r##"
+import pandas as pd
+from io import StringIO
+for text, sep in [
+    ('a,b,c\nS1,"#N/A",x\nS2,#N/A,y # z\n', ','),
+    ('# "first\na,b # c\n"#off",x\nS2,y\n #n\n', ','),
+    ('# x, y\na\tb\nS1\tx\n', None),
+    ('a\tb\tc\nS1\t"#N/A"\tx\n', None),
+]:
+    f = pd.read_csv(StringIO(text), engine='python', comment='#', sep=sep)
+    print([[str(value).strip() for value in f[name].tolist()] for name in f.columns])
+"##,
+    )
+    .expect("comments with python engine");
+    assert_eq!(
+        output,
+        "[['S1', 'S2'], ['nan', 'nan'], ['x', 'y']]\n[['S2'], ['y']]\n[['S1'], ['x']]\n[['S1'], ['nan'], ['x']]\n"
+    );
+    for bad in ["'bogus'", "123"] {
+        let error = evaluate(&format!(
+            "import pandas as pd\nfrom io import StringIO\npd.read_csv(StringIO('a\\n1\\n'), engine={bad})\n"
+        ))
+        .expect_err("unknown engine must fail");
+        assert!(error.is("ValueError"), "{bad}: {error}");
+    }
 }
 
 #[test]

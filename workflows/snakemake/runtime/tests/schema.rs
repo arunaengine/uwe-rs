@@ -217,3 +217,83 @@ fn rejects_invalid_schemas() {
         assert!(error.message.contains("SchemaError:"), "{error}");
     }
 }
+
+#[test]
+fn allows_unused_mistakes() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let cases = [
+        (
+            "properties",
+            "type: object\nproperties:\n  mode: {type: string, default: fast}\n  required: [mode]\n",
+            "{}",
+            "assert config['mode'] == 'fast'",
+            "{'required': 1}",
+        ),
+        (
+            "patternProperties",
+            "type: object\npatternProperties:\n  description: label\n  '^item$': {type: integer}\n",
+            "{'item': 1}",
+            "",
+            "{'description': 1}",
+        ),
+        (
+            "additionalProperties",
+            "type: object\nproperties:\n  box:\n    additionalProperties:\n    patternProperties:\n      '^.*\\\\.tsv$': {type: string}\n",
+            "{'box': 'a.tsv'}",
+            "",
+            "{'box': {'other': 'x'}}",
+        ),
+        (
+            "items",
+            "type: object\nproperties:\n  tags:\n    items:\n",
+            "{'tags': []}",
+            "",
+            "{'tags': [1]}",
+        ),
+        (
+            "not",
+            "type: object\nproperties:\n  flag:\n    not: bad\n",
+            "{}",
+            "",
+            "{'flag': 1}",
+        ),
+        (
+            "anyOf",
+            "anyOf:\n  - bad\n  - type: object\n    properties:\n      count: {type: integer, default: 7}\n",
+            "{}",
+            "assert config['count'] == 7",
+            "{'count': 'no'}",
+        ),
+    ];
+    for (name, schema, good, check, bad) in cases {
+        std::fs::write(folder.path().join("schema.yaml"), schema).expect("a schema");
+        let snakefile = format!(
+            "from snakemake.utils import validate\nconfig.clear()\nconfig.update({good})\nvalidate(config, 'schema.yaml')\n{check}\nrule a:\n    output: 'o'\n    shell: 'touch o'\n"
+        );
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("a Snakefile");
+        let launch = Launch {
+            target: folder.path().to_owned(),
+            simulated: true,
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let inputs = driver
+            .inputs()
+            .unwrap_or_else(|error| panic!("{name} unused failed: {error}"))
+            .expect("inputs");
+        assert_eq!(input_schema::valid(&inputs.schema), Ok(()), "{name}");
+        assert_eq!(input_schema::check(&inputs, false), [], "{name}");
+        let snakefile = format!(
+            "from snakemake.utils import validate\nconfig.clear()\nconfig.update({bad})\nvalidate(config, 'schema.yaml')\nrule a:\n    output: 'o'\n    shell: 'touch o'\n"
+        );
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("a Snakefile");
+        let error = snakemake_runtime::driver(&launch)
+            .expect("a driver")
+            .start()
+            .expect_err(&format!("{name} used must fail"));
+        assert!(
+            error.message.contains("Error validating config file."),
+            "{name}: {error}"
+        );
+    }
+}

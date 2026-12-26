@@ -223,6 +223,9 @@ fn resolve_ref(context: &Context, reference: &str) -> Option<(Json, Context)> {
 }
 
 fn json_type_matches(interpreter: &mut Interpreter, schema: &Json, instance: &Value) -> bool {
+    if !schema.is_object() {
+        return matches!(schema, Json::Bool(true));
+    }
     let Some(kind) = schema.get("type") else {
         return true;
     };
@@ -356,6 +359,20 @@ fn set_defaults(
 
 /// Builds a validator for a schema, as Draft 2020-12 like Snakemake, else by its `$schema`.
 fn validator(schema: &Json, files: FileRetriever) -> Result<jsonschema::Validator, String> {
+    match build_validator(schema, files.clone()) {
+        Ok(validator) => Ok(validator),
+        Err(first) => {
+            let mut repaired = schema.clone();
+            if replace_non_schemas(&mut repaired) {
+                build_validator(&repaired, files)
+            } else {
+                Err(first)
+            }
+        }
+    }
+}
+
+fn build_validator(schema: &Json, files: FileRetriever) -> Result<jsonschema::Validator, String> {
     let strict = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
         .with_retriever(files.clone())
@@ -366,6 +383,82 @@ fn validator(schema: &Json, files: FileRetriever) -> Result<jsonschema::Validato
             .with_retriever(files)
             .build(schema)
             .map_err(|error| format!("SchemaError: {error}")),
+    }
+}
+
+/// Replaces non-schema values at schema positions with `false` (or `true` under `not`),
+/// so broken parts fail only when a value reaches them, as in Python's `jsonschema`.
+fn replace_non_schemas(node: &mut Json) -> bool {
+    let Json::Object(map) = node else {
+        return false;
+    };
+    let mut changed = false;
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    ] {
+        if let Some(Json::Object(entries)) = map.get_mut(key) {
+            for sub in entries.values_mut() {
+                changed |= repair_schema(sub, false);
+            }
+        }
+    }
+    for key in [
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "propertyNames",
+        "if",
+        "then",
+        "else",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+    ] {
+        if let Some(sub) = map.get_mut(key) {
+            changed |= repair_schema(sub, false);
+        }
+    }
+    if let Some(sub) = map.get_mut("not") {
+        changed |= repair_schema(sub, true);
+    }
+    if let Some(sub) = map.get_mut("items") {
+        match sub {
+            Json::Array(list) => {
+                for item in list {
+                    changed |= repair_schema(item, false);
+                }
+            }
+            other => changed |= repair_schema(other, false),
+        }
+    }
+    for key in ["prefixItems", "allOf", "anyOf", "oneOf"] {
+        if let Some(Json::Array(list)) = map.get_mut(key) {
+            for item in list {
+                changed |= repair_schema(item, false);
+            }
+        }
+    }
+    if let Some(Json::Object(entries)) = map.get_mut("dependencies") {
+        for sub in entries.values_mut() {
+            if !sub.is_array() {
+                changed |= repair_schema(sub, false);
+            }
+        }
+    }
+    changed
+}
+
+fn repair_schema(value: &mut Json, fallback: bool) -> bool {
+    match value {
+        Json::Object(_) => replace_non_schemas(value),
+        Json::Bool(_) => false,
+        _ => {
+            *value = Json::Bool(fallback);
+            true
+        }
     }
 }
 

@@ -81,6 +81,14 @@ fn accepts_csv_engines() {
     )
     .expect("regex separator with python engine");
     assert_eq!(output, "[1] [2]\n");
+    // Only Python's engine cuts a comment inside quotes, with the rest of the row.
+    for (engine, read) in [("c", "['A#1'] ['x']\n"), ("python", "['A'] [nan]\n")] {
+        let output = evaluate(&format!(
+            "import pandas as pd\nfrom io import StringIO\nf = pd.read_csv(StringIO('a,b\\n\"A#1\",x # y\\n'), engine='{engine}', comment='#')\nprint(f['a'].tolist(), [str(b).strip() if isinstance(b, str) else b for b in f['b']])\n"
+        ))
+        .unwrap_or_else(|error| panic!("engine={engine}: {error}"));
+        assert_eq!(output, read, "engine={engine}");
+    }
     for bad in ["'bogus'", "123"] {
         let error = evaluate(&format!(
             "import pandas as pd\nfrom io import StringIO\npd.read_csv(StringIO('a\\n1\\n'), engine={bad})\n"

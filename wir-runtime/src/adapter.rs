@@ -170,6 +170,11 @@ pub trait TaskAdapter {
     fn settled(&self) -> u64 {
         0
     }
+
+    /// Why a run that ended well still fails, like Nextflow's with `workflow.failOnIgnore`.
+    fn refused(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What an adapter opens with: the source context of its first op and the run around it.
@@ -529,6 +534,11 @@ impl Dialects {
         (self.opened.iter())
             .map(|opened| opened.adapter.settled())
             .sum()
+    }
+
+    /// Why an adapter fails a run that ended well.
+    pub fn refused(&self) -> Option<String> {
+        (self.opened.iter()).find_map(|opened| opened.adapter.refused())
     }
 
     /// The first task of an adapter that failed for good, by its id in the run, with what

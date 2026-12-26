@@ -74,6 +74,8 @@ pub struct Adapter {
     notes: Vec<Note>,
     /// The first task that failed for good, with the trace that an `onError` handler gets.
     failed: Option<(workflow_graph::TaskId, Json)>,
+    /// The first ignored failure of a task.
+    ignored: Option<String>,
 }
 
 /// What a run tells its handlers of itself: its start in milliseconds since the epoch, the
@@ -105,6 +107,7 @@ impl Adapter {
             flights: HashMap::new(),
             notes: Vec::new(),
             failed: None,
+            ignored: None,
         };
         let (module, params) = (adapter.module.clone(), adapter.options.config.params());
         adapter.interpret(|interpreter| {
@@ -171,6 +174,12 @@ impl Adapter {
     /// The first task that failed for good, with its trace as an `onError` handler gets it.
     pub fn failed_task(&self) -> Option<(workflow_graph::TaskId, &Json)> {
         self.failed.as_ref().map(|(id, trace)| (*id, trace))
+    }
+
+    /// The ignored failure that fails a run at its end with `workflow.failOnIgnore`.
+    pub fn refused(&self) -> Option<&str> {
+        let refuses = crate::workflow::property(&self.workflow, "failOnIgnore").truth();
+        self.ignored.as_deref().filter(|_| refuses)
     }
 
     /// Takes the outcome of an attempt that [`Adapter::prepare`] or a retry asked for.
@@ -291,6 +300,7 @@ impl Adapter {
             Retry,
         }
         let mut trace = None;
+        let mut ignored = None;
         let next = self.interpret(|interpreter| {
             let failure = match binding.collect(interpreter, &mut flight, &mut outcome)? {
                 Collected::Values { mut values, files } => {
@@ -335,6 +345,7 @@ impl Adapter {
                 }
                 Strategy::Ignore => {
                     interpreter.print(&format!("NOTE: {message} -- Error is ignored\n"));
+                    ignored = Some(message.clone());
                     Next::Done(Completed::Ignored(message))
                 }
                 _ => {
@@ -350,6 +361,7 @@ impl Adapter {
             let id = workflow_graph::TaskId(outcome.id.0);
             self.failed.get_or_insert((id, trace));
         }
+        self.ignored = self.ignored.take().or(ignored);
         if let Next::Done(completed) = next {
             return Ok(completed);
         }

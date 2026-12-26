@@ -91,6 +91,8 @@ pub(crate) fn metadata(options: &Options, launch_dir: &str) -> Value {
         .container_engine
         .as_deref()
         .map_or(Value::Null, Value::string);
+    let fail_on_ignore =
+        (options.config.get(&["workflow", "failOnIgnore"])).is_some_and(|value| value.truth());
     let stats = [
         "succeededCount",
         "cachedCount",
@@ -134,7 +136,7 @@ pub(crate) fn metadata(options: &Options, launch_dir: &str) -> Value {
         (text("stubRun"), Value::Boolean(options.stub)),
         (text("resume"), Value::Boolean(options.resume)),
         (text("preview"), Value::Boolean(false)),
-        (text("failOnIgnore"), Value::Boolean(false)),
+        (text("failOnIgnore"), Value::Boolean(fail_on_ignore)),
         (text("manifest"), manifest),
         (text("nextflow"), nextflow()),
         (text("stats"), Value::map(stats)),

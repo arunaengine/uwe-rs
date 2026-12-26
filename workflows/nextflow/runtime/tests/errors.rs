@@ -139,6 +139,18 @@ fn empties_ignored_outputs() {
     assert_eq!(ran, [("FIRST".to_owned(), 1, None)]);
 }
 
+/// With `workflow.failOnIgnore` the other tasks run to the end, and then the run fails.
+#[test]
+fn fails_ignored_runs() {
+    let config = "process.errorStrategy = 'ignore'\nworkflow.failOnIgnore = true\n";
+    let (error, ran) = run_pipeline(BRANCHES, config, &[("FAIL", 1, 3)], false);
+    let error = error.expect("an error");
+    assert!(error.contains("`FAIL` terminated"), "{error}");
+    assert_eq!(steps(&ran), ["FAIL", "SLOW", "LATER"]);
+    let (error, _) = run(config, &[]);
+    assert_eq!(error, None, "no task was ignored");
+}
+
 #[test]
 fn drains_finishing_tasks() {
     let config = "process.errorStrategy = 'finish'\n";

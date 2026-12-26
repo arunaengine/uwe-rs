@@ -1849,7 +1849,12 @@ impl Driver for WirDriver {
             }
             self.results = Some(results);
         }
-        let problems = self.run_hooks(None);
+        let mut problems = self.run_hooks(None);
+        if let Some(why) = self.dialects.refused() {
+            // As in Nextflow, no error hook runs for a failure that was ignored.
+            self.hooked.1 = true;
+            problems.push(why);
+        }
         match problems.is_empty() {
             true => Ok(()),
             false => Err(DriverError::new(problems.join("; "))),

@@ -461,6 +461,10 @@ impl TaskAdapter for Tasks {
         self.settled
     }
 
+    fn refused(&self) -> Option<String> {
+        self.adapter.refused().map(str::to_owned)
+    }
+
     fn failed_task(&self) -> Option<(TaskId, Json)> {
         let (id, trace) = self.adapter.failed_task()?;
         Some((id, trace.clone()))

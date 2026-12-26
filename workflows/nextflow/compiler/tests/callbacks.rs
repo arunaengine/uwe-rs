@@ -54,7 +54,16 @@ impl Executor for Exiting {
 }
 
 /// What the ops of the pipeline in `folder` printed in a run by `executor`.
-fn printed_by(folder: &Path, (inputs, run): (&str, &str), executor: &mut dyn Executor) -> String {
+fn printed_by(folder: &Path, given: (&str, &str), executor: &mut dyn Executor) -> String {
+    ended_by(folder, given, executor).0
+}
+
+/// What the ops of [`printed_by`] printed, and the error of the run.
+fn ended_by(
+    folder: &Path,
+    (inputs, run): (&str, &str),
+    executor: &mut dyn Executor,
+) -> (String, Option<String>) {
     let launch = |target: &Path| Launch {
         target: target.to_owned(),
         scratch: folder.join("scratch"),
@@ -85,9 +94,10 @@ fn printed_by(folder: &Path, (inputs, run): (&str, &str), executor: &mut dyn Exe
     };
     let mut driver = wir_runtime::WirDriver::new(&run, wir).unwrap();
     // A failed run prints too, like its `onError` handlers.
-    let _ = execute("callbacks", &mut driver, executor).into_result();
+    let ended = execute("callbacks", &mut driver, executor).into_result();
     drop(driver);
-    text.lock().unwrap().clone()
+    let text = text.lock().unwrap().clone();
+    (text, ended.err().map(|error| error.to_string()))
 }
 
 const SCRIPT: &str = "def tag() { 'one' }\nworkflow {\n    \
@@ -196,6 +206,33 @@ fn handlers_see_tasks() {
         text.ends_with("error P 3 FAILED 3\n"),
         "the trace of the task: {text}"
     );
+}
+
+/// With `workflow.failOnIgnore` the run fails at its end, after its handlers saw a success, as
+/// in Nextflow 26.04.6.
+#[test]
+fn fails_ignored_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    let script = "process P {\n    errorStrategy 'ignore'\n    script:\n    'true'\n}\n\
+                  workflow {\n    workflow.onComplete {\n        \
+                  println \"complete ${workflow.success} ${workflow.failOnIgnore}\"\n    }\n    \
+                  workflow.onError { println 'error' }\n    P()\n}\n";
+    std::fs::write(folder.join("main.nf"), script).unwrap();
+    std::fs::write(
+        folder.join("nextflow.config"),
+        "workflow.failOnIgnore = true\n",
+    )
+    .unwrap();
+    for (exit, failed) in [(3, true), (0, false)] {
+        let mut executor = Exiting { exit, first: None };
+        let (text, error) = ended_by(folder, ("{}", "ignored"), &mut executor);
+        assert_eq!(text, "complete true true\n", "exit {exit}");
+        assert_eq!(error.is_some(), failed, "exit {exit}: {error:?}");
+        if let Some(error) = error {
+            assert!(error.contains("`P` terminated"), "{error}");
+        }
+    }
 }
 
 #[test]

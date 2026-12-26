@@ -992,6 +992,7 @@ impl ProcessNode {
             }
             Strategy::Ignore => {
                 interpreter.print(&format!("NOTE: {failure} -- Error is ignored\n"));
+                context.ignored.get_or_insert(error);
                 self.finish_if_done(context)
             }
             Strategy::Finish => {

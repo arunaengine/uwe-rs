@@ -112,6 +112,8 @@ pub struct Network {
     next_task: u64,
     pub(crate) succeeded: i64,
     pub(crate) failed_task: Option<Value>,
+    /// The first ignored failure of a task, for `workflow.failOnIgnore`.
+    pub(crate) ignored: Option<Error>,
     /// The name of each file that a finished task made, relative to its work directory, by
     /// its location, for the workflow outputs.
     task_files: HashMap<String, String>,
@@ -144,6 +146,7 @@ pub(crate) struct Context<'n, 'i, 'h> {
     next_task: &'n mut u64,
     pub succeeded: &'n mut i64,
     pub failed_task: &'n mut Option<Value>,
+    pub ignored: &'n mut Option<Error>,
     acceptance: &'n mut HashMap<TaskId, bool>,
     task_files: &'n mut HashMap<String, String>,
     pub interpreter: &'i mut Interpreter<'h>,
@@ -659,6 +662,7 @@ impl Network {
             next_task: &mut self.next_task,
             succeeded: &mut self.succeeded,
             failed_task: &mut self.failed_task,
+            ignored: &mut self.ignored,
             acceptance: &mut self.acceptance,
             task_files: &mut self.task_files,
             interpreter,

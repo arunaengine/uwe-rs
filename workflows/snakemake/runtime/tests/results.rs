@@ -598,3 +598,71 @@ fn exports_target_files() {
         }
     }
 }
+
+/// Snakemake 9.27 keeps the temporary outputs of a target job, unless its rule is the default
+/// target, and removes those that only jobs before it make.
+#[test]
+fn keeps_target_outputs() {
+    let snakefile = "rule first:\n    output: temp('first.txt')\n    shell: 'touch {output}'\nrule named:\n    input: 'before.txt'\n    output: temp('named.txt')\n    shell: 'cp {input} {output}'\nrule before:\n    output: temp('before.txt')\n    shell: 'touch {output}'\n";
+    for (target, expected) in [("named", &["named.txt"][..]), ("first", &[])] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec![target.into()],
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let made = folder.path().join("made");
+        std::fs::create_dir(&made).expect("makes the folder");
+        let workdir = folder.path().canonicalize().expect("the folder");
+        let mut targets = Targets(Vec::new(), workdir);
+        let execution = Engine::new(&mut Quiet(made))
+            .observer(&mut targets)
+            .run("Snakefile", driver.as_mut());
+        assert!(execution.error.is_none(), "{:?}", execution.error);
+        assert_eq!(targets.0, expected, "{target}");
+    }
+}
+
+/// A folder that is asked for by its path is a Directory of the results and of their schema.
+#[test]
+fn exports_target_folders() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let snakefile = "rule all:\n    input: 'made/a'\nrule make:\n    output: directory('made/{name}'), 'notes/{name}.txt'\n    shell: 'mkdir {output}'\n";
+    std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+    let launch = Launch {
+        target: folder.path().into(),
+        targets: vec!["made/a".into(), "notes/a.txt".into()],
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let settings = snakemake_runtime::Settings::default();
+    let options = snakemake_runtime::RunSettings::default();
+    let mut driver = snakemake_runtime::spawn_driver(&launch, settings, options).expect("a driver");
+    let outputs = workflow_graph::Driver::outputs(&mut driver);
+    let schema = outputs.expect("describes the outputs").expect("a schema");
+    let targets = &schema["properties"]["targets"];
+    assert_eq!(
+        targets["const"],
+        serde_json::json!(["made/a", "notes/a.txt"])
+    );
+    let mut simulator = workflow_graph::Simulator::new(folder.path().join("simulator"));
+    let execution = Engine::new(&mut simulator).run("folder", &mut driver);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let exported = driver.exported().expect("the target files");
+    let classes: Vec<_> = (exported["targets"].as_array().expect("a list").iter())
+        .map(|file| file["class"].as_str().expect("a class"))
+        .collect();
+    assert_eq!(classes, ["Directory", "File"], "{exported}");
+    let launch = Launch {
+        targets: vec!["made/a".into()],
+        ..launch
+    };
+    let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+    let schema = driver.outputs().expect("describes the outputs");
+    let items = schema.expect("a schema")["properties"]["targets"]["items"].clone();
+    assert_eq!(items["format"], "directory-path", "{items}");
+}

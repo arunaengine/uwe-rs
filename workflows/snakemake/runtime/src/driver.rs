@@ -961,6 +961,24 @@ impl Session {
             }
             self.remaining.insert(*job, count);
         }
+        // As in Snakemake's `handle_temp`, the temporary outputs of a target job stay, unless its
+        // rule is the default target or a job of the run reads them.
+        for root in &roots {
+            let job = &planner.jobs[*root];
+            if self.state.borrow().default_target.as_ref() == Some(&planner.rules[job.rule].name) {
+                continue;
+            }
+            let read = |file: &String| {
+                let mut readers = self.dependents.get(root).into_iter().flatten();
+                readers.any(|reader| {
+                    self.needrun[reader]
+                        && (planner.jobs[*reader].dependencies.iter())
+                            .any(|(input, _)| input == file)
+                })
+            };
+            let own = job.temporary_files().into_iter();
+            self.kept.extend(own.filter(|file| !read(file)));
+        }
         self.roots = roots;
         Ok(())
     }
@@ -3059,7 +3077,12 @@ impl Session {
         let mut groups = Vec::new();
         for target in &targets {
             if !planner.rules.iter().any(|rule| rule.name == *target) {
-                groups.push((None, vec![(target.clone(), false)], false));
+                let mut made =
+                    (self.order.iter()).flat_map(|job| &planner.jobs[*job].output.values);
+                let directory = made.any(|value| {
+                    value.as_str() == Some(target) && value.tag("directory").is_some()
+                });
+                groups.push((None, vec![(target.clone(), directory)], false));
                 continue;
             }
             let found = (self.roots.iter()).find(|job| {

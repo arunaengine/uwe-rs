@@ -168,6 +168,7 @@ impl Host for Session<'_> {
                 options,
                 base: self,
                 stub: options.stub,
+                strict: false,
                 config: &options.config,
                 output_dir: options.output_dir.clone(),
                 exec_folder: options.exec_folder.clone().map(Rc::from),

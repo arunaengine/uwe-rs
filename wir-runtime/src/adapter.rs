@@ -64,6 +64,10 @@ pub enum Ending {
     Skipped(Map<String, Json>),
     /// Its failure is ignored: its outputs close empty.
     Ignored(String),
+    /// It failed, and the running tasks still end, as with Nextflow's `errorStrategy 'finish'`.
+    Finishing(String),
+    /// It failed, and no other task of the whole run starts, as with Nextflow's default.
+    Stopping(String),
     Failed(String),
     /// It could not run.
     Errored(String),
@@ -169,6 +173,16 @@ pub trait TaskAdapter {
     /// How many tasks it accepted without an attempt, like Nextflow tasks from `storeDir`.
     fn settled(&self) -> u64 {
         0
+    }
+
+    /// Why a run that ended well still fails, like Nextflow's with `workflow.failOnIgnore`.
+    fn refused(&self) -> Option<String> {
+        None
+    }
+
+    /// The target results of a session that ran a workflow, like a Snakemake checkpoint region.
+    fn exported(&self) -> Option<Json> {
+        None
     }
 }
 
@@ -531,6 +545,11 @@ impl Dialects {
             .sum()
     }
 
+    /// Why an adapter fails a run that ended well.
+    pub fn refused(&self) -> Option<String> {
+        (self.opened.iter()).find_map(|opened| opened.adapter.refused())
+    }
+
     /// The first task of an adapter that failed for good, by its id in the run, with what
     /// its language shows of it.
     pub fn failed_task(&self) -> Option<(TaskId, Json)> {
@@ -555,6 +574,13 @@ impl Dialects {
             true => Ok(()),
             false => Err(DriverError::new(problems.join("; "))),
         }
+    }
+
+    /// The target results exported by an opened adapter, if any.
+    pub fn exported(&self) -> Option<Json> {
+        self.opened
+            .iter()
+            .find_map(|opened| opened.adapter.exported())
     }
 
     /// Gives the tasks of an adapter run ids: the same one again for a task it asked for

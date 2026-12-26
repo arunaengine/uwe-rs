@@ -56,6 +56,9 @@ pub struct Placement {
     /// Whether the task runs without network, where the backend can cut it off.
     #[serde(default)]
     pub offline: bool,
+    /// Whether a backend that keeps results of its own may answer the task with one.
+    #[serde(default, skip_serializing_if = "KeptResults::may_answer")]
+    pub kept_results: KeptResults,
     /// How soon the task should start when tasks wait for the machine: the time, in
     /// milliseconds, of the longest chain of work that follows from its step in earlier runs;
     /// 0 when unknown. Tasks with more after them start first, so that the run ends sooner.
@@ -69,6 +72,25 @@ pub struct Placement {
     /// that cannot mount them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<String>,
+}
+
+/// What a backend that keeps results of its own does with them for a task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptResults {
+    /// A kept result answers the task.
+    #[default]
+    Use,
+    /// The task runs, and its result replaces the kept one, as for a retry.
+    Replace,
+    /// The task runs, and its result is not kept, as with Nextflow `cache false`.
+    Ignore,
+}
+
+impl KeptResults {
+    fn may_answer(&self) -> bool {
+        *self == KeptResults::Use
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

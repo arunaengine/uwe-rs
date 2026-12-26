@@ -32,6 +32,8 @@ type Variable = Rc<RefCell<Value>>;
 #[derive(Default)]
 struct RunState {
     options: crate::nextflow::Options,
+    /// The output folder of the run, which `workflow.outputDir` gives.
+    output: Option<PathBuf>,
     adapters: RefCell<HashMap<String, Rc<RefCell<Adapter>>>>,
     modules: RefCell<HashMap<(PathBuf, String), Rc<Module>>>,
     /// The variables of the scripts that callbacks read, by source and name, which all
@@ -67,9 +69,10 @@ impl RunState {
 }
 
 impl ScopeRun {
-    pub fn new(options: crate::nextflow::Options) -> ScopeRun {
+    pub fn new(options: crate::nextflow::Options, output: Option<PathBuf>) -> ScopeRun {
         ScopeRun(Rc::new(RunState {
             options,
+            output,
             ..RunState::default()
         }))
     }
@@ -465,6 +468,7 @@ fn adapter(launching: &Launching) -> Result<Rc<RefCell<Adapter>>, String> {
         configs: launching.configs.clone(),
         inputs: Some(inputs.map_err(|error| error.message)?),
         scratch,
+        output_dir: launching.run.0.output.clone(),
         simulated: launching.simulated,
         ..Launch::default()
     };
@@ -500,7 +504,7 @@ pub fn output(
     }
 }
 
-/// Where the files of one item go: a folder they keep their names in, or a place by name.
+/// Where the files of one item go: a folder they keep their names in, or a place by location.
 enum Target {
     Folder(PathBuf),
     Files(HashMap<String, PathBuf>),
@@ -533,7 +537,7 @@ fn publish(
         let name = name.as_str();
         let place = match &target {
             Target::Folder(folder) => folder.join(name),
-            Target::Files(places) => match places.get(name) {
+            Target::Files(places) => match places.get(&location) {
                 Some(place) => place.clone(),
                 None => return,
             },
@@ -541,6 +545,12 @@ fn publish(
         };
         let place = place.to_string_lossy().into_owned();
         places.insert(location.clone(), place.clone());
+        let mode = match mode {
+            DeliveryMode::Link | DeliveryMode::RelativeLink if options.temporary(&location) => {
+                DeliveryMode::Copy
+            }
+            mode => mode,
+        };
         deliveries.push(Delivery {
             location,
             target: place,
@@ -601,7 +611,7 @@ fn targets(
                 true => format!("{target}{name}"),
                 false => target.clone(),
             };
-            places.insert(name, directory.join(place));
+            places.insert(location, directory.join(place));
         }
     }
     Ok(Target::Files(places))
@@ -649,7 +659,12 @@ fn index(turn: &Turn<'_>, context: &Context<'_>, output: &Json) -> Result<(), St
 
 fn each_file(value: &Json, found: &mut dyn FnMut(&Json)) {
     match value {
-        Json::Object(object) if object.get("class").and_then(Json::as_str) == Some("File") => {
+        Json::Object(object)
+            if matches!(
+                object.get("class").and_then(Json::as_str),
+                Some("File" | "Directory")
+            ) =>
+        {
             found(value)
         }
         Json::Array(items) => items.iter().for_each(|item| each_file(item, found)),
@@ -661,7 +676,12 @@ fn each_file(value: &Json, found: &mut dyn FnMut(&Json)) {
 /// A value with its published files at their new places.
 fn placed(value: &Json, places: &HashMap<String, String>) -> Json {
     match value {
-        Json::Object(object) if object.get("class").and_then(Json::as_str) == Some("File") => {
+        Json::Object(object)
+            if matches!(
+                object.get("class").and_then(Json::as_str),
+                Some("File" | "Directory")
+            ) =>
+        {
             let mut file = object.clone();
             let location = file
                 .get("location")

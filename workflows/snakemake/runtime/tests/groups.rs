@@ -317,3 +317,103 @@ fn separates_local_groups() {
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(run.graph.nodes.len(), 5, "a task of each job");
 }
+
+/// A member of a group that reads the folder of another one starts after it, also when the task
+/// writes the folder with a slash at its end and the reader without.
+#[test]
+fn waits_for_folders() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        r#"
+rule count:
+    input: 'parts'
+    output: 'count.txt'
+    group: 'work'
+    shell: 'ls {input} > {output}'
+rule split:
+    output: directory('parts')
+    group: 'work'
+    shell: 'mkdir {output}'
+"#,
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let script = tasks[0].script.as_deref().unwrap();
+    let mut lines = script.lines();
+    let reader = lines.find(|line| line.contains("ls parts")).unwrap();
+    assert!(reader.contains("while [ ! -f"), "{script}");
+}
+
+/// A grouped job reading `before_update("d")` does not wait for the grouped job that updates `d`.
+#[test]
+fn skips_before_wait() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir(folder.path().join("d")).unwrap();
+    std::fs::write(folder.path().join("d/old"), "old").unwrap();
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        r#"
+rule all:
+    input: 'd', 'stamp'
+rule read_old:
+    input: before_update('d')
+    output: 'stamp'
+    group: 'work'
+    shell: 'ls {input} > {output}'
+rule write_new:
+    input: 'stamp'
+    output: update(directory('d'))
+    group: 'work'
+    shell: 'cp {input} {output}/new'
+"#,
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let script = tasks[0].script.as_deref().unwrap();
+    let reader = script
+        .lines()
+        .find(|line| line.contains("ls d"))
+        .expect("reader line");
+    let writer = script
+        .lines()
+        .find(|line| line.contains("cp stamp"))
+        .expect("writer line");
+    assert!(!reader.contains("while [ ! -f"), "{script}");
+    assert!(writer.contains("while [ ! -f"), "{script}");
+}
+
+/// A group job runs as one task, whose jobs uwe does not measure several times.
+#[test]
+fn refuses_repeated_benchmarks() {
+    let folder = tempfile::tempdir().unwrap();
+    let workflow = WORKFLOW.replacen(
+        "    group: 'work'\n",
+        "    group: 'work'\n    benchmark: repeat('{sample}.tsv', 3)\n",
+        1,
+    );
+    std::fs::write(folder.path().join("Snakefile"), workflow).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let started = snakemake_runtime::driver(&launch).unwrap().start();
+    let error = started.unwrap_err();
+    assert!(error.unsupported, "{error}");
+    assert!(error.message.contains("repeat()"), "{error}");
+}

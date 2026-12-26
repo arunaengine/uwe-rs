@@ -144,6 +144,10 @@ fn glob_regex(glob: &str) -> String {
                     regex.push('^');
                 }
                 for inner in characters.by_ref() {
+                    // As in Java's globs, a bracket in a class stands for itself.
+                    if inner == '[' {
+                        regex.push('\\');
+                    }
                     regex.push(inner);
                     if inner == ']' {
                         break;

@@ -432,7 +432,8 @@ impl WirDriver {
             let check = crate::formats::FormatCheck::new(&document.formats, &base, remote);
             progress.formats = Some(Arc::new(check));
         }
-        let scope_run = crate::nextflow_scope::ScopeRun::new(settings.nextflow.clone());
+        let output = launch.output_dir.clone();
+        let scope_run = crate::nextflow_scope::ScopeRun::new(settings.nextflow.clone(), output);
         WirDriver {
             launch: launch.clone(),
             settings,
@@ -819,7 +820,11 @@ impl WirDriver {
                 Err(why) => return Err(format!("retry_if: {why}")),
             }
         }
-        let task = self.attempt_task(at, outcome.id, &bound, (attempt, previous))?;
+        let mut task = self.attempt_task(at, outcome.id, &bound, (attempt, previous))?;
+        // A saved result could be the one that was rejected.
+        if task.reuse == Reuse::Allowed {
+            task.reuse = Reuse::Denied;
+        }
         if let Some(entry) = self.tasks.get_mut(&outcome.id) {
             entry.1 = task.clone();
         }
@@ -1372,6 +1377,14 @@ impl WirDriver {
                     let empty = empty.collect();
                     (self.progress).end_with(at, Status::Succeeded, Map::new(), empty);
                 }
+                Ending::Finishing(why) => {
+                    self.progress.finishing = true;
+                    (self.progress).end(at, Status::Failed, Map::new(), failed(why));
+                }
+                Ending::Stopping(why) => {
+                    self.progress.stopping = true;
+                    (self.progress).end(at, Status::Failed, Map::new(), failed(why));
+                }
                 Ending::Failed(why) => {
                     self.progress
                         .end(at, Status::Failed, Map::new(), failed(why))
@@ -1760,6 +1773,7 @@ impl Driver for WirDriver {
 
     fn finish(&mut self) -> Result<(), DriverError> {
         operator::cancel_all(&mut self.progress, &mut self.operators);
+        self.progress.promote_inner();
         for at in std::mem::take(&mut self.processes).into_keys() {
             let path = self.progress.node(at).path.clone();
             self.progress.end(at, Status::Cancelled, Map::new(), None);
@@ -1809,7 +1823,20 @@ impl Driver for WirDriver {
         }
         let entry = (self.document.graphs.iter()).find(|graph| graph.name == self.document.entry);
         let ports = entry.map_or(&[][..], |graph| &graph.outputs);
-        let results = self.progress.outputs(ports).map_err(DriverError::new)?;
+        let mut results = self.progress.outputs(ports).map_err(DriverError::new)?;
+        if ports.is_empty()
+            && entry.is_some_and(|graph| {
+                graph.ops.len() == 1
+                    && matches!(
+                        &graph.ops[0].kind,
+                        Kind::Dynamic(dynamic)
+                            if matches!(dynamic.planner, Some(wir::reserved::Planner::Snakemake(_)))
+                    )
+            })
+            && let Some(Json::Object(exported)) = self.dialects.exported()
+        {
+            results = exported;
+        }
         if !self.launch.simulated {
             let mut results = Json::Object(results);
             let root = self.output_root();
@@ -1849,7 +1876,12 @@ impl Driver for WirDriver {
             }
             self.results = Some(results);
         }
-        let problems = self.run_hooks(None);
+        let mut problems = self.run_hooks(None);
+        if let Some(why) = self.dialects.refused() {
+            // As in Nextflow, no error hook runs for a failure that was ignored.
+            self.hooked.1 = true;
+            problems.push(why);
+        }
         match problems.is_empty() {
             true => Ok(()),
             false => Err(DriverError::new(problems.join("; "))),
@@ -1873,7 +1905,8 @@ impl Driver for WirDriver {
     }
 
     fn deliveries(&mut self) -> Vec<Delivery> {
-        let mut deliveries = std::mem::take(&mut self.delivering);
+        let mut deliveries = self.dialects.deliveries();
+        deliveries.extend(std::mem::take(&mut self.delivering));
         let inner = self.folder.as_ref().map(|folder| folder.path().to_owned());
         for (_, child) in &mut self.children {
             for delivery in child.deliveries() {
@@ -1890,7 +1923,6 @@ impl Driver for WirDriver {
                 }
             }
         }
-        deliveries.extend(self.dialects.deliveries());
         deliveries.extend(self.published.take());
         deliveries
     }
@@ -1972,7 +2004,9 @@ impl Driver for WirDriver {
     /// A failure that no dependency waits for stops new ops unless the run keeps going; a
     /// block that drains stops new tasks of the whole run, as it would alone.
     fn draining(&self) -> bool {
-        (!self.progress.failures.is_empty() && !self.launch.keep_going)
+        let progress = &self.progress;
+        let ending = !progress.failures.is_empty() || progress.finishing || progress.stopping;
+        (ending && !self.launch.keep_going)
             || self.children.iter().any(|(_, child)| child.draining())
     }
 }

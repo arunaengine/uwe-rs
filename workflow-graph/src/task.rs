@@ -118,6 +118,9 @@ pub struct Task {
     /// Where volumes lie in the container, like a ConfigMap of Argo whose files are inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<String>,
+    /// Digest of non-staged inputs, like Nextflow `val` inputs, that enter the task key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_digest: Option<String>,
 }
 
 /// The user and group that a container runs as, like `runAsUser` and `runAsGroup` of a

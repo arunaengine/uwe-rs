@@ -97,7 +97,7 @@ pub struct Joining {
     seen_widths: [usize; 2],
     pub callbacks: Callbacks,
     waiting: HashMap<String, Waiting>,
-    seen: [HashSet<String>; 2],
+    matched: HashSet<String>,
     order: Vec<String>,
 }
 
@@ -113,7 +113,7 @@ impl Joining {
             seen_widths: [0; 2],
             callbacks: Callbacks::default(),
             waiting: HashMap::new(),
-            seen: Default::default(),
+            matched: HashSet::new(),
             order: Vec::new(),
         }
     }
@@ -137,6 +137,13 @@ impl Joining {
 
     /// Gives the unmatched items at the close, as the options say.
     fn close(&mut self, turn: &mut Turn<'_>, context: &Context<'_>) -> Result<(), Failure> {
+        if self.duplicate_error
+            && let Some((key, _)) = self.waiting.iter().find(|(key, (_, sides))| {
+                self.matched.contains(*key) && sides.iter().any(|side| !side.is_empty())
+            })
+        {
+            return Err(turn.failed(format!("the key {key} comes twice")));
+        }
         let unmatched = self
             .waiting
             .values()
@@ -184,7 +191,7 @@ impl Operator for Joining {
             let (fields, rest) = split_key(&item, &self.by).map_err(|why| turn.failed(why))?;
             self.seen_widths[side] = self.seen_widths[side].max(rest.len());
             let key = values::canonical(&Json::Array(fields.clone()));
-            if !self.seen[side].insert(key.clone()) && self.duplicate_error {
+            if self.duplicate_error && self.matched.contains(&key) {
                 return Err(turn.failed(format!("the key {key} comes twice")));
             }
             if !self.waiting.contains_key(&key) {
@@ -192,10 +199,13 @@ impl Operator for Joining {
             }
             let (_, sides) = self
                 .waiting
-                .entry(key)
+                .entry(key.clone())
                 .or_insert_with(|| (fields.clone(), Default::default()));
             match sides[1 - side].pop_front() {
                 Some(other) => {
+                    if self.duplicate_error {
+                        self.matched.insert(key);
+                    }
                     let (left, right) = if side == 0 {
                         (rest, other)
                     } else {
@@ -450,5 +460,43 @@ mod tests {
         ];
         let (emitted, _) = paired(json!({"combine": {"by": [0]}}), &keyed, true, None);
         assert_eq!(emitted, [json!(["a", 1, "x"]), json!(["a", 1, "z"])]);
+    }
+
+    /// A strict outer join allows repeated unmatched records of one key, while refusing any
+    /// extra record of a key that matched, as in Nextflow's `JoinOp.groovy`.
+    #[test]
+    fn keeps_unmatched_duplicates() {
+        let unmatched = [
+            ("left", json!(["a", 1])),
+            ("left", json!(["a", 2])),
+            ("right", json!(["b", 9])),
+        ];
+        let (emitted, step) = paired(
+            json!({"join": {"remainder": true, "duplicate_error": true}}),
+            &unmatched,
+            true,
+            None,
+        );
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(
+            emitted,
+            [
+                json!(["a", 1, null]),
+                json!(["a", 2, null]),
+                json!(["b", null, 9]),
+            ]
+        );
+        let matched = [
+            ("left", json!(["a", 1])),
+            ("left", json!(["a", 2])),
+            ("right", json!(["a", 9])),
+        ];
+        let (_, step) = paired(
+            json!({"join": {"remainder": true, "duplicate_error": true}}),
+            &matched,
+            true,
+            None,
+        );
+        assert!(step.unwrap_err().message.contains("comes twice"));
     }
 }

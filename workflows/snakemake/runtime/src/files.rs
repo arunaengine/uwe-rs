@@ -114,8 +114,12 @@ impl WorkflowFiles {
         *self.commands.borrow_mut() = Some(runner);
     }
 
-    /// Records an output of a finished task.
+    /// Records an output of a finished task. A folder replaces the one on disk, which a real run
+    /// delivers later, so the files of an earlier run in it are gone.
     pub fn add_output(&self, path: &Path, produced: Produced) {
+        if produced.directory && self.on_disk.get() {
+            let _ = self.local.remove(path);
+        }
         self.produced.borrow_mut().insert(path.to_owned(), produced);
     }
 

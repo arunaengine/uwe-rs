@@ -76,7 +76,17 @@ pub fn resource(name: &str, value: &Value) -> Value {
         ("memory" | "disk", Value::String(text)) => {
             parse_memory(text).map_or(Value::Null, Value::MemoryUnit)
         }
+        ("memory" | "disk", Value::Number(number))
+            if (0.0..9_223_372_036_854_775_808.0).contains(&number.to_f64()) =>
+        {
+            Value::MemoryUnit(number.to_i64())
+        }
         ("time", Value::String(text)) => parse_duration(text).map_or(Value::Null, Value::Duration),
+        ("time", Value::Number(number))
+            if (0.0..9_223_372_036_854_775_808.0).contains(&number.to_f64()) =>
+        {
+            Value::Duration(number.to_i64())
+        }
         _ => value.clone(),
     }
 }

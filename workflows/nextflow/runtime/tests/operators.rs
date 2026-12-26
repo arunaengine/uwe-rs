@@ -48,10 +48,14 @@ fn rejects_missing_header() {
 
 /// What the entry workflow prints, or the error.
 fn run(body: &str) -> Result<String, String> {
-    let source = format!("workflow {{\n{body}\n}}");
-    let parsed = parse_script(&source);
+    run_source(&format!("workflow {{\n{body}\n}}"))
+}
+
+/// What a script prints, or the error.
+fn run_source(source: &str) -> Result<String, String> {
+    let parsed = parse_script(source);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-    let module = Rc::new(lower_module(&parsed.tree, &source).expect("lowers"));
+    let module = Rc::new(lower_module(&parsed.tree, source).expect("lowers"));
     let mut output = Output::default();
     nextflow_runtime::run(&module, &mut output).map_err(|error| error.to_string())?;
     Ok(output.0)
@@ -482,6 +486,29 @@ fn converts_comparator_results() {
     );
 }
 
+/// `nextflow.enable.strict` makes a `join` fail for a value without a partner and for a key that
+/// comes twice; with `remainder` the values without a partner stay.
+#[test]
+fn checks_strict_joins() {
+    let joined = |flag: &str, left: &str, options: &str| {
+        let right = "channel.of(['a', 'x'])";
+        run_source(&format!(
+            "{flag}\nworkflow {{\n    channel.of({left}).join({right}{options}).view()\n}}"
+        ))
+    };
+    let strict = "nextflow.enable.strict = true";
+    let error = joined(strict, "['a', 1], ['b', 2]", "").unwrap_err();
+    assert!(error.contains("Join mismatch"), "{error}");
+    let error = joined(strict, "['a', 1], ['a', 2]", "").unwrap_err();
+    assert!(error.contains("join duplicate key"), "{error}");
+    let kept = joined(strict, "['a', 1], ['b', 2]", ", remainder: true").unwrap();
+    assert_eq!(kept, "[a, 1, x]\n[b, 2, null]\n");
+    for flag in ["", "nextflow.enable.strict = false"] {
+        let kept = joined(flag, "['a', 1], ['b', 2]", "").unwrap();
+        assert_eq!(kept, "[a, 1, x]\n", "{flag:?}");
+    }
+}
+
 #[test]
 fn combines_channel_values() {
     let left = "channel.of(['a', 1], ['b', 2], ['a', 3], ['c', 4])";
@@ -817,6 +844,26 @@ fn preserves_collection_sorting() {
         error.contains("Invalid `collectFile` sort closure arity: 2"),
         "{error}"
     );
+}
+
+/// When `collectFile` sets both `name: 'a/b/x'` and `storeDir: 'kept'`, `storeDir` wins over
+/// the parent of `name`, writing `kept/x`, as in Nextflow's `CollectFileOp.groovy`.
+#[test]
+fn collect_prefers_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let kept = root.join("kept");
+    let nested = root.join("a/b/x");
+    let script = format!(
+        "channel.of('hello').collectFile(name: '{}', storeDir: '{}').view()",
+        nested.display(),
+        kept.display()
+    );
+    let shown = run(&script).unwrap();
+    let expected = kept.join("x");
+    assert_eq!(shown.trim(), expected.to_string_lossy());
+    assert_eq!(std::fs::read_to_string(&expected).unwrap(), "hello");
+    assert!(!nested.exists(), "must not write under name's parent");
 }
 
 #[test]

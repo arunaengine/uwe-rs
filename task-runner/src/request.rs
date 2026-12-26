@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use executor::Backend;
 use task_model::{
-    Accelerator, ContainerSpec, Digest, EnvironmentValue, FORMAT, Image, InputFile, OutputRule,
-    Placement, ReuseScope, TaskRequest, TaskSpec,
+    Accelerator, ContainerSpec, Digest, EnvironmentValue, FORMAT, Image, InputFile, KeptResults,
+    OutputRule, Placement, ReuseScope, TaskRequest, TaskSpec,
 };
 use workflow_graph::{Network, Reuse, Task, Writable};
 
@@ -74,6 +74,7 @@ pub(crate) async fn prepare(
     // task of a shared folder is answered by its declared inputs and outputs.
     if (task.inputs.iter()).any(|input| input.writable == Writable::InPlace) {
         request.scope = ReuseScope::None;
+        request.placement.kept_results = KeptResults::Ignore;
     }
     Ok(Prepared {
         asked_memory: request.placement.memory_bytes,
@@ -149,9 +150,16 @@ pub fn request(
         Network::Denied => OFFLINE_NAMESPACE,
         Network::Allowed | Network::Unstated => "",
     };
+    let inputs_tag = match &task.input_digest {
+        Some(digest) => format!("inputs-{digest}"),
+        None => String::new(),
+    };
     let spec = TaskSpec {
         format: FORMAT,
-        namespace: format!("{network}{}", if written { VOLUME_NAMESPACE } else { "" }),
+        namespace: format!(
+            "{network}{}{inputs_tag}",
+            if written { VOLUME_NAMESPACE } else { "" }
+        ),
         image,
         arguments: task.command.clone(),
         workdir: task.workdir.clone(),
@@ -199,6 +207,11 @@ pub fn request(
                 .map(|count| vec![Accelerator { count, kind: None }])
                 .unwrap_or_default(),
             offline: task.network == Network::Denied,
+            kept_results: match task.reuse {
+                Reuse::Allowed => KeptResults::Use,
+                Reuse::Denied => KeptResults::Replace,
+                Reuse::Disabled | Reuse::Lineage => KeptResults::Ignore,
+            },
             queue: resources.queue.clone(),
             labels: resources.labels.clone(),
             options: resources.options.clone(),
@@ -329,6 +342,25 @@ mod tests {
         assert_eq!(resumed.scope, ReuseScope::Lineage, "never shared");
     }
 
+    /// A backend with results of its own hears which tasks have to run.
+    #[test]
+    fn tells_kept_results() {
+        for (reuse, kept) in [
+            (Reuse::Allowed, KeptResults::Use),
+            (Reuse::Denied, KeptResults::Replace),
+            (Reuse::Disabled, KeptResults::Ignore),
+            (Reuse::Lineage, KeptResults::Ignore),
+        ] {
+            let task = Task {
+                command: vec!["true".into()],
+                reuse,
+                ..Task::default()
+            };
+            let request = request(&task, Some("image@sha256:ab".into()), Vec::new(), None);
+            assert_eq!(request.placement.kept_results, kept, "{reuse:?}");
+        }
+    }
+
     /// Older results of a volume that a task may write can lack its files, so only such a task
     /// has another key than before.
     #[test]
@@ -375,5 +407,35 @@ mod tests {
         assert_eq!(identity(&task("", 4)), "4");
         let long = identity(&task(&"x".repeat(300), 5));
         assert_eq!(long.len(), STEP_LENGTH + 2);
+    }
+
+    #[test]
+    fn separates_input_digest() {
+        let plain = Task {
+            command: vec!["echo".into(), "ok".into()],
+            ..Task::default()
+        };
+        let base = request(&plain, Some("image@sha256:ab".into()), Vec::new(), None);
+        assert!(base.spec.namespace.is_empty());
+        assert_eq!(
+            base.spec.cache_key().unwrap().to_string(),
+            "sha256:7374a13c63ab8f037c40826972b9c017e64a4bf1676509bf132b3323448de008"
+        );
+        let mut first = plain.clone();
+        first.input_digest = Some("1".repeat(64));
+        let mut second = plain;
+        second.input_digest = Some("2".repeat(64));
+        let one = request(&first, Some("image@sha256:ab".into()), Vec::new(), None);
+        let two = request(&second, Some("image@sha256:ab".into()), Vec::new(), None);
+        assert_eq!(one.spec.namespace, format!("inputs-{}", "1".repeat(64)));
+        assert_ne!(
+            one.spec.canonical().unwrap(),
+            base.spec.canonical().unwrap()
+        );
+        assert_ne!(
+            one.spec.cache_key().unwrap(),
+            base.spec.cache_key().unwrap()
+        );
+        assert_ne!(one.spec.cache_key().unwrap(), two.spec.cache_key().unwrap());
     }
 }

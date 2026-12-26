@@ -70,6 +70,12 @@ impl Job {
             .collect()
     }
 
+    /// How many runs of the job its benchmark measures, as `repeat()` asks for.
+    pub fn repeats(&self) -> usize {
+        let repeats = (self.benchmark.as_ref()).and_then(|value| value.tag("repeat")?.as_int());
+        repeats.map_or(1, |repeats| repeats.max(1) as usize)
+    }
+
     pub fn input_files(&self) -> Vec<String> {
         let mut files: Vec<String> = Vec::new();
         for value in &self.input.values {
@@ -90,13 +96,15 @@ pub enum Failure {
     Cycle(String),
     /// An error of the workflow, like an input function that raised.
     Error(Error),
+    /// Two rules make the same file, which stops the run also when the file is there.
+    Ambiguous(Error),
 }
 
 impl Failure {
     pub fn into_error(self) -> Error {
         match self {
             Failure::Cycle(message) => crate::workflow::workflow_error(message),
-            Failure::Error(error) => error,
+            Failure::Error(error) | Failure::Ambiguous(error) => error,
         }
     }
 }
@@ -139,6 +147,8 @@ pub struct Planner {
     pub allowed: Option<Vec<String>>,
     /// The `batch` of a profile: the rule, the batch and the number of batches.
     pub batch: Option<(String, usize, usize)>,
+    /// The rules and files that the last plan was asked for.
+    asked: Vec<String>,
 }
 
 impl Planner {
@@ -173,6 +183,7 @@ impl Planner {
             made_folders: Vec::new(),
             allowed: None,
             batch: None,
+            asked: Vec::new(),
         }
     }
 
@@ -236,6 +247,7 @@ impl Planner {
     ) -> Result<Vec<usize>, Error> {
         let mut roots = Vec::new();
         let extras: Vec<String> = until.iter().chain(&self.forcerun).cloned().collect();
+        self.asked = targets.iter().chain(&extras).cloned().collect();
         for (target, extra) in targets
             .iter()
             .map(|target| (target, false))
@@ -497,6 +509,7 @@ impl Planner {
                         break;
                     }
                 }
+                Err(failure @ Failure::Ambiguous(_)) => return Err(failure),
                 Err(failure) => {
                     failures.push(failure);
                     discarded.push(rule);
@@ -507,7 +520,7 @@ impl Planner {
             let only_cycles = failures
                 .iter()
                 .all(|failure| matches!(failure, Failure::Cycle(_)));
-            if self.exists(interpreter, file) || (self.assume_inputs && only_cycles) {
+            if self.assume_inputs && (only_cycles || self.exists(interpreter, file)) {
                 self.producers.insert(file.to_owned(), None);
                 return Ok(None);
             }
@@ -542,10 +555,12 @@ impl Planner {
                 .iter()
                 .find(|(other, _, _)| self.compare(rule, *other) == 0)
         {
-            return Err(Failure::Error(crate::workflow::workflow_error(format!(
-                "Rules {} and {} are ambiguous for the file {file}. Consider starting rule output with a unique prefix, constrain your wildcards, or use the ruleorder directive.",
-                self.rules[rule].name, self.rules[*other].name
-            ))));
+            return Err(Failure::Ambiguous(crate::workflow::workflow_error(
+                format!(
+                    "Rules {} and {} are ambiguous for the file {file}. Consider starting rule output with a unique prefix, constrain your wildcards, or use the ruleorder directive.",
+                    self.rules[rule].name, self.rules[*other].name
+                ),
+            )));
         }
         self.producers.insert(file.to_owned(), Some(job));
         Ok(Some(job))
@@ -577,7 +592,7 @@ impl Planner {
                 Ok(id)
             }
             Err(failure) => {
-                if matches!(failure, Failure::Error(_)) {
+                if !matches!(failure, Failure::Cycle(_)) {
                     self.failed.insert(job_key, failure.clone());
                 }
                 Err(failure)
@@ -605,20 +620,22 @@ impl Planner {
             for (files, name) in &checkpoints {
                 let file = &files[0];
                 let rule = self.rules.iter().position(|rule| rule.name == *name);
-                let producer = match rule {
-                    Some(rule) => match self.wildcards_for(rule, file, Some(wildcards)) {
-                        // A checkpoint whose output is there runs not again, so its missing
-                        // inputs do not matter, as in Snakemake (test_uncreatable_checkpoint_input).
-                        Some(values) => {
-                            match self.plan_job(interpreter, rule, values, Some(file)) {
-                                Ok(job) => Some(job),
-                                Err(_) if self.exists(interpreter, file) => None,
-                                Err(failure) => return Err(failure),
-                            }
-                        }
-                        None => self.plan_file(interpreter, file, Some(wildcards))?,
-                    },
-                    None => self.plan_file(interpreter, file, Some(wildcards))?,
+                let values = rule.and_then(|rule| {
+                    Some((rule, self.wildcards_for(rule, file, Some(wildcards))?))
+                });
+                let planned = match values {
+                    Some((rule, values)) => self
+                        .plan_job(interpreter, rule, values, Some(file))
+                        .map(Some),
+                    None => self.plan_file(interpreter, file, Some(wildcards)),
+                };
+                let producer = match planned {
+                    Ok(producer) => producer,
+                    Err(failure @ Failure::Ambiguous(_)) => return Err(failure),
+                    // A checkpoint whose output is there runs not again, so its missing
+                    // inputs do not matter, as in Snakemake (test_uncreatable_checkpoint_input).
+                    Err(_) if self.exists(interpreter, file) => None,
+                    Err(failure) => return Err(failure),
                 };
                 if producer.is_none()
                     && self.exists(interpreter, file)
@@ -694,11 +711,11 @@ impl Planner {
         let log = fill(&rule.log, "log")?;
         let benchmark = match &rule.benchmark {
             Some(benchmark) => match benchmark.as_str() {
-                Some(text) => Some(Value::str(pattern::apply(text, wildcards).map_err(|name| {
+                Some(text) => Some(retag(benchmark, Value::str(pattern::apply(text, wildcards).map_err(|name| {
                     Failure::Error(crate::workflow::workflow_error(format!(
                         "Wildcards in benchmark file cannot be determined from output files: '{name}'"
                     )))
-                })?)),
+                })?))),
                 None => Some(benchmark.clone()),
             },
             None => None,
@@ -716,8 +733,10 @@ impl Planner {
             missing: Vec::new(),
             checkpoints,
         };
+        // An update may read the old version of its own output.
         if let Some(target) = target
-            && job.input_files().iter().any(|file| file == target)
+            && (job.input.values.iter())
+                .any(|value| value.as_str() == Some(target) && value.tag("before_update").is_none())
         {
             return Err(Failure::Cycle(format!(
                 "Rule {} consumes its own output {target}",
@@ -788,11 +807,15 @@ impl Planner {
                         job.missing.push(file);
                     }
                 }
+                Err(failure @ Failure::Ambiguous(_)) => return Err(failure),
                 Err(failure) => {
-                    if (stored && self.assume_inputs) || self.exists(interpreter, &file) {
+                    if stored && self.assume_inputs {
                         continue;
                     }
-                    return Err(failure);
+                    if !self.exists(interpreter, &file) {
+                        return Err(failure);
+                    }
+                    self.producers.insert(file, None);
                 }
             }
         }
@@ -856,18 +879,18 @@ impl Planner {
             .map_err(Failure::into_error)
     }
 
-    /// Plans a target file.
+    /// Plans a target file, which a job makes: only an input may be there without one.
     pub fn plan_target_file(
         &mut self,
         interpreter: &mut Interpreter,
         file: &str,
     ) -> Result<Option<usize>, Error> {
-        match self
-            .plan_file(interpreter, file, None)
-            .map_err(Failure::into_error)?
-        {
+        self.producers.remove(file);
+        let planned = self.plan_file(interpreter, file, None);
+        let rules = self.candidates(file).map_err(Failure::into_error)?;
+        match planned.map_err(Failure::into_error)? {
             Some(job) => Ok(Some(job)),
-            None if self.exists(interpreter, file) => Ok(None),
+            None if self.exists(interpreter, file) && !rules.is_empty() => Ok(None),
             None => Err(crate::workflow::workflow_error(format!(
                 "MissingRuleException: No rule to produce {file}"
             ))),
@@ -931,6 +954,14 @@ impl Planner {
                 }
             }
         }
+    }
+
+    /// Whether a job reads a file as `ancient()` that is there, so that the job which makes the
+    /// file again is no reason to run it.
+    pub(crate) fn keeps_ancient(&self, interpreter: &Interpreter, job: usize, file: &str) -> bool {
+        let ancient = (self.jobs[job].input.values.iter())
+            .any(|value| value.as_str() == Some(file) && value.tag("ancient").is_some());
+        ancient && self.exists(interpreter, file)
     }
 
     /// The time of the oldest output of each job, and for a job without any the time of the
@@ -1002,12 +1033,20 @@ impl Planner {
                     .input_files()
                     .iter()
                     .any(|file| !self.exists(interpreter, file)));
+        // A log or benchmark counts when it was asked for by its path, a benchmark also when its
+        // rule was asked for by name.
+        let benchmark = self.jobs[job].benchmark.as_ref().and_then(Value::as_str);
+        let asked = |file: &String| {
+            let rule = &self.rules[self.jobs[job].rule].name;
+            self.asked.contains(file)
+                || benchmark == Some(file.as_str()) && self.asked.contains(rule)
+        };
         needed |= no_output
             || target && self.jobs[job].incomplete
             || target
                 && outputs
                     .iter()
-                    .filter(|file| own_outputs.contains(file))
+                    .filter(|file| own_outputs.contains(file) || asked(file))
                     .any(|file| !self.exists(interpreter, file));
         needed = needed
             || (times.get(&job))

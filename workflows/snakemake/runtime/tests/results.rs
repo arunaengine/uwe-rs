@@ -598,3 +598,191 @@ fn exports_target_files() {
         }
     }
 }
+
+/// Snakemake 9.27 keeps the temporary outputs of a target job, unless its rule is the default
+/// target, and removes those that only jobs before it make.
+#[test]
+fn keeps_target_outputs() {
+    let snakefile = "rule first:\n    output: temp('first.txt')\n    shell: 'touch {output}'\nrule named:\n    input: 'before.txt'\n    output: temp('named.txt')\n    shell: 'cp {input} {output}'\nrule before:\n    output: temp('before.txt')\n    shell: 'touch {output}'\n";
+    for (target, expected) in [("named", &["named.txt"][..]), ("first", &[])] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec![target.into()],
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let made = folder.path().join("made");
+        std::fs::create_dir(&made).expect("makes the folder");
+        let workdir = folder.path().canonicalize().expect("the folder");
+        let mut targets = Targets(Vec::new(), workdir);
+        let execution = Engine::new(&mut Quiet(made))
+            .observer(&mut targets)
+            .run("Snakefile", driver.as_mut());
+        assert!(execution.error.is_none(), "{:?}", execution.error);
+        assert_eq!(targets.0, expected, "{target}");
+    }
+}
+
+/// A folder that is asked for by its path is a Directory of the results and of their schema.
+#[test]
+fn exports_target_folders() {
+    let folder = tempfile::tempdir().expect("a temporary directory");
+    let snakefile = "rule all:\n    input: 'made/a'\nrule make:\n    output: directory('made/{name}'), 'notes/{name}.txt'\n    shell: 'mkdir {output}'\n";
+    std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+    let launch = Launch {
+        target: folder.path().into(),
+        targets: vec!["made/a".into(), "notes/a.txt".into()],
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let settings = snakemake_runtime::Settings::default();
+    let options = snakemake_runtime::RunSettings::default();
+    let mut driver = snakemake_runtime::spawn_driver(&launch, settings, options).expect("a driver");
+    let outputs = workflow_graph::Driver::outputs(&mut driver);
+    let schema = outputs.expect("describes the outputs").expect("a schema");
+    let targets = &schema["properties"]["targets"];
+    assert_eq!(
+        targets["const"],
+        serde_json::json!(["made/a", "notes/a.txt"])
+    );
+    let mut simulator = workflow_graph::Simulator::new(folder.path().join("simulator"));
+    let execution = Engine::new(&mut simulator).run("folder", &mut driver);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let exported = driver.exported().expect("the target files");
+    let classes: Vec<_> = (exported["targets"].as_array().expect("a list").iter())
+        .map(|file| file["class"].as_str().expect("a class"))
+        .collect();
+    assert_eq!(classes, ["Directory", "File"], "{exported}");
+    let launch = Launch {
+        targets: vec!["made/a".into()],
+        ..launch
+    };
+    let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+    let schema = driver.outputs().expect("describes the outputs");
+    let items = schema.expect("a schema")["properties"]["targets"]["items"].clone();
+    assert_eq!(items["format"], "directory-path", "{items}");
+}
+
+/// `ensure(file, True)` asks for a file with content, as `non_empty` is the second argument of
+/// Snakemake's `ensure`, and `sha256` the third.
+#[test]
+fn ensures_positional_options() {
+    for (options, content, fails) in [
+        ("True", "", true),
+        ("True", "x", false),
+        ("False, 'abc'", "x", true),
+    ] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let snakefile =
+            format!("rule make:\n    output: ensure('out.txt', {options})\n    shell: 'unused'\n");
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let task = driver.start().expect("starts").remove(0);
+        let made = folder.path().join("made");
+        std::fs::write(&made, content).expect("writes");
+        let file = OutputFile {
+            path: "out.txt".into(),
+            location: made.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        };
+        let outcome = Outcome {
+            id: task.id,
+            files: vec![file],
+            ..Outcome::default()
+        };
+        driver.complete(outcome).expect("takes the outcome");
+        assert_eq!(driver.finish().is_err(), fails, "{options}: {content:?}");
+    }
+}
+
+/// Makes the outputs of each task but the benchmark, with a run that takes as many seconds as its
+/// attempt, and fails the attempt `fails`.
+struct Timed {
+    folder: std::path::PathBuf,
+    fails: u32,
+    ran: u32,
+}
+
+impl Executor for Timed {
+    fn run(&mut self, attempt: Attempt) -> Running {
+        self.ran += 1;
+        let mut files = Vec::new();
+        for output in (attempt.task.outputs.iter()).filter(|output| !output.starts_with("time")) {
+            let location = self.folder.join(output);
+            std::fs::write(&location, "x\n").expect("writes");
+            files.push(OutputFile {
+                path: output.clone(),
+                location: location.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            });
+        }
+        let started = std::time::SystemTime::UNIX_EPOCH;
+        let seconds = std::time::Duration::from_secs(attempt.number.into());
+        Running::ended(Ok(Outcome {
+            id: attempt.task.id,
+            exit_code: i32::from(attempt.number == self.fails),
+            files,
+            started: Some(started),
+            ended: Some(started + seconds),
+            ..Outcome::default()
+        }))
+    }
+
+    fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+        Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+    }
+}
+
+/// `repeat("times.tsv", 3)` runs the job three times and gives the file a line of each run, as in
+/// Snakemake 9.27; a failed run starts the measurement again.
+#[test]
+fn repeats_measured_jobs() {
+    for (name, fails, ran, expected) in [
+        ("times.tsv", 0, 3, ["1.00", "2.00", "3.00"]),
+        ("times.jsonl", 2, 5, ["3.0", "4.0", "5.0"]),
+    ] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let snakefile = format!(
+            "rule all:\n    input: 'out.txt'\nrule make:\n    output: '{{name}}.txt'\n    benchmark: repeat('times{{name}}.{}', 3)\n    retries: 1\n    shell: 'touch {{output}}'\n",
+            &name[6..]
+        );
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec!["out.txt".into()],
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let made = folder.path().join("made");
+        std::fs::create_dir(&made).expect("makes the folder");
+        let mut executor = Timed {
+            folder: made,
+            fails,
+            ran: 0,
+        };
+        let execution = Engine::new(&mut executor).run("Snakefile", driver.as_mut());
+        assert!(execution.error.is_none(), "{:?}", execution.error);
+        assert_eq!(executor.ran, ran, "{name}");
+        let file = folder.path().join(name.replace("times", "timesout"));
+        let text = std::fs::read_to_string(file).expect("the benchmark");
+        let lines: Vec<_> = (text.lines())
+            .filter(|line| !line.starts_with("s\t"))
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for (line, seconds) in lines.iter().zip(expected) {
+            let found = line.starts_with(&format!("{seconds}\t"))
+                || line.ends_with(&format!("\"s\": {seconds}}}"));
+            assert!(found, "{seconds}: {line}");
+        }
+    }
+}

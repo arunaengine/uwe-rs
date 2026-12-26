@@ -276,3 +276,111 @@ fn traces_cgroup_memory() {
     assert_eq!(memory_trace(off), without);
     assert_eq!(memory_trace(""), without);
 }
+
+/// Keeps what a run prints, launched in a folder.
+struct Printed(std::path::PathBuf, std::rc::Rc<std::cell::RefCell<String>>);
+
+impl nextflow_evaluator::interpreter::Host for Printed {
+    fn print(&mut self, text: &str) {
+        self.1.borrow_mut().push_str(text);
+    }
+
+    fn launch_dir(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+/// A run replaces a report of an earlier run only with the `overwrite` of its scope, as in
+/// Nextflow 26.04.6: otherwise the run goes on, keeps the old file and warns.
+#[test]
+fn keeps_earlier_reports() {
+    for kind in ["trace", "timeline", "report", "dag"] {
+        for overwrite in ["", "overwrite = false", "overwrite = true"] {
+            let directory = tempfile::tempdir().unwrap();
+            let folder = directory.path();
+            std::fs::write(folder.join("main.nf"), PIPELINE).unwrap();
+            let config = format!(
+                "{kind} {{\n    enabled = true\n    file = 'old.html'\n    {overwrite}\n}}\n"
+            );
+            std::fs::write(folder.join("nextflow.config"), config).unwrap();
+            std::fs::write(folder.join("old.html"), "old").unwrap();
+            let printed = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let settings = nextflow_runtime::driver::Settings {
+                host: Box::new(Printed(folder.to_owned(), printed.clone())),
+                ..Default::default()
+            };
+            let launch = Launch {
+                target: folder.to_owned(),
+                scratch: folder.join("scratch"),
+                ..Launch::default()
+            };
+            let mut driver = nextflow_runtime::driver::Nextflow::new(&launch, settings).unwrap();
+            let mut executor = Simulator::new(folder.join("simulator"));
+            let mut deliveries = Deliveries::default();
+            let execution = Engine::new(&mut executor)
+                .observer(&mut deliveries)
+                .run("main.nf", &mut driver);
+            let (case, error) = (format!("{kind}, {overwrite:?}"), execution.error);
+            let option = format!("`{kind}.overwrite`");
+            let replaced = overwrite.ends_with("true");
+            assert!(error.is_none(), "{case}: {error:?}");
+            assert!(!execution.graph.nodes.is_empty(), "{case}: tasks ran");
+            assert_eq!(deliveries.0.len(), usize::from(replaced), "{case}");
+            if !replaced {
+                let text = printed.borrow();
+                assert!(
+                    text.contains("old.html") && text.contains(&option),
+                    "{case}: {text}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(folder.join("old.html")).unwrap(),
+                    "old",
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// Report deliveries carry the scope's `overwrite` flag so a report cannot replace a file
+/// created during the run when `overwrite` is false.
+#[test]
+fn keeps_overwrite_setting() {
+    for kind in ["trace", "timeline", "report", "dag"] {
+        for (setting, expected) in [
+            ("", false),
+            ("overwrite = false", false),
+            ("overwrite = true", true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let folder = directory.path();
+            std::fs::write(folder.join("main.nf"), PIPELINE).unwrap();
+            let config = format!(
+                "{kind} {{\n    enabled = true\n    file = 'new.html'\n    {setting}\n}}\n"
+            );
+            std::fs::write(folder.join("nextflow.config"), config).unwrap();
+            let settings = nextflow_runtime::driver::Settings {
+                host: Box::new(Printed(folder.to_owned(), Default::default())),
+                ..Default::default()
+            };
+            let launch = Launch {
+                target: folder.to_owned(),
+                scratch: folder.join("scratch"),
+                ..Launch::default()
+            };
+            let mut driver = nextflow_runtime::driver::Nextflow::new(&launch, settings).unwrap();
+            let mut executor = Simulator::new(folder.join("simulator"));
+            let mut deliveries = Deliveries::default();
+            let execution = Engine::new(&mut executor)
+                .observer(&mut deliveries)
+                .run("main.nf", &mut driver);
+            assert!(
+                execution.error.is_none(),
+                "{kind}, {setting}: {:?}",
+                execution.error
+            );
+            assert_eq!(deliveries.0.len(), 1, "{kind}, {setting}");
+            assert_eq!(deliveries.0[0].overwrite, expected, "{kind}, {setting}");
+        }
+    }
+}

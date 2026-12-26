@@ -263,10 +263,17 @@ pub fn resources(request: &TaskRequest) -> Result<Resources, String> {
         };
         let number = match value {
             Value::Null => return Ok(None),
-            Value::Number(number) => nonnegative(
-                checked_i64(number)
-                    .ok_or_else(|| invalid("value is outside the signed 64-bit range".into()))?,
-            )?,
+            Value::Number(number) => {
+                let amount =
+                    nonnegative(checked_i64(number).ok_or_else(|| {
+                        invalid("value is outside the signed 64-bit range".into())
+                    })?)?;
+                if name == "time" {
+                    amount / 1_000
+                } else {
+                    amount
+                }
+            }
             Value::MemoryUnit(bytes) => nonnegative(*bytes)?,
             Value::Duration(millis) => nonnegative(*millis)? / 1_000,
             Value::String(text) => match name {

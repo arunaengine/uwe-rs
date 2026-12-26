@@ -113,9 +113,25 @@ fn delivered(folder: &Path) -> Vec<String> {
 
 /// The cache entries in the store of a cache folder.
 fn entries(cache: &Path) -> usize {
-    let folder = cache.join("uwe/store/ac/v1/network-denied");
-    let entries = std::fs::read_dir(folder).map_or(Vec::new(), |entries| entries.collect());
-    (entries.iter().flatten())
+    store_entries(&cache.join("uwe/store"))
+}
+
+fn store_entries(store: &Path) -> usize {
+    let base = store.join("ac/v1");
+    let namespaces = std::fs::read_dir(base).map_or(Vec::new(), |entries| entries.collect());
+    (namespaces.iter().flatten())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("network-denied")
+        })
+        .flat_map(|dir| {
+            std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
         .count()
 }
@@ -723,13 +739,7 @@ fn layers(front: &Path, shared: &Path) -> std::path::PathBuf {
 fn layered_store_shares() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let shared = root.path().join("shared");
-    let entries = |folder: &Path| {
-        let folder = folder.join("ac/v1/network-denied");
-        let entries = std::fs::read_dir(folder).map_or(Vec::new(), |entries| entries.collect());
-        (entries.iter().flatten())
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-            .count()
-    };
+    let entries = |folder: &Path| store_entries(folder);
     // The first machine runs both tasks; their results go to its folder and to the shared
     // store.
     let first = pipeline(root.path(), "first", SECOND);
@@ -769,10 +779,23 @@ fn layered_store_shares() {
 
 /// The cache keys of the entries in the store of a cache folder.
 fn keys(cache: &Path) -> std::collections::BTreeSet<String> {
-    let folder = cache.join("uwe/store/ac/v1/network-denied");
-    let entries = std::fs::read_dir(folder).map_or(Vec::new(), |entries| entries.collect());
-    (entries.iter().flatten())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+    let base = cache.join("uwe/store/ac/v1");
+    let namespaces = std::fs::read_dir(base).map_or(Vec::new(), |entries| entries.collect());
+    (namespaces.iter().flatten())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("network-denied")
+        })
+        .flat_map(|dir| {
+            let ns = dir.file_name().to_string_lossy().into_owned();
+            std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(move |entry| format!("{ns}/{}", entry.file_name().to_string_lossy()))
+        })
         .filter(|name| name.ends_with(".json"))
         .collect()
 }

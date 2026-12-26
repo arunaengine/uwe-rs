@@ -54,10 +54,20 @@ impl Executor for Exiting {
 }
 
 /// What the ops of the pipeline in `folder` printed in a run by `executor`.
-fn printed_by(folder: &Path, (inputs, run): (&str, &str), executor: &mut dyn Executor) -> String {
+fn printed_by(folder: &Path, given: (&str, &str), executor: &mut dyn Executor) -> String {
+    ended_by(folder, given, executor).0
+}
+
+/// What the ops of [`printed_by`] printed, and the error of the run.
+fn ended_by(
+    folder: &Path,
+    (inputs, run): (&str, &str),
+    executor: &mut dyn Executor,
+) -> (String, Option<String>) {
     let launch = |target: &Path| Launch {
         target: target.to_owned(),
         scratch: folder.join("scratch"),
+        output_dir: Some(folder.join("chosen")),
         simulated: true,
         ..Launch::default()
     };
@@ -85,9 +95,10 @@ fn printed_by(folder: &Path, (inputs, run): (&str, &str), executor: &mut dyn Exe
     };
     let mut driver = wir_runtime::WirDriver::new(&run, wir).unwrap();
     // A failed run prints too, like its `onError` handlers.
-    let _ = execute("callbacks", &mut driver, executor).into_result();
+    let ended = execute("callbacks", &mut driver, executor).into_result();
     drop(driver);
-    text.lock().unwrap().clone()
+    let text = text.lock().unwrap().clone();
+    (text, ended.err().map(|error| error.to_string()))
 }
 
 const SCRIPT: &str = "def tag() { 'one' }\nworkflow {\n    \
@@ -196,6 +207,82 @@ fn handlers_see_tasks() {
         text.ends_with("error P 3 FAILED 3\n"),
         "the trace of the task: {text}"
     );
+}
+
+/// With `workflow.failOnIgnore` the run fails at its end, after its handlers saw a success, as
+/// in Nextflow 26.04.6.
+#[test]
+fn fails_ignored_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    let script = "process P {\n    errorStrategy 'ignore'\n    script:\n    'true'\n}\n\
+                  workflow {\n    workflow.onComplete {\n        \
+                  println \"complete ${workflow.success} ${workflow.failOnIgnore}\"\n    }\n    \
+                  workflow.onError { println 'error' }\n    P()\n}\n";
+    std::fs::write(folder.join("main.nf"), script).unwrap();
+    std::fs::write(
+        folder.join("nextflow.config"),
+        "workflow.failOnIgnore = true\n",
+    )
+    .unwrap();
+    for (exit, failed) in [(3, true), (0, false)] {
+        let mut executor = Exiting { exit, first: None };
+        let (text, error) = ended_by(folder, ("{}", "ignored"), &mut executor);
+        assert_eq!(text, "complete true true\n", "exit {exit}");
+        assert_eq!(error.is_some(), failed, "exit {exit}: {error:?}");
+        if let Some(error) = error {
+            assert!(error.contains("`P` terminated"), "{error}");
+        }
+    }
+}
+
+/// An outer join gives the tuples of the native run: a side with values of only its key adds no
+/// null for a missing partner.
+#[test]
+fn joins_match_native() {
+    for (left, right, expected) in [
+        (
+            "['c', 0], ['a', 1], ['d']",
+            "['b', 9], ['a', 2], ['e', 5, 6]",
+            "[a, 1, 2] [b, 9] [c, 0, null] [d, null] [e, 5, 6]",
+        ),
+        ("['a'], ['b']", "['b', 1]", "[a, null] [b, 1]"),
+        (
+            "['a', 1], ['b', 2]",
+            "['a', 3], ['c', 4]",
+            "[a, 1, 3] [b, 2, null] [c, null, 4]",
+        ),
+        ("'a', 'b'", "'b', 'c'", "a b c"),
+        ("['a', 1, 2]", "['b', 3]", "[a, 1, 2, null] [b, null, 3]"),
+    ] {
+        let script = format!(
+            "workflow {{\n    channel.of({left})\n        \
+             .join(channel.of({right}), remainder: true).view()\n}}\n"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path();
+        std::fs::write(folder.join("main.nf"), script).unwrap();
+        let text = printed(folder, "{}", "joins");
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines.join(" "), expected, "{left} and {right}");
+    }
+}
+
+/// `workflow.outputDir` is the folder of `-output-dir`, over `outputDir` of the config.
+#[test]
+fn shows_output_folders() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    let script = "workflow {\n    println \"body ${workflow.outputDir}\"\n    \
+                  channel.of(1).map { \"map ${workflow.outputDir}\" }.view()\n    \
+                  workflow.onComplete { println \"end ${workflow.outputDir}\" }\n}\n";
+    std::fs::write(folder.join("main.nf"), script).unwrap();
+    std::fs::write(folder.join("nextflow.config"), "outputDir = 'configured'\n").unwrap();
+    let chosen = folder.join("chosen");
+    let chosen = chosen.display();
+    let expected = format!("body {chosen}\nmap {chosen}\nend {chosen}\n");
+    assert_eq!(printed(folder, "{}", "folders"), expected);
 }
 
 #[test]

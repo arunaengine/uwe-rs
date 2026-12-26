@@ -559,6 +559,7 @@ impl Nextflow {
             DriverError::new(format!("the task {} was not asked for", outcome.id))
         })?;
         let mut outcome = outcome;
+        let cached = outcome.cached && self.settings.resume;
         // The observers hear how the attempt ended once its outputs were checked, with whole
         // streams from the store: the outcome of a failed task keeps only their end.
         let heard = self.reports.as_ref().map(|reports| {
@@ -572,7 +573,7 @@ impl Nextflow {
             }
             heard
         });
-        let outcome = match &request.made {
+        let mut outcome = match &request.made {
             _ if request.agent.is_some() => self.calls.outcome(&request),
             // An `exec:` section ran when the task was asked for; its files are its outputs.
             Some(made) if outcome.exit_code == 0 => TaskOutcome {
@@ -596,6 +597,7 @@ impl Nextflow {
                 )?
             }
         };
+        outcome.cached = cached;
         Ok(Ended {
             request,
             outcome,
@@ -664,12 +666,15 @@ impl Nextflow {
         &mut self,
         options: &Options,
         processes: Vec<nextflow_plugins::observer::Process>,
-    ) {
+    ) -> Result<(), DriverError> {
         let launch_dir = launch_folder(self.settings.host.as_ref());
         if let Some(reports) = &mut self.reports {
+            let host = self.settings.host.as_mut();
+            reports.keep_earlier(host);
             let repository = self.settings.repository.as_ref();
             reports.run_started(options, &launch_dir, processes, repository);
         }
+        Ok(())
     }
 
     /// Tells the reports how an attempt ended, once its outputs were checked.
@@ -703,8 +708,24 @@ impl Nextflow {
         Ok(())
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         run_folder(&self.launch.scratch, &self.settings.run_name)
+    }
+
+    /// Publishes files of the run's own folder as copies: the folder goes with the driver, and
+    /// a link into it with it.
+    pub(crate) fn copy_own(&self, deliveries: &mut [Delivery]) {
+        let folder = self.folder();
+        for delivery in deliveries {
+            if Path::new(&delivery.location).starts_with(&folder)
+                && matches!(
+                    delivery.mode,
+                    DeliveryMode::Link | DeliveryMode::RelativeLink
+                )
+            {
+                delivery.mode = DeliveryMode::Copy;
+            }
+        }
     }
 
     /// The error of a failed run, remembering the message of its first exception.
@@ -745,6 +766,9 @@ impl Driver for Nextflow {
             host: self.settings.host.as_mut(),
             notes: &mut self.notes,
         };
+        if let Some(reports) = &mut self.reports {
+            reports.keep_earlier(&mut host);
+        }
         let (run, requests) = Run::start_retained(&loaded.module, &options, &mut host);
         // Observers hear the start once the network is built, so they get the process graph.
         if let Some(reports) = &mut self.reports {
@@ -867,18 +891,7 @@ impl Driver for Nextflow {
             None => Vec::new(),
         };
         deliveries.append(&mut self.report_deliveries);
-        // The folder of the run goes with the driver, and a link into it with it.
-        let folder = self.folder();
-        for delivery in &mut deliveries {
-            if Path::new(&delivery.location).starts_with(&folder)
-                && matches!(
-                    delivery.mode,
-                    DeliveryMode::Link | DeliveryMode::RelativeLink
-                )
-            {
-                delivery.mode = DeliveryMode::Copy;
-            }
-        }
+        self.copy_own(&mut deliveries);
         deliveries
     }
 
@@ -1407,6 +1420,7 @@ fn task_for(
         reuse,
         mounts: Vec::new(),
         zero_fails: false,
+        input_digest: request.input_digest.clone(),
     })
 }
 
@@ -1455,6 +1469,7 @@ fn exec_task(
         reuse,
         mounts: Vec::new(),
         zero_fails: false,
+        input_digest: request.input_digest.clone(),
     }
 }
 

@@ -185,7 +185,8 @@ pub fn lower_script(
     }
     let mut lowering = Lowering::new(source);
     let mut module = Module::default();
-    lowering.types = typed::enabled(script);
+    lowering.types = typed::enabled(script, "types");
+    module.strict = typed::enabled(script, "strict");
     lowering.declare_definitions(script, imports, &mut module);
     lowering.declare_classes(script, imports);
     let records: agent::Records = (script.items.iter())

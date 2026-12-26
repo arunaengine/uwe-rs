@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use content_store::Store;
 use executor::{Backend, ExecutorError};
-use task_model::{Digest, Measured, ReuseScope};
+use task_model::{Digest, KeptResults, Measured, ReuseScope};
 use workflow_graph::{
     Attempt, CancellationToken, ContainerOutcome, ExecuteError, Executor, Files, Network, Outcome,
     OutputFile, ReproducibilityCheck, Running, Task, TaskId, Verdict,
@@ -393,6 +393,7 @@ async fn outcome<B: Backend>(
     }
     if !options.reuse {
         prepared.request.scope = ReuseScope::None;
+        prepared.request.placement.kept_results = KeptResults::Ignore;
     }
     let (result, candidate) = runner
         .execute_inner(&prepared, cancel, true)

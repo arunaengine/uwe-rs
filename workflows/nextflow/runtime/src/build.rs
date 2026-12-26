@@ -101,6 +101,8 @@ pub(crate) struct Builder<'a> {
     pub base: &'a mut dyn Host,
     /// Whether tasks run their `stub:` section.
     pub stub: bool,
+    /// Whether the main script turns on the strict mode of Nextflow.
+    pub strict: bool,
     pub config: &'a Config,
     /// The output directory of the workflow outputs from `-output-dir`, over `outputDir`.
     pub output_dir: Option<String>,
@@ -168,6 +170,7 @@ impl Host for Builder<'_> {
                 mode: 0o644,
             }));
         }
+        self.refuse_written(path)?;
         let metadata = self.base.metadata(path)?;
         // What the build learns of a file, like `exists()`, pins the document too.
         if self.defer {
@@ -264,6 +267,7 @@ impl Host for Builder<'_> {
     }
 
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {
+        self.refuse_written(directory)?;
         let listed = self.base.list(directory)?;
         if self.defer {
             let mut names: Vec<&(String, bool)> = listed.iter().collect();
@@ -953,6 +957,16 @@ impl Builder<'_> {
         }
     }
 
+    /// Fails for the compiler when the build looks at a folder that it wrote a file into, as the
+    /// file is not there before the run starts.
+    fn refuse_written(&self, folder: &PathValue) -> Result<(), Error> {
+        let below = format!("{}/", folder.uri().trim_end_matches('/'));
+        match (self.written.iter()).any(|(path, _)| path.starts_with(&below)) {
+            true => self.refuse_change("listing a folder with new files"),
+            false => Ok(()),
+        }
+    }
+
     /// Fails for the compiler, which changes no files while the workflow is built.
     fn refuse_change(&self, what: &str) -> Result<(), Error> {
         match self.defer {
@@ -1268,13 +1282,14 @@ impl Builder<'_> {
                     ));
                 }
                 let output = queue(self);
+                let fail_on_duplicate =
+                    option(&options, "failOnDuplicate").is_some_and(|value| value.truth());
                 let node = Join {
                     output,
                     by: indexes(&options, "by").unwrap_or(vec![0]),
                     remainder,
-                    fail_on_duplicate: option(&options, "failOnDuplicate")
-                        .is_some_and(|value| value.truth()),
-                    fail_on_mismatch,
+                    fail_on_duplicate: fail_on_duplicate || self.strict,
+                    fail_on_mismatch: fail_on_mismatch || (self.strict && !remainder),
                     matched: Default::default(),
                     pending: Default::default(),
                     keys: Default::default(),
@@ -1377,10 +1392,12 @@ impl Builder<'_> {
                         .operator_directory()?
                         .resolve(&format!("collect-file/{}", output.0)),
                 };
-                // A name with a directory also chooses where the file goes.
+                let has_store = option(&options, "storeDir").is_some();
+                let chosen = has_store || explicit_name.is_some();
+                // A name with a directory chooses the folder only when `storeDir` is unset.
                 if let Some(text) = explicit_name {
                     let path = PathValue::parse(&text, &launch);
-                    if let Some(parent) = path.parent() {
+                    if !has_store && let Some(parent) = path.parent() {
                         directory = parent;
                     }
                     name = Some(path.name().to_owned());
@@ -1395,6 +1412,7 @@ impl Builder<'_> {
                     closure,
                     name,
                     directory,
+                    chosen,
                     new_line: option(&options, "newLine").is_some_and(|value| value.truth()),
                     sort,
                     skip,

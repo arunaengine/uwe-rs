@@ -22,6 +22,7 @@ struct Fake {
     runs: Mutex<Vec<String>>,
     staged: Mutex<Vec<Staging>>,
     policies: Mutex<Vec<(bool, Option<u64>)>>,
+    kept: Mutex<Vec<task_model::KeptResults>>,
     exit_code: i32,
     /// How long each task takes.
     delay: std::time::Duration,
@@ -49,6 +50,7 @@ impl Backend for Fake {
             .lock()
             .unwrap()
             .push((job.spec.replaces_entrypoint, job.placement.time_seconds));
+        self.kept.lock().unwrap().push(job.placement.kept_results);
         tokio::time::sleep(self.delay).await;
         let mut finished = Finished {
             address: (self.daemon.load(std::sync::atomic::Ordering::SeqCst))
@@ -132,6 +134,7 @@ fn runner_with(
         runs: Mutex::new(Vec::new()),
         staged: Mutex::new(Vec::new()),
         policies: Mutex::new(Vec::new()),
+        kept: Mutex::new(Vec::new()),
         exit_code,
         delay,
         varies,
@@ -381,6 +384,31 @@ fn resumes_tagged_images() {
 }
 
 #[test]
+fn separates_input_digests() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut first = task(root.path(), "a");
+    first.input_digest = Some("a".repeat(64));
+    let mut second = task(root.path(), "a");
+    second.input_digest = Some("b".repeat(64));
+    let runner = runner(root.path(), 0);
+    assert!(!execute(&runner, &request(&runner, &first)).reused);
+    assert!(execute(&runner, &request(&runner, &first)).reused);
+    assert!(!execute(&runner, &request(&runner, &second)).reused);
+    assert!(execute(&runner, &request(&runner, &second)).reused);
+    // Lineage resume also separates tasks that differ only in input_digest.
+    let tagged = |run: &Runner<Fake>, task: &Task| {
+        let prepared = block_on(run.request(task, Some("local/tool:dev".into()))).unwrap();
+        execute(run, &prepared)
+    };
+    let origin = runner_of(root.path(), "origin", std::time::Duration::ZERO, 0);
+    assert!(!tagged(&origin, &first).reused);
+    let mut resumed = runner_of(root.path(), "resumed", std::time::Duration::ZERO, 0);
+    resumed.resume_from(["origin".to_owned(), "resumed".to_owned()].into());
+    assert!(tagged(&resumed, &first).reused);
+    assert!(!tagged(&resumed, &second).reused);
+}
+
+#[test]
 fn reuses_shared_results() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let runner = runner(root.path(), 0);
@@ -549,6 +577,7 @@ fn reads_stored_inputs() {
         runs: Mutex::default(),
         staged: Mutex::default(),
         policies: Mutex::default(),
+        kept: Mutex::default(),
         exit_code: 0,
         delay: std::time::Duration::ZERO,
         varies: false,
@@ -1374,6 +1403,35 @@ fn replay_bypasses_cache() {
 }
 
 #[test]
+fn replay_ignores_kept() {
+    use task_model::KeptResults;
+    use task_runner::RunnerExecutor;
+    use workflow_graph::{Attempt, Executor, Reuse};
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut executor = RunnerExecutor::new(runner(root.path(), 0), None);
+    let attempt = |number, reuse| {
+        let mut task = task(root.path(), "a");
+        task.reuse = reuse;
+        Attempt {
+            task: std::sync::Arc::new(task),
+            number,
+            cancel: CancellationToken::new(),
+        }
+    };
+    let first = block_on(executor.run(attempt(1, Reuse::Allowed))).expect("runs");
+    block_on(executor.settle(first.id, first.attempt, true)).expect("accepted outputs");
+    executor.reuse = false;
+    let replayed = block_on(executor.run(attempt(2, Reuse::Allowed))).expect("replays");
+    assert!(!replayed.cached);
+    block_on(executor.run(attempt(3, Reuse::Denied))).expect("replays denied");
+    let kept = executor.runner().backend().kept.lock().unwrap();
+    assert_eq!(
+        *kept,
+        [KeptResults::Use, KeptResults::Ignore, KeptResults::Ignore]
+    );
+}
+
+#[test]
 fn disabled_skips_cache() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let runner = runner(root.path(), 0);
@@ -1389,7 +1447,9 @@ fn disabled_skips_cache() {
             .is_none()
     );
     let allowed = task(root.path(), "a");
-    execute(&runner, &request(&runner, &allowed));
+    let same = request(&runner, &allowed);
+    assert_eq!(same.request.spec.cache_key().expect("a key"), key);
+    execute(&runner, &same);
     assert!(!execute(&runner, &prepared).reused);
     let lookup = task_runner::Lookup::new(
         store,
@@ -1966,6 +2026,8 @@ fn disables_unstable_sharing() {
     assert_eq!(check.earlier_run, "run1");
     assert_eq!(check.verdict, workflow_graph::Verdict::Same);
     assert_eq!(second.backend().runs.lock().unwrap().len(), 1);
+    let ignored = [task_model::KeptResults::Ignore];
+    assert_eq!(*second.backend().kept.lock().unwrap(), ignored);
     // Without the check, the result comes from the cache and the task does not run.
     let third = runner_of(root.path(), "run3", zero, 0);
     assert!(execute(&third, &request(&third, &made)).reused);
@@ -1983,6 +2045,7 @@ fn disables_unstable_sharing() {
     let result = execute(&later, &request(&later, &made));
     assert!(!result.reused, "the tool is marked");
     assert_eq!(later.backend().runs.lock().unwrap().len(), 1);
+    assert_eq!(*later.backend().kept.lock().unwrap(), ignored);
     let marks = std::fs::read_dir(root.path().join("store/tools")).expect("marks");
     assert_eq!(marks.count(), 1);
     let store = Store::local(&root.path().join("store")).expect("a store");
@@ -2632,6 +2695,7 @@ fn scarce(
             runs: Mutex::default(),
             staged: Mutex::default(),
             policies: Mutex::default(),
+            kept: Mutex::default(),
             exit_code: 0,
             delay: std::time::Duration::ZERO,
             varies: false,

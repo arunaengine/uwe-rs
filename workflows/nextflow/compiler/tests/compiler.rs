@@ -387,11 +387,20 @@ fn pads_join_remainders() {
     let document = full(script);
     let main = graph(&document, "main");
     let join = op(main, "join.2");
-    let shape = json!({"tuple": ["dynamic", "dynamic"]});
-    assert_eq!(join["inputs"][0]["type"], shape, "the key and one list");
+    assert_eq!(join["kind"]["join"]["remainder"], true);
     assert!(join["kind"]["join"]["body"]["code"].is_string());
     let split = &op(main, "join.2/left")["kind"]["transform"]["body"]["code"];
     assert!(split.as_str().unwrap().contains("[0].collect"), "{split}");
+}
+
+#[test]
+fn compiles_strict_joins() {
+    let script = "nextflow.enable.strict = true\nworkflow {\n    channel.of([1, 'a'], [2, 'b'])\n        \
+                  .join(channel.of([1, 'x'])).view()\n}\n";
+    let document = full(script);
+    let join = &op(graph(&document, "main"), "join.2")["kind"]["join"];
+    assert_eq!(join["mismatch_error"], true, "{join}");
+    assert_eq!(join["duplicate_error"], true, "{join}");
 }
 
 #[test]

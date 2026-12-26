@@ -569,6 +569,24 @@ fn exposes_workflow_metadata() {
     assert_eq!(printed, "uwe standard demo /launch /\ndone true 2\n");
 }
 
+#[test]
+fn shows_output_folder() {
+    let folder = |output_dir: Option<&str>, text: &str| {
+        let options = Options {
+            output_dir: output_dir.map(str::to_owned),
+            config: config(text),
+            ..Options::default()
+        };
+        run("workflow {\n    println workflow.outputDir\n}", &options)
+            .expect("runs")
+            .1
+    };
+    assert_eq!(folder(None, ""), "/launch/results\n");
+    assert_eq!(folder(None, "outputDir = 'x'\n"), "/launch/x\n");
+    assert_eq!(folder(Some("/out"), "outputDir = 'x'\n"), "/out\n");
+    assert_eq!(folder(Some("out"), ""), "/launch/out\n");
+}
+
 /// The `onComplete:` section of the entry workflow runs when the run ends, after its body, and
 /// the `onError:` section does not run, as in Nextflow 26.04.6.
 #[test]
@@ -794,6 +812,41 @@ fn shapes_path_arity() {
         class("path x, arity: '1..*'", "file('/d/a.txt')"),
         "false\n"
     );
+}
+
+#[test]
+fn enforces_input_arity() {
+    let taken = |arity: &str, files: &str| {
+        let source = format!(
+            "process P {{\n    input:\n    path reads, arity: '{arity}'\n    script:\n    'true'\n}}\nworkflow {{\n    P({files})\n}}"
+        );
+        run(&source, &Options::default()).map(|(requests, _)| requests.len())
+    };
+    let two = "[file('/d/a.txt'), file('/d/b.txt')]";
+    for (arity, files, found) in [
+        ("2", "file('/d/a.txt')", 1),
+        ("1", two, 2),
+        ("1..*", "[]", 0),
+        ("3..4", two, 2),
+    ] {
+        let error = taken(arity, files).unwrap_err();
+        let expected = format!(
+            "Incorrect number of input files for process `P` -- expected {arity}, found {found}"
+        );
+        assert!(error.contains(&expected), "{error}");
+    }
+    for (arity, files) in [
+        ("2", two),
+        ("1", "file('/d/a.txt')"),
+        ("0..*", "[]"),
+        ("1..2", two),
+    ] {
+        assert_eq!(taken(arity, files), Ok(1), "{arity}");
+    }
+    for arity in ["two", "0", "0..1", "-1", "1..two"] {
+        let error = taken(arity, "file('/d/a.txt')").unwrap_err();
+        assert!(error.contains("Path arity"), "{arity}: {error}");
+    }
 }
 
 #[test]

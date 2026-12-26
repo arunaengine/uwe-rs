@@ -492,6 +492,114 @@ fn publishes_workflow_outputs() {
     );
 }
 
+/// Two files of one name from two tasks each go where their publish statement says, also in the
+/// index.
+#[test]
+fn publishes_equal_names() {
+    let process = |name: &str| {
+        format!(
+            "process {name} {{\n    output:\n    path 'out.txt'\n    script:\n    'touch out.txt'\n}}\n"
+        )
+    };
+    let script = format!(
+        "{}{}workflow {{\n    main:\n    pairs = ONE().combine(TWO())\n    publish:\n    pairs = pairs\n}}\n\
+         output {{\n    pairs {{\n        path {{ one, two ->\n            one >> 'one.txt'\n            \
+         two >> 'two/'\n        }}\n        index {{\n            path 'pairs.csv'\n        }}\n    }}\n}}\n",
+        process("ONE"),
+        process("TWO")
+    );
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    let results = directory.path().join("results");
+    let mut driver = nextflow_runtime::driver(&Launch {
+        target: directory.path().join("main.nf"),
+        output_dir: Some(results.clone()),
+        ..Launch::default()
+    })
+    .unwrap();
+    let mut places = std::collections::BTreeMap::new();
+    for task in driver.start().unwrap() {
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files: vec![workflow_graph::OutputFile {
+                path: "out.txt".into(),
+                location: format!("/work/{}/out.txt", task.step),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        driver.complete(outcome).unwrap();
+        for delivery in driver.deliveries() {
+            places.insert(delivery.location, delivery.target);
+        }
+    }
+    driver.finish().unwrap();
+    let place = |name: &str| results.join(name).to_string_lossy().into_owned();
+    let (one, two) = (place("one.txt"), place("two/out.txt"));
+    let expected = [
+        ("/work/ONE/out.txt".to_owned(), one.clone()),
+        ("/work/TWO/out.txt".to_owned(), two.clone()),
+    ];
+    assert_eq!(places, expected.into());
+    let index = std::fs::read_to_string(results.join("pairs.csv")).unwrap();
+    assert_eq!(index, format!("\"{one}\",\"{two}\"\n"));
+}
+
+/// Two published files with the same path in different storages (`s3://data/run/x` and
+/// `/data/run/x`) keep their own targets and index entries.
+#[test]
+fn separates_storage_paths() {
+    let process = |name: &str| {
+        format!("process {name} {{\n    output:\n    path 'x'\n    script:\n    'touch x'\n}}\n")
+    };
+    let script = format!(
+        "{}{}workflow {{\n    main:\n    pairs = ONE().combine(TWO())\n    publish:\n    pairs = pairs\n}}\n\
+         output {{\n    pairs {{\n        path {{ one, two ->\n            one >> 'remote.txt'\n            \
+         two >> 'local.txt'\n        }}\n        index {{\n            path 'pairs.csv'\n        }}\n    }}\n}}\n",
+        process("ONE"),
+        process("TWO")
+    );
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    let results = directory.path().join("results");
+    let mut driver = nextflow_runtime::driver(&Launch {
+        target: directory.path().join("main.nf"),
+        output_dir: Some(results.clone()),
+        ..Launch::default()
+    })
+    .unwrap();
+    let mut places = std::collections::BTreeMap::new();
+    for task in driver.start().unwrap() {
+        let location = match task.step.as_str() {
+            "ONE" => "s3://data/run/x",
+            _ => "/data/run/x",
+        };
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files: vec![workflow_graph::OutputFile {
+                path: "x".into(),
+                location: location.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        driver.complete(outcome).unwrap();
+        for delivery in driver.deliveries() {
+            places.insert(delivery.location, delivery.target);
+        }
+    }
+    driver.finish().unwrap();
+    let place = |name: &str| results.join(name).to_string_lossy().into_owned();
+    let (remote, local) = (place("remote.txt"), place("local.txt"));
+    let expected = [
+        ("s3://data/run/x".to_owned(), remote.clone()),
+        ("/data/run/x".to_owned(), local.clone()),
+    ];
+    assert_eq!(places, expected.into());
+    let index = std::fs::read_to_string(results.join("pairs.csv")).unwrap();
+    assert_eq!(index, format!("\"{remote}\",\"{local}\"\n"));
+}
+
 #[test]
 fn excludes_work_directory() {
     let directory = tempfile::tempdir().expect("a temporary directory");
@@ -600,4 +708,54 @@ workflow { MAKE() }
     let deliveries = workflow_graph::Driver::deliveries(&mut driver);
     let wanted = launch.join("chosen/made/result.txt");
     assert_eq!(deliveries[0].target, wanted.to_string_lossy());
+}
+
+/// As Nextflow documents it, `overwrite` is off by default for a task that a resumed run takes
+/// from an earlier one, so that a published file that the user edited stays.
+#[test]
+fn keeps_published_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let launched = directory.path().to_owned();
+    let deliver = |option: &str, folder: bool, (resume, cached): (bool, bool)| {
+        let path = if folder {
+            "s3://bucket/results"
+        } else {
+            "results"
+        };
+        let script = format!(
+            "process MAKE {{\n    publishDir '{path}', mode: 'copy'{option}\n    output:\n    path 'result'\n    script:\n    'true'\n}}\nworkflow {{ MAKE() }}\n"
+        );
+        std::fs::write(launched.join("main.nf"), script).unwrap();
+        let settings = nextflow_runtime::driver::Settings {
+            host: Box::new(Launched(launched.clone())),
+            resume,
+            ..Default::default()
+        };
+        let launch = Launch {
+            target: launched.join("main.nf"),
+            ..Launch::default()
+        };
+        let mut driver = nextflow_runtime::driver::Nextflow::new(&launch, settings).unwrap();
+        let tasks = workflow_graph::Driver::start(&mut driver).unwrap();
+        let outcome = workflow_graph::Outcome {
+            id: tasks[0].id,
+            cached,
+            files: vec![workflow_graph::OutputFile {
+                path: "result".into(),
+                location: "/work/result".into(),
+                directory: folder,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        workflow_graph::Driver::complete(&mut driver, outcome).unwrap();
+        workflow_graph::Driver::deliveries(&mut driver)[0].overwrite
+    };
+    assert!(!deliver("", false, (true, true)), "a resumed task");
+    assert!(deliver("", false, (true, false)), "a task that ran again");
+    assert!(deliver("", false, (false, true)), "a run that is no resume");
+    assert!(deliver(", overwrite: true", false, (true, true)));
+    assert!(!deliver(", overwrite: false", false, (false, false)));
+    // A storage provider cannot keep an existing folder, so a folder there is written again.
+    assert!(deliver("", true, (true, true)), "a remote folder");
 }

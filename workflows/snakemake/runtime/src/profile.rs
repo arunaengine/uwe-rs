@@ -8,6 +8,7 @@ use python_evaluator::modules::data::load_yaml;
 use python_evaluator::modules::render_yte;
 use python_evaluator::{Error, Interpreter, Value};
 
+use crate::utils::VERSION;
 use crate::workflow::workflow_error;
 
 #[derive(Clone, Default)]
@@ -118,12 +119,22 @@ pub fn find_named(workdir: &Path, snakefile: &Path, name: &str) -> Option<PathBu
     .find(|candidate| candidate.is_dir() && profile_file(candidate).is_some())
 }
 
-/// The settings file of a profile folder: `profile.yaml`, else `config.yaml`.
+/// The settings file of a profile folder: `profile.yaml`, else `config.yaml`, each also for a
+/// major version of Snakemake and later, like `profile.v9+.yaml`. The newest that fits wins.
 fn profile_file(folder: &Path) -> Option<PathBuf> {
-    ["profile.yaml", "config.yaml"]
-        .iter()
-        .map(|name| folder.join(name))
-        .find(|path| path.is_file())
+    let current: u32 = VERSION.split('.').next()?.parse().ok()?;
+    let entries = std::fs::read_dir(folder).ok()?.flatten();
+    let fitting = entries.filter_map(|entry| {
+        let name = entry.file_name();
+        let stem = name.to_str()?.strip_suffix(".yaml")?;
+        let (kind, version) = match stem.split_once(".v") {
+            Some((kind, version)) => (kind, version.strip_suffix('+')?.parse().ok()?),
+            None => (stem, 0),
+        };
+        let fits = ["profile", "config"].contains(&kind) && version <= current;
+        (fits && entry.path().is_file()).then(|| (version, entry.path()))
+    });
+    fitting.max().map(|(_, path)| path)
 }
 
 /// A value as a command-line option gives it: text of a scalar, which becomes a path in the

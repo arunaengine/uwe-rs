@@ -56,3 +56,27 @@ fn rejects_invalid_constraints() {
     let globbed = "x = glob_wildcards(\"{x,[}.txt\")\n";
     assert!(error(globbed).expect("an error").contains("re.error"));
 }
+
+/// Snakemake 9.27 stops with `SyntaxError: Protected and temporary flags are mutually exclusive.`
+#[test]
+fn rejects_protected_temporaries() {
+    for flags in ["temp(protected('a.txt'))", "protected(temp('a.txt'))"] {
+        let snakefile = format!("rule a:\n    output: {flags}\n    shell: 'touch {{output}}'\n");
+        let message = error(&snakefile).expect("an error");
+        assert!(message.contains("mutually exclusive"), "{flags}: {message}");
+    }
+}
+
+/// Snakemake 9.27 stops when a benchmark lacks a wildcard of the outputs, as several jobs would
+/// write it: "Not all output, log and benchmark files of rule a contain the same wildcards."
+#[test]
+fn rejects_shared_benchmarks() {
+    let snakefile = |benchmark: &str| {
+        format!(
+            "rule all:\n    input: '1.txt', '2.txt'\nrule a:\n    output: '{{x}}.txt'\n    benchmark: {benchmark}\n    shell: 'touch {{output}}'\n"
+        )
+    };
+    let message = error(&snakefile("'time.tsv'")).expect("an error");
+    assert!(message.contains("the same wildcards"), "{message}");
+    assert_eq!(error(&snakefile("'{x}.tsv'")), None);
+}

@@ -221,7 +221,8 @@ pub enum Kind {
     CollectFile {
         callback: Option<Callback>,
         name: Option<String>,
-        directory: String,
+        /// The folder that the user chose; without one the files stay in the run.
+        directory: Option<String>,
         new_line: bool,
         sort: Order,
         skip: usize,

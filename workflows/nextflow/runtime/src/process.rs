@@ -102,6 +102,8 @@ pub struct TaskRequest {
     pub staged: Vec<(PathValue, String)>,
     /// The value of each input declaration, for run observers.
     pub values: Vec<Value>,
+    /// Stable digest of non-staged `val` and `each` inputs; `None` when the process has none.
+    pub input_digest: Option<String>,
     /// The parts of each output declaration, for run observers.
     pub declared: Vec<Vec<Part>>,
     pub input_environment: Vec<(Rc<str>, Value)>,
@@ -125,6 +127,8 @@ pub struct TaskRequest {
 #[derive(Debug, Default)]
 pub struct TaskOutcome {
     pub id: TaskId,
+    /// Whether a resumed run took it from an earlier run.
+    pub cached: bool,
     pub exit_status: i32,
     /// An output collection failure, handled by the process like an execution failure.
     pub failure: Option<Error>,
@@ -212,6 +216,8 @@ pub(crate) struct Decision {
     pub retries: u32,
     pub message: String,
     pub error: Error,
+    /// The trace of the attempt, which the next one reads as `task.previousTrace`.
+    pub trace: Value,
 }
 
 /// One round's `each` choices, with the first input varying fastest.
@@ -386,8 +392,13 @@ impl Behaviour for ProcessNode {
                 context.remember_task_files(&outcome.files);
                 let (frame, task) = (&flight.frame, &flight.task);
                 let interpreter = &mut *context.interpreter;
-                let deliveries =
-                    publish::deliveries(interpreter, frame, task, &flight.publish, &files)?;
+                let deliveries = publish::deliveries(
+                    interpreter,
+                    (frame, task),
+                    &flight.publish,
+                    &files,
+                    &outcome,
+                )?;
                 context.deliver(deliveries);
                 values
             }
@@ -468,18 +479,18 @@ impl ProcessNode {
     /// and asks for it to run unless `when:` skips it.
     fn start_task(&mut self, context: &mut Context, values: Vec<Value>) -> Result<(), Error> {
         self.tasks += 1;
-        self.launch(context, values, self.tasks, None, 1)
+        self.launch(context, values, self.tasks, None, (1, None))
     }
 
     /// Asks for an attempt of a task: the first gets a new id, a retry keeps the id of the
-    /// task and counts its attempt up.
+    /// task, counts its attempt up and has the trace of the attempt before.
     fn launch(
         &mut self,
         context: &mut Context,
         values: Vec<Value>,
         index: u32,
         id: Option<TaskId>,
-        attempt: u32,
+        attempt: (u32, Option<Value>),
     ) -> Result<(), Error> {
         let (interpreter, counter) = context.binder();
         let limits = &mut self.limits;
@@ -629,7 +640,7 @@ impl Binding {
         values: Vec<Value>,
         index: u32,
         id: Option<TaskId>,
-        attempt: u32,
+        (attempt, previous): (u32, Option<Value>),
     ) -> Result<Option<Asked>, Error> {
         // An `exec:` section runs here, in a folder of its own, which it knows as
         // `task.workDir`; so it needs its id first.
@@ -648,7 +659,8 @@ impl Binding {
         let mut frame =
             interpreter.bind_task_as(&self.module, &self.process, &self.name, &values)?;
         let ext = ext_map(&self.settings)?;
-        let base = task_object(&self.name, index, attempt, None, &[], &ext);
+        let previous = previous.as_ref();
+        let base = task_object(&self.name, index, (attempt, previous), None, &[], &ext);
         let directives = self.directives(interpreter, &mut frame, &base)?;
         if index == 1 && attempt == 1 {
             for directive in &directives {
@@ -677,7 +689,14 @@ impl Binding {
                 .and_then(|directive| directive.arguments.last())
                 .is_some_and(Value::truth);
         }
-        let task = task_object(&self.name, index, attempt, None, &directives, &ext);
+        let task = task_object(
+            &self.name,
+            index,
+            (attempt, previous),
+            None,
+            &directives,
+            &ext,
+        );
         if let (Some(work_dir), Value::Map(map)) = (&work_dir, &task) {
             let path = PathValue::parse(&work_dir.to_string_lossy(), "/");
             (map.borrow_mut().entries)
@@ -738,6 +757,7 @@ impl Binding {
             },
             directives,
             staged: frame.staged.clone(),
+            input_digest: crate::hash::input_digest(&self.process, &values),
             values: values.clone(),
             declared: rendered.outputs.iter().map(declared).collect(),
             input_environment: frame.input_environment.clone(),
@@ -759,10 +779,14 @@ impl Binding {
         };
         for part in rendered.outputs.iter().flat_map(|output| &output.parts) {
             match part {
-                RenderedPart::Path { patterns, .. } | RenderedPart::Files { patterns, .. } => {
+                RenderedPart::Path { patterns, options }
+                | RenderedPart::Files {
+                    patterns, options, ..
+                } => {
                     for pattern in patterns {
-                        if !request.output_patterns.contains(pattern) {
-                            request.output_patterns.push(pattern.clone());
+                        let pattern = shell_pattern(pattern, options);
+                        if !request.output_patterns.contains(&pattern) {
+                            request.output_patterns.push(pattern);
                         }
                     }
                 }
@@ -919,7 +943,9 @@ impl Binding {
         let (name, index, attempt) = (&flight.name, flight.index, flight.attempt);
         let ext = ext_map(&self.settings)?;
         let status = Some(outcome.exit_status);
-        let base = task_object(&self.name, index, attempt, status, &[], &ext);
+        let trace = attempt_trace(&self.name, flight, outcome);
+        let previous = (attempt, Some(&trace));
+        let base = task_object(&self.name, index, previous, status, &[], &ext);
         let directives = self.directives(interpreter, &mut flight.frame, &base)?;
         let (strategy, retries) = strategy::of(&directives);
         let message = format!(
@@ -934,6 +960,7 @@ impl Binding {
             retries,
             message,
             error,
+            trace,
         })
     }
 }
@@ -956,6 +983,7 @@ impl ProcessNode {
             retries,
             message: failure,
             error,
+            trace,
         } = decision;
         let InFlight {
             name,
@@ -987,11 +1015,13 @@ impl ProcessNode {
                 interpreter.print(&format!(
                     "NOTE: {failure} -- Execution is retried ({attempt})\n"
                 ));
-                self.launch(context, values, index, Some(outcome.id), attempt + 1)?;
+                let next = (attempt + 1, Some(trace));
+                self.launch(context, values, index, Some(outcome.id), next)?;
                 Ok(State::Running)
             }
             Strategy::Ignore => {
                 interpreter.print(&format!("NOTE: {failure} -- Error is ignored\n"));
+                context.ignored.get_or_insert(error);
                 self.finish_if_done(context)
             }
             Strategy::Finish => {
@@ -1050,7 +1080,7 @@ impl Binding {
                             && !output.optional
                             && arity.is_none_or(|(minimum, _)| minimum > 0)
                         {
-                            let excluded = is_glob(pattern)
+                            let excluded = globs(pattern, options)
                                 && !inputs
                                 && (bound.staged.iter())
                                     .any(|name| output_matches(pattern, options, name));
@@ -1348,12 +1378,47 @@ fn unlimited_errors(value: &Value) -> bool {
     }
 }
 
-/// The `task` object of a task: the directives' values, with Nextflow's defaults, its attempt,
-/// and after a failure its exit status.
+/// What uwe knows of the trace of a failed attempt, by the names and in the units of Nextflow's
+/// trace record: sizes in bytes and times in milliseconds.
+fn attempt_trace(process: &str, flight: &InFlight, outcome: &TaskOutcome) -> Value {
+    let long = |value: i64| Value::Number(nextflow_evaluator::number::Number::Long(value));
+    let mut entries = vec![
+        (Value::string("task_id"), long(outcome.id.0 as i64)),
+        (Value::string("name"), Value::string(flight.name.as_str())),
+        (Value::string("process"), Value::string(process)),
+        (
+            Value::string("attempt"),
+            Value::integer(flight.attempt as i32),
+        ),
+        (Value::string("exit"), Value::integer(outcome.exit_status)),
+        (Value::string("status"), Value::string("FAILED")),
+    ];
+    for name in [
+        "tag",
+        "container",
+        "queue",
+        "cpus",
+        "memory",
+        "disk",
+        "time",
+    ] {
+        let value = match option(&flight.task, name) {
+            Some(Value::MemoryUnit(size)) => long(size),
+            Some(Value::Duration(time)) => long(time),
+            Some(value) => value,
+            None => continue,
+        };
+        entries.push((Value::string(name), value));
+    }
+    Value::map(entries)
+}
+
+/// The `task` object of a task: the directives' values, with Nextflow's defaults, its attempt
+/// with the trace of the one before, and after a failure its exit status.
 fn task_object(
     process: &str,
     index: u32,
-    attempt: u32,
+    (attempt, previous): (u32, Option<&Value>),
     exit_status: Option<i32>,
     directives: &[TaskDirective],
     ext: &Value,
@@ -1371,6 +1436,9 @@ fn task_object(
     ];
     if let Some(status) = exit_status {
         entries.push((Value::string("exitStatus"), Value::integer(status)));
+    }
+    if let Some(previous) = previous {
+        entries.push((Value::string("previousTrace"), previous.clone()));
     }
     for directive in directives {
         let value = match (directive.name.as_ref(), directive.arguments.as_slice()) {
@@ -1439,8 +1507,8 @@ fn taken_files<'a>(
     outcome: &'a TaskOutcome,
     bound: &Bound,
 ) -> Vec<&'a (String, PathValue)> {
-    let inputs =
-        !is_glob(pattern) || option(options, "includeInputs").is_some_and(|value| value.truth());
+    let inputs = !globs(pattern, options)
+        || option(options, "includeInputs").is_some_and(|value| value.truth());
     let kind = output_type(pattern, options);
     let matching = |inputs: bool, kind: FileType| -> Vec<_> {
         (outcome.files.iter())
@@ -1464,9 +1532,36 @@ fn taken_files<'a>(
     found
 }
 
+/// Whether an output pattern is a glob: one with wildcards, unless the option `glob` is off.
+fn globs(pattern: &str, options: &Value) -> bool {
+    is_glob(pattern) && option(options, "glob").is_none_or(|value| value.truth())
+}
+
+/// An output pattern as a glob, which for a plain name has its wildcards in brackets.
+pub(crate) fn shell_pattern(pattern: &str, options: &Value) -> String {
+    if !is_glob(pattern) || globs(pattern, options) {
+        return pattern.to_owned();
+    }
+    let plain = |letter: char| match letter {
+        '*' | '?' | '[' | '{' => format!("[{letter}]"),
+        letter => letter.to_string(),
+    };
+    pattern.chars().map(plain).collect()
+}
+
 /// Whether an output pattern matches a file. As in Nextflow, a glob matches hidden names only
-/// when it names their dot itself, not with a wildcard, or has the option `hidden`.
+/// when it names their dot itself, not with a wildcard, or has the option `hidden`, and files
+/// in at most `maxDepth` folders.
 pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
+    if is_glob(pattern) && !globs(pattern, options) {
+        return glob_matches(&shell_pattern(pattern, options), name);
+    }
+    if let Some(Value::Number(depth)) = option(options, "maxDepth")
+        && is_glob(pattern)
+        && name.matches('/').count() as i64 > depth.to_i64()
+    {
+        return false;
+    }
     let rooted = format!("/{name}");
     let hidden = option(options, "hidden").is_some_and(|value| value.truth());
     if hidden || !rooted.contains("/.") {
@@ -1516,7 +1611,7 @@ fn alternatives(pattern: &str) -> Vec<String> {
 pub(crate) fn output_type(pattern: &str, options: &Value) -> FileType {
     let kind = option(options, "type").filter(Value::truth);
     match kind.map(|kind| kind.to_string()).as_deref() {
-        _ if !is_glob(pattern) => FileType::Any,
+        _ if !globs(pattern, options) => FileType::Any,
         Some("file") => FileType::File,
         Some("dir") => FileType::Directory,
         None if pattern.contains("**") => FileType::File,

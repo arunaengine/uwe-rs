@@ -300,7 +300,9 @@ pub fn step_all(progress: &mut Progress, document: &Document, processes: &mut Pr
             Err(why) => {
                 // A failed round cancels the rounds that still run.
                 for round in std::mem::take(&mut rounding.active).into_keys() {
-                    progress.cancel(round);
+                    if !progress.finishing {
+                        progress.cancel(round);
+                    }
                 }
                 processes.remove(&at);
                 let path = progress.node(at).path.clone();

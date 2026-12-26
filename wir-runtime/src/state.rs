@@ -56,6 +56,10 @@ pub struct Progress {
     omitted: Vec<HashSet<String>>,
     /// Why ops failed, for those failures that no dependency waits for.
     pub failures: Vec<String>,
+    /// Whether a failed process lets its running rounds end instead of cancelling them.
+    pub finishing: bool,
+    /// Whether a failed process stops the whole run, also from inside a call.
+    pub stopping: bool,
     defs: Vec<TypeDef>,
     /// The nodes that may handle a failure of a node with a status, once they succeed: a
     /// `handles` of theirs, or an `after` dependency on that status.
@@ -99,6 +103,8 @@ impl Progress {
             omitted_inputs: HashSet::new(),
             omitted: Vec::new(),
             failures: Vec::new(),
+            finishing: false,
+            stopping: false,
             defs,
             candidates: HashMap::new(),
             held: Vec::new(),
@@ -443,6 +449,35 @@ impl Progress {
             match self.node(at).parent {
                 Some(call) => self.inner.push((call, why)),
                 None => self.failures.push(why),
+            }
+        }
+    }
+
+    /// Moves fatal inner failures into `failures` when finishing before a call could close.
+    pub fn promote_inner(&mut self) {
+        if !(self.finishing || self.stopping) || !self.failures.is_empty() {
+            return;
+        }
+        let fatal: Vec<String> = self
+            .inner
+            .iter()
+            .filter(|(call, _)| self.fatal_call(*call))
+            .map(|(_, why)| why.clone())
+            .collect();
+        self.failures.extend(fatal);
+    }
+
+    fn fatal_call(&self, mut call: usize) -> bool {
+        loop {
+            if matches!(self.node(call).op.kind, Kind::Map(ref map) if map.min_success.is_some()) {
+                return false;
+            }
+            if self.candidates.contains_key(&(call, Status::Failed)) {
+                return false;
+            }
+            match self.node(call).parent {
+                Some(parent) => call = parent,
+                None => return true,
             }
         }
     }

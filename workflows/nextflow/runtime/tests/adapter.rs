@@ -258,7 +258,7 @@ fn matches_native_traces() {
     let expected = trace(&native.deliveries());
     drop(native);
     let mut adapter = Adapter::new(&launch, settings(directory.path()), json!({})).unwrap();
-    adapter.start(Vec::new());
+    adapter.start(Vec::new()).unwrap();
     let words = [json!([{"id": "a"}, "hello"]), json!([{"id": "b"}, "world"])];
     for (index, (task, word)) in started.iter().zip(&words).enumerate() {
         let prepared = adapter.prepare(
@@ -400,4 +400,152 @@ fn names_remote_files() {
         [(location.to_owned(), "result.txt".to_owned())],
         "named by it too"
     );
+}
+
+/// A resumed compiled run leaves the published files of the tasks it takes from an earlier run.
+#[test]
+fn keeps_published_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, greet, _) = setup(directory.path());
+    let word = [json!([{"id": "a"}, "hello"])];
+    for (resume, cached) in [(true, true), (true, false), (false, true)] {
+        let settings = Settings {
+            resume,
+            ..settings(directory.path())
+        };
+        let mut adapter = Adapter::new(&launch, settings, json!({})).unwrap();
+        let task = run(adapter.prepare(&greet, &word, 1, TaskId(1)).unwrap());
+        let outcome = Outcome {
+            cached,
+            ..outcome(&task, 1, 0, &["hello.txt"])
+        };
+        let (_, deliveries) = accepted(adapter.complete(outcome).unwrap());
+        let kept = resume && cached;
+        assert_eq!(deliveries[0].overwrite, !kept, "{resume}, {cached}");
+    }
+}
+
+/// A retry reads the trace of the attempt before, as the Nextflow documentation shows it.
+#[test]
+fn reads_previous_traces() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, _, _) = setup(directory.path());
+    let script = r#"
+process GROW {
+    tag "sample"
+    cpus 2
+    time '1h'
+    memory { task.attempt > 1 ? task.previousTrace.memory * 2 : 1.GB }
+    errorStrategy { task.previousTrace?.exit in 137..140 ? 'retry' : 'terminate' }
+    maxRetries 3
+    script:
+    def before = task.previousTrace
+    """
+    echo ${before?.exit} ${before?.cpus} ${before?.attempt} ${before?.status} ${before?.name}
+    echo ${before?.process} ${before?.tag} ${before?.time} ${before?.peak_rss}
+    """
+}
+
+workflow {
+    GROW()
+}
+"#;
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    std::fs::remove_file(directory.path().join("nextflow.config")).unwrap();
+    let mut native = Nextflow::new(&launch, settings(directory.path())).unwrap();
+    let mut adapter = Adapter::new(&launch, settings(directory.path()), json!({})).unwrap();
+    let call = Call {
+        script: directory
+            .path()
+            .join("main.nf")
+            .to_string_lossy()
+            .into_owned(),
+        process: "GROW".into(),
+        name: "GROW".into(),
+        singleton: true,
+    };
+    let mut task = native.start().unwrap().remove(0);
+    same(
+        &task,
+        &run(adapter.prepare(&call, &[], 1, task.id).unwrap()),
+    );
+    let gigabytes = |task: &Task| task.resources.memory_bytes.map(|bytes| bytes >> 30);
+    assert_eq!(gigabytes(&task), Some(1));
+    for (attempt, memory) in [(1, 2), (2, 4)] {
+        let failed = outcome(&task, attempt, 137, &[]);
+        let retried = native.complete(failed.clone()).unwrap().remove(0);
+        let Completed::Retry(again) = adapter.complete(failed).unwrap() else {
+            panic!("a retry")
+        };
+        same(&retried, &again);
+        assert_eq!(gigabytes(&retried), Some(memory), "after attempt {attempt}");
+        let script = retried.script.as_deref().unwrap_or_default();
+        let expected =
+            format!("echo 137 2 {attempt} FAILED GROW (sample)\necho GROW sample 3600000 null\n");
+        assert!(script.ends_with(&expected), "{script}");
+        task = retried;
+    }
+}
+
+/// Plain numbers for `time` (milliseconds) and `memory` (bytes) on retries convert cleanly and
+/// respect `resourceLimits`, as in Nextflow's `TaskConfig.groovy`.
+#[test]
+fn limits_retried_resources() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, _, _) = setup(directory.path());
+    let script = r#"
+process GROW {
+    resourceLimits memory: 3.GB, time: '3h'
+    time { task.attempt > 1 ? task.previousTrace.time * 2 : '1h' }
+    memory { task.attempt > 1 ? task.previousTrace.memory * 2 : 1.GB }
+    errorStrategy 'retry'
+    maxRetries 3
+    script:
+    "echo ${task.time} ${task.memory}"
+}
+
+workflow {
+    GROW()
+}
+"#;
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    std::fs::remove_file(directory.path().join("nextflow.config")).unwrap();
+    let mut native = Nextflow::new(&launch, settings(directory.path())).unwrap();
+    let mut adapter = Adapter::new(&launch, settings(directory.path()), json!({})).unwrap();
+    let call = Call {
+        script: directory
+            .path()
+            .join("main.nf")
+            .to_string_lossy()
+            .into_owned(),
+        process: "GROW".into(),
+        name: "GROW".into(),
+        singleton: true,
+    };
+    let mut task = native.start().unwrap().remove(0);
+    same(
+        &task,
+        &run(adapter.prepare(&call, &[], 1, task.id).unwrap()),
+    );
+    assert_eq!(task.resources.time_seconds, Some(3600));
+    assert_eq!(task.resources.memory_bytes, Some(1 << 30));
+    for (attempt, seconds, gigabytes) in [(1, 7200, 2), (2, 10800, 3)] {
+        let failed = outcome(&task, attempt, 137, &[]);
+        let retried = native.complete(failed.clone()).unwrap().remove(0);
+        let Completed::Retry(again) = adapter.complete(failed).unwrap() else {
+            panic!("a retry")
+        };
+        same(&retried, &again);
+        assert_eq!(
+            retried.resources.time_seconds,
+            Some(seconds),
+            "time after attempt {attempt}"
+        );
+        assert_eq!(
+            retried.resources.memory_bytes.map(|b| b >> 30),
+            Some(gigabytes),
+            "memory after attempt {attempt}"
+        );
+        task = retried;
+    }
 }

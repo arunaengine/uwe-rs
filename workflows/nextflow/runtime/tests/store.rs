@@ -424,3 +424,63 @@ fn ignores_staged_input() {
         "task must run when storeDir only holds the input name"
     );
 }
+
+/// The output options `glob` and `maxDepth` hold for the files of the store too.
+#[test]
+fn follows_output_options() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    std::fs::create_dir_all(store.join("a/b")).unwrap();
+    for name in ["x[1].txt", "x1.txt", "a/one.txt", "a/b/two.txt"] {
+        std::fs::write(store.join(name), "stored").unwrap();
+    }
+    for (pattern, expected) in [
+        ("'x[1].txt', glob: false", "x[1].txt\n"),
+        ("'x[1].txt'", "x1.txt\n"),
+        ("'a/**.txt', maxDepth: 1", "one.txt\n"),
+        ("'a/**.txt'", "[two.txt, one.txt]\n"),
+    ] {
+        let body = format!(
+            "storeDir '{}'\n input:\n path text\n output:\n path {pattern}",
+            store.display()
+        );
+        // No task runs, so one that ends without files would fail.
+        assert_eq!(ended(root.path(), &body, &[], false), expected, "{pattern}");
+    }
+    // The first run asks for the file of that name and puts it into the store.
+    let other = root.path().join("empty");
+    let body = format!(
+        "storeDir '{}'\n input:\n path text\n output:\n path 'x[1].txt', glob: false",
+        other.display()
+    );
+    let made = ["x[1].txt", "x1.txt"];
+    assert_eq!(ended(root.path(), &body, &made, false), "x[1].txt\n");
+    assert!(other.join("x[1].txt").exists() && !other.join("x1.txt").exists());
+}
+
+/// A result reused from `storeDir` counts as cached, so `publishDir` does not overwrite an
+/// existing published file unless `overwrite: true` is set.
+#[test]
+fn keeps_published_stored() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("stored");
+    let published = root.path().join("published");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("out.txt"), "stored").unwrap();
+    for (option, expected) in [("", false), (", overwrite: true", true)] {
+        let source = format!(
+            "process P {{\n storeDir '{}'\n publishDir '{}' {option}\n output:\n path 'out.txt'\n script:\n 'exit 9'\n}}\nworkflow {{ P() }}",
+            store.display(),
+            published.display()
+        );
+        let parsed = parse_script(&source);
+        let module = Rc::new(lower_module(&parsed.tree, &source).unwrap());
+        let mut output = Output::default();
+        let (mut run, requests) = Run::start(&module, &Options::default(), &mut output).unwrap();
+        assert!(requests.is_empty());
+        let deliveries = run.take_deliveries();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].overwrite, expected, "option: {option:?}");
+        run.finish(&mut output).unwrap();
+    }
+}

@@ -173,6 +173,7 @@ impl Run {
                     options,
                     base: &mut session,
                     stub: options.stub,
+                    strict: module.strict,
                     config: &options.config,
                     output_dir: options.output_dir.clone(),
                     exec_folder: options.exec_folder.clone().map(Rc::from),
@@ -275,7 +276,15 @@ impl Run {
         }
         self.ready()?;
         workflow::finish(&self.workflow, true, self.network.succeeded);
-        self.handlers(host, false, Value::Null, false)
+        self.handlers(host, false, Value::Null, false)?;
+        match self.network.ignored.take() {
+            Some(error) if workflow::property(&self.workflow, "failOnIgnore").truth() => {
+                // As in Nextflow, `onComplete` sees a success and `onError` is not called.
+                self.on_error_called = true;
+                Err(error)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the run can finish well: no failure and no step that still waits for input.
@@ -408,6 +417,7 @@ pub fn export(
         options,
         base: &mut session,
         stub: options.stub,
+        strict: module.strict,
         config: &options.config,
         output_dir: options.output_dir.clone(),
         exec_folder: options.exec_folder.clone().map(Rc::from),

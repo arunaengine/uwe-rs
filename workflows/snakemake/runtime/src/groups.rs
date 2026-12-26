@@ -190,6 +190,7 @@ pub fn combine(
     id: TaskId,
     pipes: &[String],
     services: &[String],
+    prior: &[Vec<String>],
 ) -> Result<Task, String> {
     let mut members = members.to_vec();
     let mut conflicts = HashSet::new();
@@ -284,7 +285,7 @@ pub fn combine(
         layered(&members, &mut group.resources);
     }
     if parallel {
-        script = crate::pipes::script(&members, pipes, services);
+        script = crate::pipes::script(&members, pipes, services, prior);
     }
     group.command = vec![
         if parallel { "bash" } else { "sh" }.into(),

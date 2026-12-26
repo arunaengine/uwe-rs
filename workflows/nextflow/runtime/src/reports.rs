@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nextflow_config::Config;
 use nextflow_evaluator::date;
+use nextflow_evaluator::interpreter::Host;
 use nextflow_evaluator::value::Value;
 use nextflow_plugins::observer::{self, Counts, End, Event, Observer, Record, Start};
 use workflow_graph::render::{Format, Options, View, render};
@@ -50,7 +51,7 @@ enum Kind {
 /// The reports that the config asks for, and what the run told them so far.
 pub(crate) struct Reports {
     /// Each report that the config turns on, with the file it goes to.
-    wanted: Vec<(Kind, PathBuf)>,
+    wanted: Vec<(Kind, PathBuf, bool)>,
     fields: Vec<String>,
     separator: String,
     workflow: String,
@@ -164,7 +165,8 @@ impl Reports {
             let file = (config.get(&[scope, "file"]).map(|file| file.to_string()))
                 .filter(|file| !file.is_empty())
                 .unwrap_or(default);
-            wanted.push((kind, launch_dir.join(file)));
+            let overwrite = (config.get(&[scope, "overwrite"])).is_some_and(|value| value.truth());
+            wanted.push((kind, launch_dir.join(file), overwrite));
         }
         let fields = match config.get(&["trace", "fields"]) {
             Some(Value::List(list)) => (list.borrow().items.iter())
@@ -213,6 +215,29 @@ impl Reports {
     /// Whether run observers hear the events of the run.
     pub fn observed(&self) -> bool {
         !self.observers.is_empty()
+    }
+
+    /// Keeps the reports of an earlier run, unless the `overwrite` of their scope is set: as in
+    /// Nextflow, the run goes on without writing a new report and warns.
+    pub fn keep_earlier(&mut self, host: &mut dyn Host) {
+        for (kind, target, overwrite) in std::mem::take(&mut self.wanted) {
+            if overwrite || !target.exists() {
+                self.wanted.push((kind, target, overwrite));
+                continue;
+            }
+            let scope = match kind {
+                Kind::Trace => "trace",
+                Kind::Timeline => "timeline",
+                Kind::Report => "report",
+                Kind::Dag => "dag",
+            };
+            let message = format!(
+                "the {scope} file {} already exists -- set `{scope}.overwrite` to true in the \
+                 config to replace it",
+                target.display()
+            );
+            host.print(&format!("WARN: {message}\n"));
+        }
     }
 
     /// Tells the observers that the run starts, with its options, its processes and where
@@ -485,7 +510,7 @@ impl Reports {
         }
         std::fs::create_dir_all(folder)?;
         let mut deliveries = Vec::new();
-        for (kind, target) in &self.wanted {
+        for (kind, target, overwrite) in &self.wanted {
             let text = match kind {
                 Kind::Trace => self.trace(),
                 Kind::Timeline => self.timeline(),
@@ -501,7 +526,7 @@ impl Reports {
                 location: written.to_string_lossy().into_owned(),
                 target: target.to_string_lossy().into_owned(),
                 mode: DeliveryMode::Copy,
-                overwrite: true,
+                overwrite: *overwrite,
             });
         }
         Ok(deliveries)

@@ -56,6 +56,8 @@ pub enum Completed {
     Retry(Box<Task>),
     /// The error strategy ignores the failure, or `when:` skips the next attempt.
     Ignored(String),
+    /// It failed with the strategy `finish`: the running tasks end before the run does.
+    Finishing(String),
     Failed(String),
 }
 
@@ -74,6 +76,8 @@ pub struct Adapter {
     notes: Vec<Note>,
     /// The first task that failed for good, with the trace that an `onError` handler gets.
     failed: Option<(workflow_graph::TaskId, Json)>,
+    /// The first ignored failure of a task.
+    ignored: Option<String>,
 }
 
 /// What a run tells its handlers of itself: its start in milliseconds since the epoch, the
@@ -105,6 +109,7 @@ impl Adapter {
             flights: HashMap::new(),
             notes: Vec::new(),
             failed: None,
+            ignored: None,
         };
         let (module, params) = (adapter.module.clone(), adapter.options.config.params());
         adapter.interpret(|interpreter| {
@@ -125,13 +130,18 @@ impl Adapter {
     ) -> Result<Prepared, DriverError> {
         let binding = self.binding(call)?;
         let values = inputs.iter().map(bridge::from_json).collect();
-        self.attempt(binding, values, index, TaskId(id.0), 1)
+        self.attempt(binding, values, index, TaskId(id.0), (1, None))
     }
 
     /// Reads the files of outcomes, like the standard output of a task, through the files
     /// provider of the executor.
     pub fn use_files(&mut self, files: std::sync::Arc<dyn workflow_graph::Files>) {
         Driver::use_files(&mut self.driver, files);
+    }
+
+    /// The folder with the files that `exec:` sections make, which goes with the adapter.
+    pub fn folder(&self) -> std::path::PathBuf {
+        self.driver.folder()
     }
 
     /// The `maxForks` and `fair` directives of a call, once its first task fixed them.
@@ -173,6 +183,12 @@ impl Adapter {
         self.failed.as_ref().map(|(id, trace)| (*id, trace))
     }
 
+    /// The ignored failure that fails a run at its end with `workflow.failOnIgnore`.
+    pub fn refused(&self) -> Option<&str> {
+        let refuses = crate::workflow::property(&self.workflow, "failOnIgnore").truth();
+        self.ignored.as_deref().filter(|_| refuses)
+    }
+
     /// Takes the outcome of an attempt that [`Adapter::prepare`] or a retry asked for.
     pub fn complete(&mut self, outcome: Outcome) -> Result<Completed, DriverError> {
         let id = TaskId(outcome.id.0);
@@ -189,8 +205,8 @@ impl Adapter {
 
     /// Starts the observers and reports of the run, which the config turns on, with the
     /// process graph of the pipeline that the compiler recorded.
-    pub fn start(&mut self, processes: Vec<observer::Process>) {
-        self.driver.reports_started(&self.options, processes);
+    pub fn start(&mut self, processes: Vec<observer::Process>) -> Result<(), DriverError> {
+        self.driver.reports_started(&self.options, processes)
     }
 
     /// Tells the reports that an attempt started.
@@ -245,7 +261,7 @@ impl Adapter {
         values: Vec<Value>,
         index: u32,
         id: TaskId,
-        attempt: u32,
+        attempt: (u32, Option<Value>),
     ) -> Result<Prepared, DriverError> {
         let mut limits = self.limits.get(&binding.name).copied().unwrap_or_default();
         let asked = self.interpret(|interpreter| {
@@ -288,15 +304,22 @@ impl Adapter {
     ) -> Result<Completed, DriverError> {
         enum Next {
             Done(Completed),
-            Retry,
+            /// With the trace of the attempt that failed.
+            Retry(Value),
         }
         let mut trace = None;
+        let mut ignored = None;
         let next = self.interpret(|interpreter| {
             let failure = match binding.collect(interpreter, &mut flight, &mut outcome)? {
                 Collected::Values { mut values, files } => {
                     let (frame, task) = (&flight.frame, &flight.task);
-                    let deliveries =
-                        publish::deliveries(interpreter, frame, task, &flight.publish, &files)?;
+                    let deliveries = publish::deliveries(
+                        interpreter,
+                        (frame, task),
+                        &flight.publish,
+                        &files,
+                        &outcome,
+                    )?;
                     flight.typed_values(interpreter, &mut values)?;
                     let outputs = values
                         .iter()
@@ -324,6 +347,7 @@ impl Adapter {
                 strategy,
                 retries,
                 message,
+                trace: previous,
                 ..
             } = decision;
             let attempt = flight.attempt;
@@ -331,18 +355,22 @@ impl Adapter {
                 Strategy::Retry if attempt <= retries => {
                     let note = format!("NOTE: {message} -- Execution is retried ({attempt})\n");
                     interpreter.print(&note);
-                    Next::Retry
+                    Next::Retry(previous)
                 }
                 Strategy::Ignore => {
                     interpreter.print(&format!("NOTE: {message} -- Error is ignored\n"));
+                    ignored = Some(message.clone());
                     Next::Done(Completed::Ignored(message))
                 }
-                _ => {
+                strategy => {
                     // As the native driver keeps the task that fails the run.
                     trace = Some(json!({"task_id": outcome.id.0.to_string(),
                         "name": flight.name(), "process": &*binding.name,
                         "exit": outcome.exit_status, "attempt": attempt, "status": "FAILED"}));
-                    Next::Done(Completed::Failed(message))
+                    Next::Done(match strategy {
+                        Strategy::Finish => Completed::Finishing(message),
+                        _ => Completed::Failed(message),
+                    })
                 }
             })
         })?;
@@ -350,10 +378,18 @@ impl Adapter {
             let id = workflow_graph::TaskId(outcome.id.0);
             self.failed.get_or_insert((id, trace));
         }
-        if let Next::Done(completed) = next {
-            return Ok(completed);
-        }
-        let (values, index, attempt) = (flight.values, flight.index, flight.attempt + 1);
+        self.ignored = self.ignored.take().or(ignored);
+        let trace = match next {
+            Next::Done(mut completed) => {
+                if let Completed::Accepted { deliveries, .. } = &mut completed {
+                    self.driver.copy_own(deliveries);
+                }
+                return Ok(completed);
+            }
+            Next::Retry(trace) => trace,
+        };
+        let (values, index) = (flight.values, flight.index);
+        let attempt = (flight.attempt + 1, Some(trace));
         Ok(
             match self.attempt(binding, values, index, outcome.id, attempt)? {
                 Prepared::Run(task) => Completed::Retry(task),

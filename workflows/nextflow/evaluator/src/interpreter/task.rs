@@ -250,16 +250,14 @@ impl Interpreter<'_> {
                 };
                 let stage_as = option("stageAs").or_else(|| option("name"));
                 // One file is a path, not a list, unless the arity allows more.
-                let single = option("arity").is_none_or(|arity| {
-                    let arity = arity.to_string();
-                    let most = arity
-                        .rsplit("..")
-                        .next()
-                        .unwrap_or(&arity)
-                        .trim()
-                        .to_owned();
-                    most == "1"
-                });
+                let arity = option("arity").map(|arity| arity.to_string());
+                let bounds = match arity.as_deref() {
+                    Some(text) => Some(parse_arity(text).map_err(|message| {
+                        thrown(Exception::new("IllegalArityException", message), span)
+                    })?),
+                    None => None,
+                };
+                let single = bounds.is_none_or(|(_, most)| most == Some(1));
                 let name = match (pattern, stage_as) {
                     (Some(pattern), _) => {
                         Some(self.expression(&mut task.frame, pattern)?.to_string())
@@ -273,7 +271,24 @@ impl Interpreter<'_> {
                     (true, _) => value.clone(),
                     (false, _) => self.file_values(task, value)?,
                 };
+                let before = task.staged.len();
                 let mut staged = stage(task, &value, name.as_deref(), single, span)?;
+                let count = task.staged.len() - before;
+                // The arity of a typed input only says whether it takes one file or a list.
+                if let (Some(arity), Some((least, most))) = (arity, bounds)
+                    && !listed
+                    && (count < least || most.is_some_and(|most| count > most))
+                {
+                    let message = format!(
+                        "Incorrect number of input files for process `{}` -- expected {arity}, \
+                         found {count}",
+                        task.process
+                    );
+                    return Err(thrown(
+                        Exception::new("IllegalArityException", message),
+                        span,
+                    ));
+                }
                 if let (true, Value::List(list)) = (listed, &staged) {
                     let items = list.borrow().items.clone();
                     staged = Value::list(items);
@@ -734,6 +749,35 @@ impl Interpreter<'_> {
         }
         Ok(outputs)
     }
+}
+
+/// Parses an input path arity like `2` or `1..*`, matching Nextflow's `ArityParam`.
+fn parse_arity(arity: &str) -> Result<(usize, Option<usize>), &'static str> {
+    let invalid = "Path arity should be a number (e.g. '1') or a range (e.g. '1..*')";
+    let text = arity.trim();
+    let (least, most) = if let Ok(count) = text.parse::<i32>() {
+        (count, Some(count))
+    } else if let Some((low, high)) = text.split_once("..") {
+        let low = low.trim().parse::<i32>().map_err(|_| invalid)?;
+        let high = high.trim();
+        let high = match high {
+            "*" => None,
+            _ => Some(high.parse::<i32>().map_err(|_| invalid)?),
+        };
+        (low, high)
+    } else {
+        return Err(invalid);
+    };
+    if least < 0 {
+        return Err("Path arity min value must be greater or equals to 0");
+    }
+    if most.is_some_and(|most| most < 1) {
+        return Err("Path arity max value must be greater or equals to 1");
+    }
+    if least == 0 && most == Some(1) {
+        return Err("Path arity 0..1 is not allowed");
+    }
+    Ok((least as usize, most.map(|most| most as usize)))
 }
 
 /// The staged form of an input value: a path, or a `BlankSeparatedList` of paths, which is

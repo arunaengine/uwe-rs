@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 use wir_runtime::{Settings, WirDriver};
-use workflow_graph::{Driver, Launch, Outcome, OutputFile, Task};
+use workflow_graph::{Driver, Launch, Outcome, OutputFile, Reuse, Task};
 
 /// A driver of the one task op `make` with `capture` for its output `out`, the task fields
 /// `rules`, like `accept`, and the `retry` attribute when it is not 0.
@@ -126,7 +126,11 @@ fn acceptance_callback() {
     );
     let tasks = driver.start().unwrap();
     let again = driver.complete(outcome(folder.path(), &tasks[0], 1, &["a.out"]));
-    assert_eq!(again.unwrap(), tasks, "a rejected attempt runs again");
+    let retry = Task {
+        reuse: Reuse::Denied,
+        ..tasks[0].clone()
+    };
+    assert_eq!(again.unwrap(), [retry], "a rejected attempt runs again");
     assert!(!driver.take_acceptance(tasks[0].id, 1));
     driver
         .complete(outcome(folder.path(), &tasks[0], 2, &["a.out"]))
@@ -154,7 +158,11 @@ fn cached_rejection() {
         ..outcome(folder.path(), &tasks[0], 1, &["a.out"])
     };
     let again = driver.complete(cached).unwrap();
-    assert_eq!(again, tasks, "a rejected cached outcome runs again");
+    let retry = Task {
+        reuse: Reuse::Denied,
+        ..tasks[0].clone()
+    };
+    assert_eq!(again, [retry], "a rejected cached outcome runs again");
     assert!(!driver.take_acceptance(tasks[0].id, 1));
 }
 

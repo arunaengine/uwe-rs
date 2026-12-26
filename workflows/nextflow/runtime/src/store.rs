@@ -9,7 +9,7 @@ use nextflow_evaluator::interpreter::{
 };
 use nextflow_evaluator::value::{PathValue, Value};
 
-use crate::process::{TaskOutcome, names_hidden, output_matches, output_type};
+use crate::process::{TaskOutcome, names_hidden, output_matches, output_type, shell_pattern};
 
 /// The start of the name of a folder that holds a copy into the store until it is complete.
 const STORING: &str = ".storing-";
@@ -47,19 +47,23 @@ pub(crate) fn files(
     {
         return Ok(None);
     }
-    let mut stored = TaskOutcome::default();
+    let mut stored = TaskOutcome {
+        cached: true,
+        ..TaskOutcome::default()
+    };
     for part in outputs.iter().flat_map(|output| &output.parts) {
         match part {
             RenderedPart::Value(_) => {}
             RenderedPart::Path { patterns, options } => {
                 for pattern in patterns {
+                    let shown = shell_pattern(pattern, options);
                     let mut listed = |file_type| {
                         let options = GlobOptions {
                             file_type,
                             hidden: Some(names_hidden(pattern, options)),
                             ..GlobOptions::default()
                         };
-                        glob::glob(host, &directory.resolve(pattern).uri(), &options)
+                        glob::glob(host, &directory.resolve(&shown).uri(), &options)
                     };
                     let named = |path: &PathValue| {
                         path.path

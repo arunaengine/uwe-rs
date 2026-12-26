@@ -16,12 +16,12 @@ use crate::value::Value;
 pub(super) const LEGACY_INPUT: &str = "Typed input declaration is not allowed in legacy process \
      -- set `nextflow.enable.types = true` to use typed processes in this script";
 
-/// Whether a script sets `nextflow.enable.types = true`.
-pub(super) fn enabled(script: &ast::Script) -> bool {
+/// Whether a script sets a feature flag like `nextflow.enable.types = true`.
+pub(super) fn enabled(script: &ast::Script, flag: &str) -> bool {
     script.items.iter().any(|item| match item {
         Item::FeatureFlag { name, value, .. } => {
             let name: Vec<&str> = name.iter().map(|part| part.text.as_str()).collect();
-            name == ["enable", "types"]
+            name == ["enable", flag]
                 && matches!(value.kind, Syntax::Literal(ast::Literal::Boolean(true)))
         }
         _ => false,

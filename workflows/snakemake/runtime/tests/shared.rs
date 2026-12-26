@@ -2274,3 +2274,118 @@ rule read:
     assert!(!read_cmd.contains("stale"), "{read_cmd}");
     assert!(read_cmd.contains("2.00\t"), "{read_cmd}");
 }
+
+/// A benchmark producer and its reader in one shared group must not run in one task, or the
+/// reader sees the stale benchmark file of an earlier run before the new one is written.
+#[test]
+fn reads_grouped_benchmark() {
+    struct LocalHost {
+        store: PathBuf,
+        seen: Vec<String>,
+        commands: Vec<(String, Vec<String>)>,
+    }
+    impl Executor for LocalHost {
+        fn run(&mut self, attempt: Attempt) -> Running {
+            let task = &attempt.task;
+            self.commands
+                .push((task.step.clone(), task.command.clone()));
+            let folder = PathBuf::from(task.workdir.clone().unwrap_or_default());
+            if task.outputs.iter().any(|output| output.ends_with("out.txt")) {
+                std::fs::write(folder.join("out.txt"), "new\n").unwrap();
+            }
+            if task
+                .outputs
+                .iter()
+                .any(|output| output.ends_with("final.txt"))
+            {
+                let text = std::fs::read_to_string(folder.join("times.tsv")).unwrap_or_default();
+                self.seen.push(text);
+                std::fs::write(folder.join("final.txt"), "done\n").unwrap();
+            }
+            let mut files = Vec::new();
+            for output in &task.outputs {
+                let path = Path::new(output.trim_end_matches('/'));
+                let Ok(metadata) = std::fs::metadata(path) else {
+                    continue;
+                };
+                let location = self.store.join(format!("{}-{}", task.id, files.len()));
+                if metadata.is_file() {
+                    std::fs::copy(path, &location).unwrap();
+                }
+                files.push(OutputFile {
+                    path: output.clone(),
+                    location: location.to_string_lossy().into_owned(),
+                    directory: metadata.is_dir(),
+                    ..OutputFile::default()
+                });
+            }
+            let started = std::time::SystemTime::UNIX_EPOCH;
+            let ended = started + std::time::Duration::from_secs(2);
+            Running::ended(Ok(Outcome {
+                id: task.id,
+                files,
+                started: Some(started),
+                ended: Some(ended),
+                ..Outcome::default()
+            }))
+        }
+
+        fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+            Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+        }
+    }
+
+    let snakefile = r#"
+rule all:
+    input: "final.txt"
+rule make:
+    output: "out.txt"
+    benchmark: "times.tsv"
+    group: "g"
+    shell: "unused"
+rule read:
+    input: "out.txt", "times.tsv"
+    output: "final.txt"
+    group: "g"
+    params: seen=lambda wildcards, input: open(input[1]).read().splitlines()[-1]
+    shell: "echo '{params.seen}'"
+"#;
+    let folder = folder();
+    let work = folder.path().join("work");
+    std::fs::write(work.join("Snakefile"), snakefile).unwrap();
+    std::fs::write(work.join("out.txt"), "old\n").unwrap();
+    std::fs::write(work.join("times.tsv"), "s\told\n99.00\tstale\n").unwrap();
+    std::fs::write(work.join("final.txt"), "old\n").unwrap();
+    let launch = Launch {
+        target: work.clone(),
+        scratch: folder.path().join("scratch"),
+        forceall: true,
+        ..Launch::default()
+    };
+    let options = snakemake_runtime::RunSettings {
+        shared_workdir: true,
+        ..Default::default()
+    };
+    let mut driver = snakemake_runtime::driver_with_options(&launch, Default::default(), options)
+        .expect("a driver");
+    let store = folder.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let mut host = LocalHost {
+        store,
+        seen: Vec::new(),
+        commands: Vec::new(),
+    };
+    let execution = Engine::new(&mut host).run("Snakefile", driver.as_mut());
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let seen = host.seen.join("\n");
+    assert!(!seen.contains("stale"), "reader saw stale file: {seen}");
+    assert!(seen.contains("2.00\t"), "reader missed fresh file: {seen}");
+    let read_cmd = host
+        .commands
+        .iter()
+        .find(|(step, _)| step == "read")
+        .map(|(_, cmd)| cmd.join(" "))
+        .expect("read ran as its own task");
+    assert!(!read_cmd.contains("stale"), "{read_cmd}");
+    assert!(read_cmd.contains("2.00\t"), "{read_cmd}");
+}

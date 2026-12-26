@@ -133,7 +133,37 @@ pub fn components(
         }
     }
     join(order, &labels, &mut result, profile)?;
+    // A benchmark file is written by the driver only after the task of its job ends, so a job
+    // that reads it cannot share that task without seeing an earlier run's file or none.
+    let components: Vec<Rc<Vec<usize>>> = order
+        .iter()
+        .filter_map(|job| result.get(job).filter(|part| part.first() == Some(job)))
+        .cloned()
+        .collect();
+    for component in components {
+        if has_benchmark_edge(planner, &component) {
+            for member in component.iter() {
+                result.insert(*member, Rc::new(vec![*member]));
+            }
+        }
+    }
     Ok(result)
+}
+
+fn has_benchmark_edge(planner: &Planner, members: &[usize]) -> bool {
+    members.iter().any(|consumer| {
+        planner.jobs[*consumer]
+            .dependencies
+            .iter()
+            .any(|(file, producer)| {
+                members.contains(producer)
+                    && planner.jobs[*producer]
+                        .benchmark
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        == Some(file.as_str())
+            })
+    })
 }
 
 /// Joins the connected parts of each group of `group-components`, that many parts at a time

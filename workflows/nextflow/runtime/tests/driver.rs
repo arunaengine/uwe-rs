@@ -914,3 +914,21 @@ fn keys_pod_mounts() {
     assert_ne!(fp(&val_plain), fp(&val_vol));
     assert_ne!(fp(&val_vol), fp(&val_other));
 }
+
+#[test]
+fn simulates_bracket_brace() {
+    let root = tempfile::tempdir().unwrap();
+    let script = "process P {\n output:\n path '{a,b}.txt', glob: false\n script:\n 'touch \"{a,b}.txt\"'\n}\nworkflow { P() }";
+    std::fs::write(root.path().join("main.nf"), script).unwrap();
+    let launch = Launch {
+        target: root.path().to_owned(),
+        simulated: true,
+        ..Default::default()
+    };
+    let graph = run(root.path(), launch);
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(
+        workflow_graph::simulator::file_name("[{]a,b}.txt"),
+        "{a,b}.txt"
+    );
+}

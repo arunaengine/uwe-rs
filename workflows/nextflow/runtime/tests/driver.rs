@@ -698,6 +698,22 @@ fn asks_nested_outputs() {
     }
 }
 
+/// With `glob: false` a name with brackets is a plain name, also in the shell of the task.
+#[test]
+fn asks_plain_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = "process MAKE {\n    output:\n    path 'x[1].txt', glob: false\n    path 'y[1].txt'\n    \
+                  script:\n    'make'\n}\nworkflow { MAKE() }\n";
+    std::fs::write(directory.path().join("main.nf"), script).unwrap();
+    let launch = Launch {
+        target: directory.path().to_owned(),
+        ..Launch::default()
+    };
+    let mut driver = nextflow_runtime::driver(&launch).unwrap();
+    let task = driver.start().unwrap().remove(0);
+    assert_eq!(task.outputs, ["x[[]1].txt", "y[1].txt"]);
+}
+
 /// A process whose outputs decide the next tasks: `splitText` reads one, and `flatten` spreads
 /// the files of a wildcard pattern. A sample sheet of the user decides tasks too, but exactly.
 const PLANNED: &str = r#"

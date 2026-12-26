@@ -776,10 +776,14 @@ impl Binding {
         };
         for part in rendered.outputs.iter().flat_map(|output| &output.parts) {
             match part {
-                RenderedPart::Path { patterns, .. } | RenderedPart::Files { patterns, .. } => {
+                RenderedPart::Path { patterns, options }
+                | RenderedPart::Files {
+                    patterns, options, ..
+                } => {
                     for pattern in patterns {
-                        if !request.output_patterns.contains(pattern) {
-                            request.output_patterns.push(pattern.clone());
+                        let pattern = shell_pattern(pattern, options);
+                        if !request.output_patterns.contains(&pattern) {
+                            request.output_patterns.push(pattern);
                         }
                     }
                 }
@@ -1073,7 +1077,7 @@ impl Binding {
                             && !output.optional
                             && arity.is_none_or(|(minimum, _)| minimum > 0)
                         {
-                            let excluded = is_glob(pattern)
+                            let excluded = globs(pattern, options)
                                 && !inputs
                                 && (bound.staged.iter())
                                     .any(|name| output_matches(pattern, options, name));
@@ -1500,8 +1504,8 @@ fn taken_files<'a>(
     outcome: &'a TaskOutcome,
     bound: &Bound,
 ) -> Vec<&'a (String, PathValue)> {
-    let inputs =
-        !is_glob(pattern) || option(options, "includeInputs").is_some_and(|value| value.truth());
+    let inputs = !globs(pattern, options)
+        || option(options, "includeInputs").is_some_and(|value| value.truth());
     let kind = output_type(pattern, options);
     let matching = |inputs: bool, kind: FileType| -> Vec<_> {
         (outcome.files.iter())
@@ -1525,9 +1529,36 @@ fn taken_files<'a>(
     found
 }
 
+/// Whether an output pattern is a glob: one with wildcards, unless the option `glob` is off.
+fn globs(pattern: &str, options: &Value) -> bool {
+    is_glob(pattern) && option(options, "glob").is_none_or(|value| value.truth())
+}
+
+/// An output pattern as a glob, which for a plain name has its wildcards in brackets.
+pub(crate) fn shell_pattern(pattern: &str, options: &Value) -> String {
+    if !is_glob(pattern) || globs(pattern, options) {
+        return pattern.to_owned();
+    }
+    let plain = |letter: char| match letter {
+        '*' | '?' | '[' | '{' => format!("[{letter}]"),
+        letter => letter.to_string(),
+    };
+    pattern.chars().map(plain).collect()
+}
+
 /// Whether an output pattern matches a file. As in Nextflow, a glob matches hidden names only
-/// when it names their dot itself, not with a wildcard, or has the option `hidden`.
+/// when it names their dot itself, not with a wildcard, or has the option `hidden`, and files
+/// in at most `maxDepth` folders.
 pub(crate) fn output_matches(pattern: &str, options: &Value, name: &str) -> bool {
+    if is_glob(pattern) && !globs(pattern, options) {
+        return glob_matches(&shell_pattern(pattern, options), name);
+    }
+    if let Some(Value::Number(depth)) = option(options, "maxDepth")
+        && is_glob(pattern)
+        && name.matches('/').count() as i64 > depth.to_i64()
+    {
+        return false;
+    }
     let rooted = format!("/{name}");
     let hidden = option(options, "hidden").is_some_and(|value| value.truth());
     if hidden || !rooted.contains("/.") {
@@ -1577,7 +1608,7 @@ fn alternatives(pattern: &str) -> Vec<String> {
 pub(crate) fn output_type(pattern: &str, options: &Value) -> FileType {
     let kind = option(options, "type").filter(Value::truth);
     match kind.map(|kind| kind.to_string()).as_deref() {
-        _ if !is_glob(pattern) => FileType::Any,
+        _ if !globs(pattern, options) => FileType::Any,
         Some("file") => FileType::File,
         Some("dir") => FileType::Directory,
         None if pattern.contains("**") => FileType::File,

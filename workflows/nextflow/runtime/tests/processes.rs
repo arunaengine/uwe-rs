@@ -843,6 +843,10 @@ fn enforces_input_arity() {
     ] {
         assert_eq!(taken(arity, files), Ok(1), "{arity}");
     }
+    for arity in ["two", "0", "0..1", "-1", "1..two"] {
+        let error = taken(arity, "file('/d/a.txt')").unwrap_err();
+        assert!(error.contains("Path arity"), "{arity}: {error}");
+    }
 }
 
 #[test]

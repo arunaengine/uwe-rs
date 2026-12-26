@@ -10,6 +10,7 @@ pub fn expand_braces(pattern: &str) -> Vec<String> {
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
+            b'\\' if matches!(bytes.get(at + 1), Some(b'\\' | b'[')) => at += 2,
             b'[' => at = skip_class(bytes, at),
             b'{' => {
                 if let Some((close, choices)) = group(pattern, at) {
@@ -58,6 +59,10 @@ fn group(pattern: &str, open: usize) -> Option<(usize, Vec<&str>)> {
     let mut index = open;
     while index < bytes.len() {
         match bytes[index] {
+            b'\\' if matches!(bytes.get(index + 1), Some(b'\\' | b'[')) => {
+                index += 2;
+                continue;
+            }
             b'[' => {
                 index = skip_class(bytes, index);
                 continue;
@@ -100,5 +105,12 @@ mod tests {
         assert_eq!(expand_braces("x[{]a,b}.txt"), ["x[{]a,b}.txt"]);
         assert_eq!(expand_braces("[a{b,c}]{1,2}"), ["[a{b,c}]1", "[a{b,c}]2"]);
         assert_eq!(expand_braces("{a[,],b}"), ["a[,]", "b"]);
+        assert_eq!(
+            expand_braces(r"sample\[{1,2}\].*.txt"),
+            [r"sample\[1\].*.txt", r"sample\[2\].*.txt"]
+        );
+        assert_eq!(expand_braces(r"{a,\[b,c],d}"), ["a", r"\[b", "c]", "d"]);
+        assert_eq!(expand_braces(r"\\[{1,2}]"), [r"\\[{1,2}]"]);
+        assert_eq!(expand_braces(r"\{a,b}"), [r"\a", r"\b"]);
     }
 }

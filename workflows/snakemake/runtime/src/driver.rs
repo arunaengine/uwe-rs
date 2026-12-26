@@ -1207,7 +1207,7 @@ impl Session {
             self.notes.push(Note::Mark(id, marker));
         }
         if self.forced.contains(&job) {
-            task.reuse = workflow_graph::Reuse::Denied;
+            task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         }
         // A job whose input function looked into a checkpoint's outputs runs after it,
         // even when it reads none of its files.
@@ -2545,7 +2545,7 @@ impl Session {
                 .iter()
                 .any(|(member, _)| self.forced.contains(member))
         {
-            task.reuse = workflow_graph::Reuse::Denied;
+            task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         }
         for (member, _) in &declared {
             self.planner
@@ -2803,7 +2803,7 @@ impl Session {
         let usage = self.tallied(usage);
         self.gate.take(id, usage);
         if retry.is_some() || jobs.iter().any(|job| self.forced.contains(job)) {
-            task.reuse = workflow_graph::Reuse::Denied;
+            task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         }
         for job in jobs {
             self.planner.as_mut().unwrap().fixed.insert(*job);
@@ -3189,7 +3189,7 @@ impl Session {
         else {
             return Ok(None);
         };
-        task.reuse = workflow_graph::Reuse::Denied;
+        task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         // The new attempt may take more of the global resources; it does not wait for them.
         let usage = self.tallied(usage);
         self.gate.take(id, usage);

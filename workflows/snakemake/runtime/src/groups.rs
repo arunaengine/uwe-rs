@@ -301,9 +301,7 @@ pub fn combine(
         duration = duration
             .zip(own.time_seconds)
             .map(|(sum, time)| sum.saturating_add(time));
-        if task.reuse != Reuse::Allowed {
-            group.reuse = task.reuse;
-        }
+        group.reuse = stricter_reuse(group.reuse, task.reuse);
     }
     group.resources.time_seconds = duration;
     // Snakemake runs the jobs of a group at once as far as their files allow, and jobs of a
@@ -348,4 +346,51 @@ fn layered(members: &[Task], resources: &mut workflow_graph::Resources) {
     }
     resources.cpus = cpus.into_values().reduce(f64::max);
     resources.memory_bytes = memory.into_values().max();
+}
+
+/// The stricter of two cache reuse policies: `Disabled` overrides `Denied`, `Lineage` and
+/// `Allowed`.
+pub(crate) fn stricter_reuse(first: Reuse, second: Reuse) -> Reuse {
+    let rank = |reuse| match reuse {
+        Reuse::Allowed => 0,
+        Reuse::Lineage => 1,
+        Reuse::Denied => 2,
+        Reuse::Disabled => 3,
+    };
+    if rank(second) > rank(first) {
+        second
+    } else {
+        first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(step: &str, reuse: Reuse) -> Task {
+        Task {
+            step: step.into(),
+            name: step.into(),
+            command: vec!["true".into()],
+            reuse,
+            ..Task::default()
+        }
+    }
+
+    #[test]
+    fn keeps_strictest_reuse() {
+        for (first, second, expected) in [
+            (Reuse::Disabled, Reuse::Denied, Reuse::Disabled),
+            (Reuse::Disabled, Reuse::Lineage, Reuse::Disabled),
+            (Reuse::Denied, Reuse::Lineage, Reuse::Denied),
+            (Reuse::Lineage, Reuse::Denied, Reuse::Denied),
+            (Reuse::Allowed, Reuse::Lineage, Reuse::Lineage),
+            (Reuse::Allowed, Reuse::Allowed, Reuse::Allowed),
+        ] {
+            let members = [member("a", first), member("b", second)];
+            let combined = combine(&members, TaskId(1), &[], &[], &[]).unwrap();
+            assert_eq!(combined.reuse, expected, "{first:?} + {second:?}");
+        }
+    }
 }

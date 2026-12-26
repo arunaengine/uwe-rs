@@ -98,6 +98,7 @@ for text, sep in [
     ('a,b,c\nS1,"#N/A",x\nS2,#N/A,y # z\n', ','),
     ('# "first\na,b # c\n"#off",x\nS2,y\n #n\n', ','),
     ('# x, y\na\tb\nS1\tx\n', None),
+    ('a\tb\tc\nS1\t"#N/A"\tx\n', None),
 ]:
     f = pd.read_csv(StringIO(text), engine='python', comment='#', sep=sep)
     print([[str(value).strip() for value in f[name].tolist()] for name in f.columns])
@@ -106,7 +107,7 @@ for text, sep in [
     .expect("comments with python engine");
     assert_eq!(
         output,
-        "[['S1', 'S2'], ['nan', 'nan'], ['x', 'y']]\n[['S2'], ['y']]\n[['S1'], ['x']]\n"
+        "[['S1', 'S2'], ['nan', 'nan'], ['x', 'y']]\n[['S2'], ['y']]\n[['S1'], ['x']]\n[['S1'], ['nan'], ['x']]\n"
     );
     for bad in ["'bogus'", "123"] {
         let error = evaluate(&format!(

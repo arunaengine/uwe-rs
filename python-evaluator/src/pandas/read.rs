@@ -257,11 +257,9 @@ pub(super) fn read(
         .or_else(|| args.take_keyword("delimiter"))
     {
         Some(value) if value.is_none() => {
-            let cut = |line: &str| match comment {
-                Some(comment) => line.split(comment).next().unwrap_or_default().to_owned(),
-                None => line.to_owned(),
-            };
-            let sample: Vec<String> = text.lines().map(cut).collect();
+            let sample: Vec<&str> = (text.lines())
+                .filter(|line| comment.is_none_or(|comment| !line.starts_with(comment)))
+                .collect();
             crate::modules::csv::sniff_delimiter(&sample.join("\n"), "\t,;| ")
                 .or(Some(','))
                 .map(String::from)

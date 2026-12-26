@@ -1302,10 +1302,11 @@ fn add_function_result(
             }
         };
         let text = pathvars.apply(text.trim_end_matches('/'))?;
-        let filled = pattern::apply(&text, wildcards).unwrap_or(text);
+        let filled = normalize_relative(pattern::apply(&text, wildcards).unwrap_or(text));
         let mut value = match crate::workflow::module_path(function, &filled) {
             Some(modified) if modified != filled && file.tag("path_modified").is_none() => {
-                retag(&file, Value::str(modified)).with_tag("path_modified", Value::Bool(true))
+                retag(&file, Value::str(normalize_relative(modified)))
+                    .with_tag("path_modified", Value::Bool(true))
             }
             _ => retag(&file, Value::str(filled)),
         };
@@ -1326,6 +1327,14 @@ fn add_function_result(
         items.push(value);
     }
     Ok(many)
+}
+
+fn normalize_relative(path: String) -> String {
+    if !path.is_empty() && !std::path::Path::new(&path).is_absolute() && !path.contains("://") {
+        crate::functions::normpath(&path)
+    } else {
+        path
+    }
 }
 
 /// The output file of a checkpoint that an input function waits for.

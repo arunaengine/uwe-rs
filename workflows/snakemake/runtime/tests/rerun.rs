@@ -1372,6 +1372,58 @@ fn delivers_checkpoint_temp() {
     );
 }
 
+/// A checkpoint function that returns a relative path like `./tmp` matches `tmp` and keeps it.
+#[test]
+fn normalizes_checkpoint_inputs() {
+    let snakefile = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule all:\n    input: 'mid.txt', chosen\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\nrule mid:\n    input: 'tmp'\n    output: 'mid.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'mid.txt'\n    output: 'choice.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut tasks = driver.start().unwrap();
+    while let Some(task) = tasks.pop() {
+        let mut files = Vec::new();
+        for output in &task.outputs {
+            let made = folder.path().join(format!("made-{}", task.step));
+            let text = match task.step.as_str() {
+                "pick" => "./tmp\n",
+                "prep" => "fresh",
+                _ => "mid",
+            };
+            std::fs::write(&made, text).unwrap();
+            files.push(workflow_graph::OutputFile {
+                path: output.clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files,
+            ..Default::default()
+        };
+        tasks.extend(driver.complete(outcome).unwrap());
+        for delivery in driver.deliveries() {
+            workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+    }
+    driver.finish().unwrap();
+    for delivery in driver.deliveries() {
+        workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+        driver.delivered(&delivery).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "fresh"
+    );
+}
+
 /// An old incomplete marker on a temporary output is cleared after a good run, so the next run
 /// does nothing.
 #[test]

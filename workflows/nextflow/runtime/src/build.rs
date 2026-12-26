@@ -170,6 +170,7 @@ impl Host for Builder<'_> {
                 mode: 0o644,
             }));
         }
+        self.refuse_written(path)?;
         let metadata = self.base.metadata(path)?;
         // What the build learns of a file, like `exists()`, pins the document too.
         if self.defer {
@@ -266,6 +267,7 @@ impl Host for Builder<'_> {
     }
 
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {
+        self.refuse_written(directory)?;
         let listed = self.base.list(directory)?;
         if self.defer {
             let mut names: Vec<&(String, bool)> = listed.iter().collect();
@@ -952,6 +954,16 @@ impl Builder<'_> {
                 )),
                 None => Err(thrown(format!("No such channel factory `{name}`"))),
             },
+        }
+    }
+
+    /// Fails for the compiler when the build looks at a folder that it wrote a file into, as the
+    /// file is not there before the run starts.
+    fn refuse_written(&self, folder: &PathValue) -> Result<(), Error> {
+        let below = format!("{}/", folder.uri().trim_end_matches('/'));
+        match (self.written.iter()).any(|(path, _)| path.starts_with(&below)) {
+            true => self.refuse_change("listing a folder with new files"),
+            false => Ok(()),
         }
     }
 

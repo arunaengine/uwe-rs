@@ -306,3 +306,22 @@ fn ignores_unset_variables() {
                   workflow {\n    channel.of(1).map { n -> [n, first, second] }.view()\n}\n";
     assert!(compiled(script).full());
 }
+
+/// A file that the workflow body wrote is in a listing of its folder later in the body.
+#[test]
+fn lists_written_files() {
+    let process = "process P {\n    input:\n    val x\n    script:\n    \"echo got ${x}\"\n}\n\n";
+    for listing in [
+        "files(\"${launchDir}/in/*.txt\")",
+        "file(\"${launchDir}/in\").listFiles().toList()",
+    ] {
+        let script = format!(
+            "{process}workflow {{\n    def made = file(\"${{launchDir}}/in/a.txt\")\n    \
+             made.parent.mkdirs()\n    made.text = 'x'\n    \
+             P(channel.fromList({listing}.collect {{ it.name }}))\n}}\n"
+        );
+        let scripts = run(&script).expect("runs");
+        assert_eq!(scripts.len(), 1, "{listing}: {scripts:?}");
+        assert!(scripts[0].contains("echo got a.txt"), "{scripts:?}");
+    }
+}

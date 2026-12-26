@@ -1765,6 +1765,7 @@ impl Driver for WirDriver {
 
     fn finish(&mut self) -> Result<(), DriverError> {
         operator::cancel_all(&mut self.progress, &mut self.operators);
+        self.progress.promote_inner();
         for at in std::mem::take(&mut self.processes).into_keys() {
             let path = self.progress.node(at).path.clone();
             self.progress.end(at, Status::Cancelled, Map::new(), None);
@@ -1982,7 +1983,8 @@ impl Driver for WirDriver {
     /// A failure that no dependency waits for stops new ops unless the run keeps going; a
     /// block that drains stops new tasks of the whole run, as it would alone.
     fn draining(&self) -> bool {
-        (!self.progress.failures.is_empty() && !self.launch.keep_going)
+        (self.progress.failing() && !self.launch.keep_going)
+            || self.progress.finishing
             || self.children.iter().any(|(_, child)| child.draining())
     }
 }

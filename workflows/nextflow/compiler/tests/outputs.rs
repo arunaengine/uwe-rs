@@ -258,6 +258,46 @@ fn finishes_running_tasks() {
     }
 }
 
+/// With `errorStrategy 'finish'` inside a named workflow, running tasks end and publish
+/// their files, and no new task starts even while another sibling process is still running.
+#[test]
+fn finishes_named_workflow() {
+    let script = "process P {\n    errorStrategy 'finish'\n    input:\n    val x\n    output:\n    val x\n    script:\n    \"exit ${x}\"\n}\n\nprocess R {\n    publishDir 'results'\n    input:\n    val y\n    output:\n    path 'out.txt'\n    script:\n    \"echo ${y} > out.txt\"\n}\n\nprocess Q {\n    input:\n    path f\n    output:\n    path 'q.txt'\n    script:\n    \"cp ${f} q.txt\"\n}\n\nworkflow SUB {\n    P(channel.of(1))\n    R(channel.of('a'))\n    Q(R.out)\n}\n\nworkflow {\n    SUB()\n}\n";
+    let directory = tempfile::tempdir().unwrap();
+    let mut driver = driver(directory.path(), script, false, "{}");
+    let tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let p = tasks.iter().find(|t| t.step.ends_with('P')).unwrap().id;
+    let r = tasks.iter().find(|t| t.step.ends_with('R')).unwrap().id;
+    let failed = Outcome {
+        id: p,
+        attempt: 1,
+        exit_code: 1,
+        ..Outcome::default()
+    };
+    assert!(driver.complete(failed).unwrap().is_empty());
+    assert!(driver.draining(), "finish inside a named workflow drains");
+    assert!(driver.cancellations().is_empty(), "running R stays");
+    let ended = Outcome {
+        id: r,
+        attempt: 1,
+        files: vec![OutputFile {
+            path: "out.txt".into(),
+            location: "/work/out.txt".into(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    assert!(
+        driver.complete(ended).unwrap().is_empty(),
+        "downstream Q must not start"
+    );
+    assert!(driver.take_acceptance(r, 1));
+    assert_eq!(driver.deliveries().len(), 1);
+    let error = driver.finish().unwrap_err();
+    assert!(error.message.contains("exit status (1)"), "{error}");
+}
+
 /// A `storeDir` whose path has a folder `collect-file` is a folder of the user.
 #[test]
 fn keeps_collected_folders() {

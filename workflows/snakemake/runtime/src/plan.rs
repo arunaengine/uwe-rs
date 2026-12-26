@@ -70,6 +70,12 @@ impl Job {
             .collect()
     }
 
+    /// How many runs of the job its benchmark measures, as `repeat()` asks for.
+    pub fn repeats(&self) -> usize {
+        let repeats = (self.benchmark.as_ref()).and_then(|value| value.tag("repeat")?.as_int());
+        repeats.map_or(1, |repeats| repeats.max(1) as usize)
+    }
+
     pub fn input_files(&self) -> Vec<String> {
         let mut files: Vec<String> = Vec::new();
         for value in &self.input.values {
@@ -705,11 +711,11 @@ impl Planner {
         let log = fill(&rule.log, "log")?;
         let benchmark = match &rule.benchmark {
             Some(benchmark) => match benchmark.as_str() {
-                Some(text) => Some(Value::str(pattern::apply(text, wildcards).map_err(|name| {
+                Some(text) => Some(retag(benchmark, Value::str(pattern::apply(text, wildcards).map_err(|name| {
                     Failure::Error(crate::workflow::workflow_error(format!(
                         "Wildcards in benchmark file cannot be determined from output files: '{name}'"
                     )))
-                })?)),
+                })?))),
                 None => Some(benchmark.clone()),
             },
             None => None,

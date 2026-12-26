@@ -351,3 +351,24 @@ rule split:
     let reader = lines.find(|line| line.contains("ls parts")).unwrap();
     assert!(reader.contains("while [ ! -f"), "{script}");
 }
+
+/// A group job runs as one task, whose jobs uwe does not measure several times.
+#[test]
+fn refuses_repeated_benchmarks() {
+    let folder = tempfile::tempdir().unwrap();
+    let workflow = WORKFLOW.replacen(
+        "    group: 'work'\n",
+        "    group: 'work'\n    benchmark: repeat('{sample}.tsv', 3)\n",
+        1,
+    );
+    std::fs::write(folder.path().join("Snakefile"), workflow).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let started = snakemake_runtime::driver(&launch).unwrap().start();
+    let error = started.unwrap_err();
+    assert!(error.unsupported, "{error}");
+    assert!(error.message.contains("repeat()"), "{error}");
+}

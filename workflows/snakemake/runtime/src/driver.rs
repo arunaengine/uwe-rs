@@ -100,6 +100,8 @@ pub struct Session {
     notes: Vec<Note>,
     /// The attempt of each job whose task was asked for, from 1.
     attempts: HashMap<usize, u32>,
+    /// The runs that ended of the jobs whose benchmark measures several.
+    measured: HashMap<usize, Vec<Outcome>>,
     signatures: HashMap<usize, serde_json::Value>,
     prepared: HashMap<usize, Task>,
     /// What the built tasks of jobs take of the global resources, until they run.
@@ -292,6 +294,7 @@ impl Session {
             remaining: HashMap::new(),
             notes: Vec::new(),
             attempts: HashMap::new(),
+            measured: HashMap::new(),
             signatures: HashMap::new(),
             prepared: HashMap::new(),
             usages: HashMap::new(),
@@ -1213,6 +1216,7 @@ impl Session {
         id: TaskId,
         cwl: crate::cwl::Job,
     ) -> Result<Vec<Task>, DriverError> {
+        self.check_repeats(&[job])?;
         let folder = (self.launch.scratch.join("snakemake"))
             .join("cwl")
             .join(id.0.to_string());
@@ -1666,6 +1670,9 @@ impl Session {
             }
             self.remove_failed(&[job])?;
             return Ok(Taken::Failed(error.message));
+        }
+        if let Some(task) = self.measure(job, &outcome)? {
+            return Ok(Taken::Retry(Box::new(task)));
         }
         self.drop_backups(&[job])?;
         let delivery_start = self
@@ -2437,6 +2444,7 @@ impl Session {
             return self.service_group(job, services, retry);
         }
         let jobs: Vec<usize> = declared.iter().map(|(member, _)| *member).collect();
+        self.check_repeats(&jobs)?;
         // The jobs of a service run at once.
         let usage = crate::scheduling::combined(&usages, &vec![0; usages.len()]);
         if !self.admit(job, retry.is_some(), &usage) {
@@ -2686,6 +2694,7 @@ impl Session {
             }
             return Ok(None);
         }
+        self.check_repeats(jobs)?;
         // Jobs joined by pipes or services run at once; the others in layers.
         let layers = match pipes.is_empty() && services.is_empty() {
             true => crate::groups::layers(planner, jobs),
@@ -2715,6 +2724,24 @@ impl Session {
         self.groups.insert(id, declared);
         self.outstanding += 1;
         Ok(Some(task))
+    }
+
+    /// Refuses a benchmark of several runs for a job that uwe runs once, as part of a group or as
+    /// a CWL run.
+    fn check_repeats(&self, jobs: &[usize]) -> Result<(), DriverError> {
+        let planner = self.planner.as_ref();
+        let repeated = planner.and_then(|planner| {
+            let mut repeated = jobs.iter().filter(|job| planner.jobs[**job].repeats() > 1);
+            repeated.next()
+        });
+        match repeated {
+            None => Ok(()),
+            Some(job) => Err(DriverError::unsupported(format!(
+                "repeat() in the benchmark of rule {}: uwe measures several runs only of a job \
+                 with a task of its own, not in a group, a pipe, a service or a cwl rule",
+                self.rule_name(*job)
+            ))),
+        }
     }
 
     /// Whether the run ends after a failed job: the running jobs end, and no other job starts.
@@ -2927,8 +2954,9 @@ impl Session {
             .launch
             .scratch
             .join(format!("benchmark-{}", outcome.id));
+        let runs = (self.measured.remove(&job)).unwrap_or_else(|| vec![outcome.clone()]);
         std::fs::create_dir_all(&self.launch.scratch)
-            .and_then(|()| std::fs::write(&file, crate::benchmark::text(outcome, &name)))
+            .and_then(|()| std::fs::write(&file, crate::benchmark::text(&runs, &name)))
             .map_err(|error| DriverError::new(error.to_string()))?;
         let mut deliveries = self
             .deliveries
@@ -2986,8 +3014,7 @@ impl Session {
             .planner
             .as_ref()
             .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
-        let rule = planner.rules[planner.jobs[job].rule].clone();
-        let entry = planner.jobs[job].clone();
+        let rule = &planner.rules[planner.jobs[job].rule];
         let attempt = self.attempts.get(&job).copied().unwrap_or(1);
         let retries = (rule.retries.as_ref())
             .and_then(Value::as_int)
@@ -2996,12 +3023,45 @@ impl Session {
         if attempt > retries || matches!(rule.action, crate::rule::Action::Cwl(_)) {
             return Ok(None);
         }
+        let name = rule.name.clone();
         self.restore_updates(&[job])?;
         eprintln!(
-            "Trying to restart job of rule {} (attempt {}).",
-            rule.name,
+            "Trying to restart job of rule {name} (attempt {}).",
             attempt + 1
         );
+        // Snakemake measures all runs of a benchmark again.
+        self.measured.remove(&job);
+        self.again(job, id, attempt + 1)
+    }
+
+    /// The next run of a job that ended well, while its benchmark measures more runs, which
+    /// Snakemake runs one after the other. A stored result is no measured run.
+    fn measure(&mut self, job: usize, outcome: &Outcome) -> Result<Option<Task>, DriverError> {
+        let repeats = (self.planner.as_ref()).map_or(1, |planner| planner.jobs[job].repeats());
+        if repeats == 1 || self.launch.simulated {
+            return Ok(None);
+        }
+        let runs = self.measured.entry(job).or_default();
+        if !outcome.cached {
+            runs.push(outcome.clone());
+        }
+        if runs.len() >= repeats {
+            return Ok(None);
+        }
+        self.accept((outcome.id, outcome.attempt));
+        let attempt = self.attempts.get(&job).copied().unwrap_or(1);
+        self.again(job, outcome.id, attempt)
+    }
+
+    /// The task of a job that runs again as its `attempt`, with the resources of that attempt.
+    /// `None` when an input is missing.
+    fn again(&mut self, job: usize, id: TaskId, attempt: u32) -> Result<Option<Task>, DriverError> {
+        let planner = self
+            .planner
+            .as_ref()
+            .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
+        let rule = planner.rules[planner.jobs[job].rule].clone();
+        let entry = planner.jobs[job].clone();
         let crate::task::Built {
             task,
             signature,
@@ -3016,14 +3076,7 @@ impl Session {
                 embedded: &self.embedded,
                 sources: &self.sources,
             };
-            crate::task::build(
-                &mut self.interpreter,
-                &setting,
-                &rule,
-                &entry,
-                id,
-                attempt + 1,
-            )
+            crate::task::build(&mut self.interpreter, &setting, &rule, &entry, id, attempt)
         }
         .map_err(|error| self.error(&error))?;
         self.signatures.insert(job, signature);
@@ -3035,7 +3088,7 @@ impl Session {
         // The new attempt may take more of the global resources; it does not wait for them.
         let usage = self.tallied(usage);
         self.gate.take(id, usage);
-        self.attempts.insert(job, attempt + 1);
+        self.attempts.insert(job, attempt);
         self.outstanding += 1;
         Ok(Some(task))
     }

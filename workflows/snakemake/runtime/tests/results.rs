@@ -703,3 +703,86 @@ fn ensures_positional_options() {
         assert_eq!(driver.finish().is_err(), fails, "{options}: {content:?}");
     }
 }
+
+/// Makes the outputs of each task but the benchmark, with a run that takes as many seconds as its
+/// attempt, and fails the attempt `fails`.
+struct Timed {
+    folder: std::path::PathBuf,
+    fails: u32,
+    ran: u32,
+}
+
+impl Executor for Timed {
+    fn run(&mut self, attempt: Attempt) -> Running {
+        self.ran += 1;
+        let mut files = Vec::new();
+        for output in (attempt.task.outputs.iter()).filter(|output| !output.starts_with("time")) {
+            let location = self.folder.join(output);
+            std::fs::write(&location, "x\n").expect("writes");
+            files.push(OutputFile {
+                path: output.clone(),
+                location: location.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            });
+        }
+        let started = std::time::SystemTime::UNIX_EPOCH;
+        let seconds = std::time::Duration::from_secs(attempt.number.into());
+        Running::ended(Ok(Outcome {
+            id: attempt.task.id,
+            exit_code: i32::from(attempt.number == self.fails),
+            files,
+            started: Some(started),
+            ended: Some(started + seconds),
+            ..Outcome::default()
+        }))
+    }
+
+    fn files(&self) -> Option<std::sync::Arc<dyn workflow_graph::Files>> {
+        Some(std::sync::Arc::new(workflow_graph::LocalFiles))
+    }
+}
+
+/// `repeat("times.tsv", 3)` runs the job three times and gives the file a line of each run, as in
+/// Snakemake 9.27; a failed run starts the measurement again.
+#[test]
+fn repeats_measured_jobs() {
+    for (name, fails, ran, expected) in [
+        ("times.tsv", 0, 3, ["1.00", "2.00", "3.00"]),
+        ("times.jsonl", 2, 5, ["3.0", "4.0", "5.0"]),
+    ] {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let snakefile = format!(
+            "rule all:\n    input: 'out.txt'\nrule make:\n    output: '{{name}}.txt'\n    benchmark: repeat('times{{name}}.{}', 3)\n    retries: 1\n    shell: 'touch {{output}}'\n",
+            &name[6..]
+        );
+        std::fs::write(folder.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+        let launch = Launch {
+            target: folder.path().into(),
+            targets: vec!["out.txt".into()],
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+        let made = folder.path().join("made");
+        std::fs::create_dir(&made).expect("makes the folder");
+        let mut executor = Timed {
+            folder: made,
+            fails,
+            ran: 0,
+        };
+        let execution = Engine::new(&mut executor).run("Snakefile", driver.as_mut());
+        assert!(execution.error.is_none(), "{:?}", execution.error);
+        assert_eq!(executor.ran, ran, "{name}");
+        let file = folder.path().join(name.replace("times", "timesout"));
+        let text = std::fs::read_to_string(file).expect("the benchmark");
+        let lines: Vec<_> = (text.lines())
+            .filter(|line| !line.starts_with("s\t"))
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for (line, seconds) in lines.iter().zip(expected) {
+            let found = line.starts_with(&format!("{seconds}\t"))
+                || line.ends_with(&format!("\"s\": {seconds}}}"));
+            assert!(found, "{seconds}: {line}");
+        }
+    }
+}

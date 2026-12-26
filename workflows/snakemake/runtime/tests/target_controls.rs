@@ -445,3 +445,30 @@ fn normalizes_relative_targets() {
         );
     }
 }
+
+/// A relative file target like `./report` must not turn into a rule of the same name.
+#[test]
+fn keeps_rule_targets() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("Snakefile"),
+        "rule report:\n    output: 'wrong.txt'\n    shell: 'touch {output}'\nrule make:\n    output: 'report'\n    shell: 'touch {output}'\n",
+    )
+    .unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        targets: vec!["./report".into()],
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let started = snakemake_runtime::driver(&launch).unwrap().start();
+    assert!(started.is_err(), "ran wrong rule: {started:?}");
+    let rule = Launch {
+        targets: vec!["report".into()],
+        ..launch
+    };
+    let tasks = snakemake_runtime::driver(&rule).unwrap().start().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].step, "report");
+}

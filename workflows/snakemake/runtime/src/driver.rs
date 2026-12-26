@@ -205,11 +205,6 @@ impl Session {
     ) -> Result<Session, DriverError> {
         // Config files are relative to where the run starts, as Snakemake takes them.
         let mut launch = launch.clone();
-        for target in &mut launch.targets {
-            if !Path::new(target).is_absolute() {
-                *target = crate::functions::normpath(target);
-            }
-        }
         let started = |path: &Path| match folder {
             Some(folder) => folder.join(path),
             None => std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
@@ -519,10 +514,13 @@ impl Session {
                 planner.batch = state.profile.batch.clone();
             }
         }
-        let mut targets: Vec<String> = if self.launch.targets.is_empty() {
-            self.state.borrow().default_target.iter().cloned().collect()
-        } else {
-            self.launch.targets.clone()
+        let mut targets = {
+            let state = self.state.borrow();
+            resolved_targets(
+                &state.rules,
+                &self.launch.targets,
+                state.default_target.as_ref(),
+            )
         };
         let planner = self
             .planner
@@ -1482,10 +1480,11 @@ impl Session {
         self.evaluate_once()?;
         let (rules, targets, title) = {
             let state = self.state.borrow();
-            let targets: Vec<String> = match self.launch.targets.is_empty() {
-                true => state.default_target.iter().cloned().collect(),
-                false => self.launch.targets.clone(),
-            };
+            let targets = resolved_targets(
+                &state.rules,
+                &self.launch.targets,
+                state.default_target.as_ref(),
+            );
             let folder = state.main_snakefile.parent();
             let title = folder.and_then(crate::inputs::workflow_folder);
             (state.rules.clone(), targets, title.unwrap_or_default())
@@ -3279,10 +3278,11 @@ impl Session {
         let Some(planner) = &self.planner else {
             return serde_json::Value::Object(serde_json::Map::new());
         };
-        let targets: Vec<String> = match self.launch.targets.is_empty() {
-            true => self.state.borrow().default_target.iter().cloned().collect(),
-            false => self.launch.targets.clone(),
-        };
+        let targets = resolved_targets(
+            &planner.rules,
+            &self.launch.targets,
+            self.state.borrow().default_target.as_ref(),
+        );
         let mut groups = Vec::new();
         for target in &targets {
             if !planner.rules.iter().any(|rule| rule.name == *target) {
@@ -3326,6 +3326,30 @@ impl Session {
         }
         crate::output_schema::results(groups, &self.workdir)
     }
+}
+
+/// Normalizes relative targets once rules are known, leaving any that would match a rule name.
+fn resolved_targets(
+    rules: &[crate::rule::Rule],
+    targets: &[String],
+    default: Option<&String>,
+) -> Vec<String> {
+    if targets.is_empty() {
+        return default.cloned().into_iter().collect();
+    }
+    let is_rule = |name: &str| rules.iter().any(|rule| rule.name == name);
+    (targets.iter())
+        .map(|target| {
+            if is_rule(target) || Path::new(target).is_absolute() {
+                return target.clone();
+            }
+            let normalized = crate::functions::normpath(target);
+            match is_rule(&normalized) {
+                true => target.clone(),
+                false => normalized,
+            }
+        })
+        .collect()
 }
 
 /// Why a `cwl:` job cannot run in a pipe or service group: its CWL run has tasks of its own.

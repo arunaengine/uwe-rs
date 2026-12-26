@@ -312,3 +312,48 @@ fn delivers_compiled_temp() {
     assert_eq!(std::fs::read_to_string(work.join("tmp")).unwrap(), "fresh");
     assert_eq!(std::fs::read_to_string(out.join("tmp")).unwrap(), "fresh");
 }
+
+/// Relative file targets like `./x` and `sub/../x` work in compiled runs as well.
+#[test]
+fn compiles_relative_targets() {
+    let snakefile = "rule file:\n    output: 'made.txt'\n    shell: 'touch {output}'\n";
+    for asked in ["./made.txt", "sub/../made.txt"] {
+        let (folder, work) = working();
+        let target = work.join("Snakefile");
+        std::fs::write(&target, snakefile).unwrap();
+        let run = RunSettings {
+            workdir: Some(work.clone()),
+            shared_workdir: true,
+            ..RunSettings::default()
+        };
+        let scratch = folder.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let launch = Launch {
+            target,
+            targets: vec![asked.into()],
+            scratch: scratch.clone(),
+            output_dir: Some(work.clone()),
+            ..Launch::default()
+        };
+        let compiled =
+            snakemake_compiler::compile(&launch, Settings::default(), run.clone(), &scratch)
+                .unwrap();
+        assert!(compiled.full(), "{asked}: {:?}", compiled.kept);
+        let target = scratch.join("compiled.wir.json");
+        std::fs::write(&target, serde_json::to_string(&compiled.document).unwrap()).unwrap();
+        let mut settings = wir_runtime::Settings::default();
+        settings.snakemake.run = run;
+        wir_runtime::snakemake::register(&mut settings.adapters, settings.snakemake.clone());
+        let mut driver = wir_runtime::driver(&Launch { target, ..launch }, settings).unwrap();
+        let mut tasks = driver.start().unwrap();
+        assert_eq!(steps(&tasks), ["file"], "{asked}");
+        end(driver.as_mut(), &mut tasks, "file", "ok\n");
+        assert!(tasks.is_empty(), "{asked}");
+        driver.finish().unwrap();
+        let results = driver.results().expect("run results");
+        assert_eq!(
+            results["targets"][0]["basename"], "made.txt",
+            "{asked}: {results}"
+        );
+    }
+}

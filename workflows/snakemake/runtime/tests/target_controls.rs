@@ -305,3 +305,51 @@ rule server:
     assert_eq!(tasks[0].outputs, ["out"]);
     assert_eq!(tasks[0].reuse, Reuse::Denied);
 }
+
+/// The error of planning `target` with a Snakefile where every file of `present` is there.
+fn plan_error(snakefile: &str, target: &str, present: &[&str]) -> Option<String> {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    for name in present {
+        std::fs::write(folder.path().join(name), name).unwrap();
+    }
+    let launch = Launch {
+        target: folder.path().into(),
+        targets: vec![target.into()],
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let started = snakemake_runtime::driver(&launch).unwrap().start();
+    started.err().map(|error| error.message)
+}
+
+/// Snakemake 9.27 takes an input that is there when its rule cannot run, but not a target: its
+/// `DAG.init` fails then, also for a file that no rule makes.
+#[test]
+fn needs_target_producers() {
+    let snakefile = "rule use:\n    input: 'made.txt'\n    output: 'used.txt'\n    shell: 'unused'\nrule make:\n    input: 'gone.txt'\n    output: 'made.txt'\n    shell: 'unused'\n";
+    let present = ["made.txt", "raw.txt"];
+    assert_eq!(plan_error(snakefile, "used.txt", &present), None);
+    for (target, expected) in [
+        ("made.txt", "Missing input files for rule make"),
+        ("raw.txt", "No rule to produce raw.txt"),
+    ] {
+        let error = plan_error(snakefile, target, &present).expect("an error");
+        assert!(error.contains(expected), "{target}: {error}");
+    }
+}
+
+/// Two rules that make the same file stop Snakemake 9.27 also when the file is there, as target
+/// and as input: it hides no `AmbiguousRuleException` in `DAG.update_`.
+#[test]
+fn reports_ambiguous_files() {
+    let snakefile = "rule use:\n    input: 'made.txt'\n    output: 'used.txt'\n    shell: 'unused'\nrule one:\n    output: 'made.txt'\n    shell: 'unused'\nrule two:\n    output: 'made.txt'\n    shell: 'unused'\n";
+    for target in ["used.txt", "made.txt"] {
+        for present in [&["made.txt"][..], &[]] {
+            let error = plan_error(snakefile, target, present).expect("an error");
+            assert!(error.contains("ambiguous"), "{target}: {error}");
+        }
+    }
+    let ordered = format!("ruleorder: one > two\n{snakefile}");
+    assert_eq!(plan_error(&ordered, "used.txt", &["made.txt"]), None);
+}

@@ -90,13 +90,15 @@ pub enum Failure {
     Cycle(String),
     /// An error of the workflow, like an input function that raised.
     Error(Error),
+    /// Two rules make the same file, which stops the run also when the file is there.
+    Ambiguous(Error),
 }
 
 impl Failure {
     pub fn into_error(self) -> Error {
         match self {
             Failure::Cycle(message) => crate::workflow::workflow_error(message),
-            Failure::Error(error) => error,
+            Failure::Error(error) | Failure::Ambiguous(error) => error,
         }
     }
 }
@@ -497,6 +499,7 @@ impl Planner {
                         break;
                     }
                 }
+                Err(failure @ Failure::Ambiguous(_)) => return Err(failure),
                 Err(failure) => {
                     failures.push(failure);
                     discarded.push(rule);
@@ -507,7 +510,7 @@ impl Planner {
             let only_cycles = failures
                 .iter()
                 .all(|failure| matches!(failure, Failure::Cycle(_)));
-            if self.exists(interpreter, file) || (self.assume_inputs && only_cycles) {
+            if self.assume_inputs && (only_cycles || self.exists(interpreter, file)) {
                 self.producers.insert(file.to_owned(), None);
                 return Ok(None);
             }
@@ -542,10 +545,12 @@ impl Planner {
                 .iter()
                 .find(|(other, _, _)| self.compare(rule, *other) == 0)
         {
-            return Err(Failure::Error(crate::workflow::workflow_error(format!(
-                "Rules {} and {} are ambiguous for the file {file}. Consider starting rule output with a unique prefix, constrain your wildcards, or use the ruleorder directive.",
-                self.rules[rule].name, self.rules[*other].name
-            ))));
+            return Err(Failure::Ambiguous(crate::workflow::workflow_error(
+                format!(
+                    "Rules {} and {} are ambiguous for the file {file}. Consider starting rule output with a unique prefix, constrain your wildcards, or use the ruleorder directive.",
+                    self.rules[rule].name, self.rules[*other].name
+                ),
+            )));
         }
         self.producers.insert(file.to_owned(), Some(job));
         Ok(Some(job))
@@ -577,7 +582,7 @@ impl Planner {
                 Ok(id)
             }
             Err(failure) => {
-                if matches!(failure, Failure::Error(_)) {
+                if !matches!(failure, Failure::Cycle(_)) {
                     self.failed.insert(job_key, failure.clone());
                 }
                 Err(failure)
@@ -605,20 +610,22 @@ impl Planner {
             for (files, name) in &checkpoints {
                 let file = &files[0];
                 let rule = self.rules.iter().position(|rule| rule.name == *name);
-                let producer = match rule {
-                    Some(rule) => match self.wildcards_for(rule, file, Some(wildcards)) {
-                        // A checkpoint whose output is there runs not again, so its missing
-                        // inputs do not matter, as in Snakemake (test_uncreatable_checkpoint_input).
-                        Some(values) => {
-                            match self.plan_job(interpreter, rule, values, Some(file)) {
-                                Ok(job) => Some(job),
-                                Err(_) if self.exists(interpreter, file) => None,
-                                Err(failure) => return Err(failure),
-                            }
-                        }
-                        None => self.plan_file(interpreter, file, Some(wildcards))?,
-                    },
-                    None => self.plan_file(interpreter, file, Some(wildcards))?,
+                let values = rule.and_then(|rule| {
+                    Some((rule, self.wildcards_for(rule, file, Some(wildcards))?))
+                });
+                let planned = match values {
+                    Some((rule, values)) => self
+                        .plan_job(interpreter, rule, values, Some(file))
+                        .map(Some),
+                    None => self.plan_file(interpreter, file, Some(wildcards)),
+                };
+                let producer = match planned {
+                    Ok(producer) => producer,
+                    Err(failure @ Failure::Ambiguous(_)) => return Err(failure),
+                    // A checkpoint whose output is there runs not again, so its missing
+                    // inputs do not matter, as in Snakemake (test_uncreatable_checkpoint_input).
+                    Err(_) if self.exists(interpreter, file) => None,
+                    Err(failure) => return Err(failure),
                 };
                 if producer.is_none()
                     && self.exists(interpreter, file)
@@ -788,11 +795,15 @@ impl Planner {
                         job.missing.push(file);
                     }
                 }
+                Err(failure @ Failure::Ambiguous(_)) => return Err(failure),
                 Err(failure) => {
-                    if (stored && self.assume_inputs) || self.exists(interpreter, &file) {
+                    if stored && self.assume_inputs {
                         continue;
                     }
-                    return Err(failure);
+                    if !self.exists(interpreter, &file) {
+                        return Err(failure);
+                    }
+                    self.producers.insert(file, None);
                 }
             }
         }
@@ -856,18 +867,18 @@ impl Planner {
             .map_err(Failure::into_error)
     }
 
-    /// Plans a target file.
+    /// Plans a target file, which a job makes: only an input may be there without one.
     pub fn plan_target_file(
         &mut self,
         interpreter: &mut Interpreter,
         file: &str,
     ) -> Result<Option<usize>, Error> {
-        match self
-            .plan_file(interpreter, file, None)
-            .map_err(Failure::into_error)?
-        {
+        self.producers.remove(file);
+        let planned = self.plan_file(interpreter, file, None);
+        let rules = self.candidates(file).map_err(Failure::into_error)?;
+        match planned.map_err(Failure::into_error)? {
             Some(job) => Ok(Some(job)),
-            None if self.exists(interpreter, file) => Ok(None),
+            None if self.exists(interpreter, file) && !rules.is_empty() => Ok(None),
             None => Err(crate::workflow::workflow_error(format!(
                 "MissingRuleException: No rule to produce {file}"
             ))),

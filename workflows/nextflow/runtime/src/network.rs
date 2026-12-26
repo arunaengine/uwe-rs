@@ -100,12 +100,10 @@ pub struct Network {
     requests: Vec<TaskRequest>,
     /// Files that nodes asked to deliver, like those of a `publishDir`.
     deliveries: Vec<Delivery>,
-    /// The failure of a task that ends the run once running tasks finish, or at the end of a
-    /// run that keeps going.
+    /// The failure of a task whose error strategy is `finish`: no more tasks start, and the
+    /// run ends with it once the running tasks have ended.
     failure: Option<Error>,
-    /// Whether a task with `errorStrategy 'finish'` failed, so no more tasks may start.
-    draining: bool,
-    /// Whether tasks go on starting after a failure that would otherwise stop the run.
+    /// Whether tasks go on starting after such a failure (`-keep-going`).
     keep_going: bool,
     /// The node that requested each task in flight.
     owners: HashMap<TaskId, usize>,
@@ -143,7 +141,6 @@ pub(crate) struct Context<'n, 'i, 'h> {
     requests: Vec<TaskRequest>,
     deliveries: Vec<Delivery>,
     failure: Option<Error>,
-    draining: bool,
     /// Whether the run goes on after a task failed that would end it.
     pub keep_going: bool,
     next_task: &'n mut u64,
@@ -227,15 +224,9 @@ impl<'h> Context<'_, '_, 'h> {
         self.requests.push(request);
     }
 
-    /// Records a failure that ends the run once independent tasks finish.
+    /// Ends the run with a failure once the running tasks have ended, and starts no more.
     pub fn fail(&mut self, error: Error) {
         self.failure.get_or_insert(error);
-    }
-
-    /// Ends the run with a failure once the running tasks have ended, and starts no more.
-    pub fn drain(&mut self, error: Error) {
-        self.failure.get_or_insert(error);
-        self.draining = true;
     }
 
     /// Notes the files that a finished task made, by their names in its work directory.
@@ -598,7 +589,7 @@ impl Network {
     /// Whether the run ends once the running tasks have ended, after a task with the error
     /// strategy `finish` failed: no other task starts, as Nextflow submits none.
     pub fn draining(&self) -> bool {
-        self.draining
+        self.failure.is_some() && !self.keep_going
     }
 
     /// The failure that ends the run once the running tasks have ended, if there is one.
@@ -667,7 +658,6 @@ impl Network {
             requests: Vec::new(),
             deliveries: Vec::new(),
             failure: None,
-            draining: false,
             keep_going: self.keep_going,
             next_task: &mut self.next_task,
             succeeded: &mut self.succeeded,
@@ -696,9 +686,9 @@ impl Network {
         if let Some(failure) = context.failure.take() {
             self.failure.get_or_insert(failure);
         }
-        self.draining |= context.draining;
-        // After a task with `errorStrategy 'finish'` failed, no more tasks start.
-        if self.draining {
+        // After a failure that ends the run once the running tasks end, no task starts, unless
+        // the run keeps going.
+        if self.failure.is_some() && !self.keep_going {
             requests.clear();
         }
         let again = context.again;

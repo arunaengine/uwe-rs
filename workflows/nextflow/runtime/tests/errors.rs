@@ -207,20 +207,14 @@ fn stops_failed_admission() {
         assert!(error.contains("`FAIL` terminated"), "{error}");
         assert_eq!(steps(&ran), ["FAIL", "SLOW"], "{config}");
     }
-    // `-keep-going` runs what does not depend on the failed task, then fails the run.
-    let (error, ran) = run_pipeline(BRANCHES, "", &failure, true);
-    let error = error.expect("an error");
-    assert!(error.contains("`FAIL` terminated"), "{error}");
-    assert_eq!(steps(&ran), ["FAIL", "SLOW", "LATER"]);
-}
-
-#[test]
-fn finish_halts_admission() {
-    let config = "process.errorStrategy = 'finish'\n";
-    let (error, ran) = run_pipeline(BRANCHES, config, &[("FAIL", 1, 3)], true);
-    let error = error.expect("an error");
-    assert!(error.contains("`FAIL` terminated"), "{error}");
-    assert_eq!(steps(&ran), ["FAIL", "SLOW"]);
+    // `-keep-going` runs what does not depend on the failed task, then fails the run, also with
+    // `finish`, the usual strategy of nf-core pipelines.
+    for config in ["", "process.errorStrategy = 'finish'\n"] {
+        let (error, ran) = run_pipeline(BRANCHES, config, &failure, true);
+        let error = error.expect("an error");
+        assert!(error.contains("`FAIL` terminated"), "{error}");
+        assert_eq!(steps(&ran), ["FAIL", "SLOW", "LATER"], "{config}");
+    }
 }
 
 #[test]

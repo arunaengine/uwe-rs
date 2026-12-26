@@ -1025,7 +1025,7 @@ impl ProcessNode {
                 self.finish_if_done(context)
             }
             Strategy::Finish => {
-                context.drain(error);
+                context.fail(error);
                 self.finish_if_done(context)
             }
             // A run that keeps going goes on as if the task was ignored, and fails at its end.

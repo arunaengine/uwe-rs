@@ -37,6 +37,10 @@ impl Host for Noting<'_> {
         self.host.simulated()
     }
 
+    fn replaces_saved(&self) -> bool {
+        self.host.replaces_saved()
+    }
+
     fn launch_dir(&self) -> String {
         self.host.launch_dir()
     }

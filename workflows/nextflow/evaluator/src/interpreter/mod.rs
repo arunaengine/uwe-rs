@@ -69,6 +69,12 @@ pub trait Host {
         false
     }
 
+    /// Whether results of an earlier run replace the files at their targets where the workflow says
+    /// nothing. A host that keeps the delivered files itself wants that.
+    fn replaces_saved(&self) -> bool {
+        false
+    }
+
     /// The directory the run started in, which relative paths in `file()` start from.
     fn launch_dir(&self) -> String {
         std::env::current_dir()

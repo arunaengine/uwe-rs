@@ -578,6 +578,10 @@ impl Host for Printed<'_> {
         self.base.simulated()
     }
 
+    fn replaces_saved(&self) -> bool {
+        self.base.replaces_saved()
+    }
+
     fn launch_dir(&self) -> String {
         self.base.launch_dir()
     }

@@ -41,6 +41,8 @@ struct Console {
     launch: Option<PathBuf>,
     /// The folders that workflow code may reach in an isolated run; `None` reaches all.
     roots: Option<workflow_graph::Roots>,
+    /// Whether saved results replace files, as [`Setup::replaces_saved`].
+    replaces_saved: bool,
     /// Takes what the workflow prints instead of the standard output or error of the process.
     sink: Option<crate::run::PrintSink>,
     /// What task keys count of remote files, asked once per file; none for unreadable files.
@@ -134,6 +136,10 @@ pub(crate) fn run_roots(
 }
 
 impl Host for Console {
+    fn replaces_saved(&self) -> bool {
+        self.replaces_saved
+    }
+
     fn launch_dir(&self) -> String {
         let folder = self.launch.clone().or_else(|| std::env::current_dir().ok());
         folder.map_or_else(
@@ -524,6 +530,7 @@ fn console(quiet: bool, setup: &Setup, variables: &config_file::SecretValues) ->
         operators: None,
         launch: None,
         roots: None,
+        replaces_saved: setup.replaces_saved,
         sink: None,
         remote: Default::default(),
     }

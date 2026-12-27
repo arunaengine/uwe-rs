@@ -81,6 +81,10 @@ impl Host for Session<'_> {
         self.options.simulated || self.base.simulated()
     }
 
+    fn replaces_saved(&self) -> bool {
+        self.base.replaces_saved()
+    }
+
     fn launch_dir(&self) -> String {
         self.base.launch_dir()
     }

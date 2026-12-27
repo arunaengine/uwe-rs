@@ -255,8 +255,10 @@ impl Session {
         let mut files = WorkflowFiles::new(&workdir, mirrors.clone());
         files.environment = environment;
         let files = Rc::new(files);
-        if !launch.simulated && !planning {
-            files.write_to_disk();
+        match (launch.simulated, planning) {
+            (true, _) => {}
+            (false, true) => files.look_up(),
+            (false, false) => files.write_to_disk(),
         }
         let mut interpreter = Interpreter::new(files.clone());
         interpreter.stack_limit = 480 << 20;

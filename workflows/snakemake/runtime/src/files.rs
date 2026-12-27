@@ -43,6 +43,9 @@ pub struct WorkflowFiles {
     /// Whether the writes of workflow code also reach the disk, as in a real run, where
     /// Snakemake's Python writes files while it plans. A simulated run keeps them in memory.
     on_disk: std::cell::Cell<bool>,
+    /// Whether files in storage are looked up, as a real run and its compile do. A simulated run
+    /// assumes that they exist.
+    looks_up: std::cell::Cell<bool>,
     pub lifecycle: std::cell::Cell<Option<&'static str>>,
     /// The environment of the run; `None` for the environment of the process.
     pub(crate) environment: Option<Vec<(String, String)>>,
@@ -63,6 +66,7 @@ impl WorkflowFiles {
             notes: RefCell::new(Vec::new()),
             task_files: RefCell::new(Arc::default()),
             on_disk: std::cell::Cell::new(false),
+            looks_up: std::cell::Cell::new(false),
             lifecycle: std::cell::Cell::new(None),
             environment: None,
             roots: RefCell::new(None),
@@ -102,6 +106,12 @@ impl WorkflowFiles {
     /// Lets the writes of workflow code reach the disk, for a real run.
     pub fn write_to_disk(&self) {
         self.on_disk.set(true);
+        self.look_up();
+    }
+
+    /// Asks the storage for the files in it, for a real run and for its compile.
+    pub fn look_up(&self) {
+        self.looks_up.set(true);
     }
 
     /// Reads the outputs of tasks through the files that the driver gets from the engine.
@@ -288,7 +298,7 @@ impl Host for WorkflowFiles {
     }
 
     fn map_storage(&self, path: &Path, address: &str) -> std::io::Result<()> {
-        if !self.on_disk.get() || self.location(path).is_some() {
+        if !self.looks_up.get() || self.location(path).is_some() {
             return Ok(());
         }
         let mut stored = self.stored.borrow_mut();

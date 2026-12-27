@@ -28,7 +28,7 @@ pub fn command(arguments: &Arguments) -> Result<(), Failure> {
         }
         Language::Snakemake => {
             let _registry = setup.registry.enter().map_err(Failure::setup)?;
-            snakemake(&target, arguments, &setup, "lower", &base)?.document
+            snakemake(&target, arguments, &setup, "lower", &base, false)?.document
         }
         Language::Argo => argo(&target, arguments, &base)?.document,
         Language::Galaxy => galaxy(&target, &base)?,
@@ -108,7 +108,8 @@ pub fn document(
                 None => None,
             };
             let started = earlier.as_deref().unwrap_or(run);
-            let mut document = snakemake(target, arguments, setup, started, &folder)?.document;
+            let mut document =
+                snakemake(target, arguments, setup, started, &folder, false)?.document;
             let place = |text: &str| {
                 if holds_secret(text.as_bytes(), &secrets) {
                     return Err(
@@ -625,7 +626,8 @@ fn pruned(folder: &Path, recorded: &[String]) {
 }
 
 /// The wir document of a workflow as the run `run` compiles it, with source locations from
-/// `base`, and the path and reason of each op that stays a native op.
+/// `base`, and the path and reason of each op that stays a native op. It is made for a report,
+/// so inputs count as present and no storage is asked for them.
 pub(crate) fn compiled(
     target: &Path,
     language: Language,
@@ -651,7 +653,7 @@ pub(crate) fn compiled(
             (compiled.document, kept.collect())
         }
         Language::Snakemake => {
-            let compiled = snakemake(target, arguments, setup, run, base)?;
+            let compiled = snakemake(target, arguments, setup, run, base, true)?;
             let kept = compiled
                 .kept
                 .into_iter()
@@ -766,8 +768,10 @@ fn snakemake(
     setup: &Setup,
     run: &str,
     base: &Path,
+    report: bool,
 ) -> Result<snakemake_compiler::Compiled, Failure> {
-    let launch = crate::launch(arguments, setup, target.to_owned());
+    let mut launch = crate::launch(arguments, setup, target.to_owned());
+    launch.simulated |= report;
     let cancel = workflow_graph::CancellationToken::default();
     let settings = crate::run::driver::snakemake(arguments, setup, &cancel);
     // The run plans its jobs in the folder that it starts in, as the run `run` does.

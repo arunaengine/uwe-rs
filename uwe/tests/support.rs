@@ -256,3 +256,15 @@ async fn wdl_call_aliases() {
         ])
     );
 }
+
+#[tokio::test]
+async fn reports_stored_inputs() {
+    // A report may be made without a network, so it does not look for the files in storage.
+    let workflow = "rule all:\n    input: storage(\"http://127.0.0.1:1/in\")\n    \
+                    output: \"n.txt\"\n    container: \"docker://bash:5\"\n    \
+                    shell: \"cat {input} > {output}\"\n";
+    let report = report(&[("Snakefile", workflow)], "Snakefile").await;
+    let problems = serde_json::to_value(&report.problems).unwrap();
+    assert_eq!(problems, json!([]));
+    assert_eq!(report.images().into_iter().collect::<Vec<_>>(), ["bash:5"]);
+}

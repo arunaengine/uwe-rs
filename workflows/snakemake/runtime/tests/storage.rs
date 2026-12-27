@@ -141,6 +141,35 @@ fn checks_remote_times() {
 /// Snakemake 9.27 protects only the local copy of a `protected()` output in storage, so the
 /// output goes to storage and its delivery protects no local path.
 #[test]
+fn compiles_stored_inputs() {
+    // The compile of a real run asks the storage which inputs exist, though it writes no files.
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let plan = |name: &str| {
+        let workflow = format!(
+            "rule all:\n    input: storage(\"{}/{name}\")\n    output: \"n.txt\"\n    shell: \"cat {{input}} > {{output}}\"\n",
+            server.address
+        );
+        let run = snakemake_runtime::RunSettings {
+            planning: true,
+            workdir: Some(root.path().to_owned()),
+            ..Default::default()
+        };
+        let launch = launch(root.path(), &workflow);
+        let mut driver =
+            snakemake_runtime::spawn_driver(&launch, Settings::default(), run).unwrap();
+        driver.plan_jobs().map(|jobs| jobs.len())
+    };
+    assert_eq!(plan("in").unwrap(), 1);
+    assert!(
+        plan("none")
+            .unwrap_err()
+            .message
+            .contains("Missing input files")
+    );
+}
+
+#[test]
 fn delivers_protected_objects() {
     let server = Server::start();
     let folder = tempfile::tempdir().unwrap();

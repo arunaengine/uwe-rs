@@ -217,6 +217,10 @@ pub struct Input {
     /// like `https://`, `s3://` or `gs://`.
     pub source: String,
     pub directory: bool,
+    /// Whether the workflow does not say if this is a file or a directory, like a `path` of
+    /// Nextflow. Never serialized, so that the fingerprints of recorded tasks stay valid.
+    #[serde(skip)]
+    pub kind_unstated: bool,
     /// Literal content, for a file that the workflow writes itself, like a CWL
     /// `InitialWorkDir` entry or an Argo `raw` artifact.
     pub content: Option<String>,
@@ -330,6 +334,9 @@ pub struct Outcome {
     /// does not hash inputs, as the simulator does not.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// The paths of the inputs that are directories, also where the task does not say so.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub input_folders: BTreeSet<String>,
     /// The result of the reproducibility check, when the result came from the cache and the
     /// task ran again to see whether its tool gives the same bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]

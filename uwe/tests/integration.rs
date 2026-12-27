@@ -79,6 +79,8 @@ mod orphans;
 mod publication;
 #[path = "record.rs"]
 mod record;
+#[path = "remote_folders.rs"]
+mod remote_folders;
 #[path = "repositories.rs"]
 mod repositories;
 #[path = "reproducibility.rs"]

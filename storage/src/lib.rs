@@ -660,21 +660,24 @@ impl Storage {
         Ok(found.map(|details| details.metadata))
     }
 
-    /// Asks the provider once per session for the file's own version before choosing its cache.
-    pub(crate) async fn observe(&self, target: &str) {
+    /// Asks the provider once per session for the file's own version before choosing its cache,
+    /// and gives the error of a lookup that another try may answer.
+    pub(crate) async fn observe(&self, target: &str) -> Option<StorageError> {
         if self.version_known(target) {
-            return;
+            return None;
         }
         let turn = self.turn(&format!("version of {target}"));
         let _turn = turn.lock().await;
         if self.version_known(target) {
-            return;
+            return None;
         }
         // A file that the provider cannot find or describe gets a download of its own.
-        let details = match self.host(target) {
-            Some(host) => host.stat(target).await.ok().flatten(),
-            None => self.stat(target).await.ok().flatten().map(Details::of),
+        let found = match self.host(target) {
+            Some(host) => host.stat(target).await,
+            None => self.stat(target).await.map(|found| found.map(Details::of)),
         };
+        let (details, error) = found.map_or_else(|error| (None, Some(error)), |it| (it, None));
+        let error = error.filter(StorageError::retryable);
         let details = details.unwrap_or(Details::of(Metadata {
             directory: false,
             modified: None,
@@ -686,12 +689,19 @@ impl Storage {
         let mut observed =
             (self.inner.observed.lock()).unwrap_or_else(|poison| poison.into_inner());
         observed.insert(target.to_owned(), Observed { metadata, stamp });
+        error
     }
 
     /// Whether this session observed metadata for this exact address.
     pub(crate) fn version_known(&self, target: &str) -> bool {
         let observed = (self.inner.observed.lock()).unwrap_or_else(|poison| poison.into_inner());
         observed.contains_key(target)
+    }
+
+    /// Whether the provider called this address a directory in this session; asks nothing.
+    pub fn known_directory(&self, target: &str) -> bool {
+        let observed = (self.inner.observed.lock()).unwrap_or_else(|poison| poison.into_inner());
+        (observed.get(target)).is_some_and(|entry| entry.metadata.directory)
     }
 
     /// What the provider of an address says of it: a host provider may know the verified

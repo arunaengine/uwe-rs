@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::error::local;
+use crate::error::{Problem, local};
 use crate::journal::{self, Fetched};
 use crate::{Metadata, Storage, StorageError, address};
 
@@ -203,7 +203,7 @@ impl Storage {
             return Ok(copy);
         }
         self.hold(downloads).await?;
-        self.observe(target).await;
+        let unanswered = self.observe(target).await;
         let (name, expected) = self.download_identity(target)?;
         let bundle = downloads.join(name);
         let copy = bundle.join("content");
@@ -215,7 +215,23 @@ impl Storage {
             tokio::fs::create_dir_all(downloads)
                 .await
                 .map_err(local(downloads))?;
-            let (temporary, downloaded) = self.download_private(target, &bundle).await?;
+            let read = self.download_private(target, &bundle).await;
+            // Without an answer to the lookup, "no such file" is none: the next try asks again,
+            // also that of another read that shared the lookup.
+            if let (Err(_), Some(error)) = (&read, unanswered) {
+                (self.inner.observed.lock())
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(target);
+                return Err(error);
+            }
+            // A folder gets a new name with each lookup, and its read fails for good.
+            if read.is_err()
+                && !self.known_directory(target)
+                && downloads.join(self.download_name(target)?) != bundle
+            {
+                return Err(self.read_failed(target, Problem::passing("it gave no answer")));
+            }
+            let (temporary, downloaded) = read?;
             if let Some(expected) = expected.as_ref()
                 && expected.version.is_some()
                 && (expected.version != downloaded.version
@@ -480,6 +496,41 @@ mod tests {
         };
         note(&bundle(folder), &directory);
         assert_eq!(size(known(&bundle(folder))), Some((true, 0)));
+    }
+
+    /// Another task that looks the same folder up gives it a new name while this one reads it. That is
+    /// no reason to try again: the read has to fail for good, so that the folder is found.
+    #[tokio::test]
+    async fn overlapping_folder_lookups() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("lab/raw")).unwrap();
+        let text = format!(
+            "[storage.lab]\ntype = \"folder\"\npath = {:?}\nprefixes = [\"s3://lab/\"]\n",
+            root.path().join("lab")
+        );
+        let config = config_file::ConfigFile::parse(&text, Path::new("/config.toml")).unwrap();
+        let storage = Storage::from_config(&config).unwrap();
+        let (target, downloads) = ("s3://lab/raw", root.path().join("downloads"));
+        assert!(storage.observe(target).await.is_none());
+        let bundle = downloads.join(storage.download_name(target).unwrap());
+        let turn = storage.turn(&bundle.join("content").to_string_lossy());
+        let held = turn.lock().await;
+        let holders = std::sync::Arc::strong_count(&turn);
+        let lookup = async {
+            while std::sync::Arc::strong_count(&turn) == holders {
+                tokio::task::yield_now().await;
+            }
+            assert!(storage.describe(target).await.unwrap().is_some());
+            assert_ne!(
+                downloads.join(storage.download_name(target).unwrap()),
+                bundle
+            );
+            drop(held);
+        };
+        let both = async { tokio::join!(storage.fetch(target, &downloads), lookup) };
+        let limit = std::time::Duration::from_secs(120);
+        let (read, ()) = tokio::time::timeout(limit, both).await.unwrap();
+        assert!(!read.unwrap_err().retryable());
     }
 
     #[test]

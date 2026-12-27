@@ -18,11 +18,14 @@ use tokio_util::sync::CancellationToken;
 use workflow_graph::{Input, Task, TaskId};
 
 /// Objects of `aruna://` addresses in memory, with or without their digests, and a count of
-/// the downloads of each.
+/// the downloads and of the lookups. An address that ends with `/` marks an empty folder.
+/// The next lookups fail for a moment, as many as `outages` says.
 struct Aruna {
     objects: BTreeMap<String, Vec<u8>>,
     digests: bool,
     downloads: Mutex<usize>,
+    lookups: Mutex<usize>,
+    outages: Mutex<usize>,
 }
 
 impl Aruna {
@@ -34,7 +37,13 @@ impl Aruna {
             objects,
             digests,
             downloads: Mutex::new(0),
+            lookups: Mutex::new(0),
+            outages: Mutex::new(0),
         })
+    }
+
+    fn file(&self, address: &str) -> Option<&Vec<u8>> {
+        (self.objects.get(address)).filter(|_| !address.ends_with('/'))
     }
 
     fn downloads(&self) -> usize {
@@ -56,13 +65,25 @@ impl StorageProvider for Aruna {
         address: &'a str,
     ) -> BoxFuture<'a, Result<Option<Details>, StorageError>> {
         Box::pin(async move {
+            *self.lookups.lock().unwrap() += 1;
+            let outages = *self.outages.lock().unwrap();
+            if outages > 0 {
+                *self.outages.lock().unwrap() -= 1;
+                return Err(StorageError::Failed {
+                    action: "find",
+                    address: address.to_owned(),
+                    provider: "aruna".into(),
+                    message: "no answer".into(),
+                    retryable: true,
+                });
+            }
             let metadata = |directory, size| Metadata {
                 directory,
                 modified: None,
                 size,
                 version: None,
             };
-            if let Some(bytes) = self.objects.get(address) {
+            if let Some(bytes) = self.file(address) {
                 let digest = Digest::sha256(bytes).hex().to_owned();
                 return Ok(Some(Details {
                     metadata: Metadata {
@@ -97,6 +118,7 @@ impl StorageProvider for Aruna {
                 .objects
                 .keys()
                 .filter_map(|key| key.strip_prefix(&folder))
+                .filter(|rest| !rest.is_empty())
             {
                 let (name, directory) = match rest.split_once('/') {
                     Some((name, _)) => (name, true),
@@ -117,8 +139,12 @@ impl StorageProvider for Aruna {
         target: &'a Path,
     ) -> BoxFuture<'a, Result<Option<String>, StorageError>> {
         Box::pin(async move {
+            let missing = || StorageError::Missing {
+                address: address.to_owned(),
+                provider: "aruna".into(),
+            };
+            let bytes = self.file(address).ok_or_else(missing)?;
             *self.downloads.lock().unwrap() += 1;
-            let bytes = &self.objects[address];
             std::fs::write(target, bytes).unwrap();
             Ok(Some(Digest::sha256(bytes).hex().to_owned()))
         })
@@ -235,6 +261,13 @@ fn task(source: &str, directory: bool) -> Task {
         outputs: vec!["out.txt".into()],
         ..Task::default()
     }
+}
+
+/// The task of a workflow that does not say whether its input is a file or a folder.
+fn unstated(source: &str) -> Task {
+    let mut task = task(source, false);
+    task.inputs[0].kind_unstated = true;
+    task
 }
 
 /// Runs the task once with the runner and says whether the cache answered it.
@@ -402,6 +435,166 @@ async fn passes_remote_trees() {
     let files = snapshot.backend().files.lock().unwrap().clone();
     assert_eq!(files["genome.fa"], ">chr1\nACGT\n");
     assert_eq!(files["parts/a.bin"], "a");
+}
+
+/// A remote folder whose workflow does not say what it is, like a `path` of Nextflow, is the
+/// same input as a declared one, for a backend that reads it itself and for one that does not.
+#[tokio::test]
+async fn finds_undeclared_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let mut objects = vec![
+        ("aruna://project/index/genome.fa", ">chr1\nACGT\n"),
+        ("aruna://project/index/parts/a.bin", "a"),
+        ("aruna://project/index/a b?c#d%20e.txt", "odd"),
+        ("aruna://project/empty/", ""),
+    ];
+    let mut keys = Vec::new();
+    for (index, (digests, direct)) in [(true, true), (true, false), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let storage = Storage::default().with_provider(Aruna::new(&objects, digests));
+        let runner = runner(root.path(), &format!("run{index}"), direct, &storage);
+        for source in ["aruna://project/index", "aruna://project/empty"] {
+            let declared = task(source, true);
+            let declared = runner.request(&declared, declared.image.clone()).await;
+            let declared = declared.unwrap().request.spec;
+            assert_eq!(declared.inputs[0].kind, FileKind::Directory);
+            for source in [source.to_owned(), format!("{source}/")] {
+                let found = unstated(&source);
+                let found = runner.request(&found, found.image.clone()).await;
+                let found = found.unwrap().request.spec;
+                assert_eq!(found.inputs, declared.inputs, "{source}");
+            }
+            keys.push(declared.cache_key().unwrap());
+        }
+    }
+    assert_eq!(keys[..2], keys[2..4]);
+    assert_eq!(keys[..2], keys[4..]);
+    // Another content of one file in the folder is another input.
+    objects[1].1 = "b";
+    let storage = Storage::default().with_provider(Aruna::new(&objects, false));
+    let changed = runner(root.path(), "changed", false, &storage);
+    let folder = unstated("aruna://project/index");
+    let prepared = changed.request(&folder, folder.image.clone()).await;
+    let key = prepared.unwrap().request.spec.cache_key().unwrap();
+    assert_ne!(key, keys[0]);
+}
+
+/// A lookup that fails for a moment is no answer: when the read finds no file either, the next
+/// attempt asks again.
+#[tokio::test]
+async fn repeats_failed_lookups() {
+    let root = tempfile::tempdir().unwrap();
+    let objects = [("aruna://project/index/genome.fa", "ACGT\n")];
+    let aruna = Aruna::new(&objects, false);
+    let storage = Storage::default().with_provider(aruna.clone());
+    let runner = runner(root.path(), "outage", false, &storage);
+    *aruna.outages.lock().unwrap() = 2;
+    let folder = unstated("aruna://project/index");
+    for _ in 0..2 {
+        let failed = runner.request(&folder, folder.image.clone()).await;
+        let error = failed.expect_err("the storage gave no answer");
+        assert!(error.retryable(), "{error}");
+    }
+    let prepared = runner.request(&folder, folder.image.clone()).await;
+    let inputs = prepared.unwrap().request.spec.inputs;
+    assert_eq!(inputs[0].kind, FileKind::Directory);
+}
+
+/// Tasks that start together share the failed lookup of a folder, and each may try again.
+#[tokio::test]
+async fn shares_failed_lookups() {
+    let root = tempfile::tempdir().unwrap();
+    let objects = [("aruna://project/index/genome.fa", "ACGT\n")];
+    let aruna = Aruna::new(&objects, false);
+    let storage = Storage::default().with_provider(aruna.clone());
+    let shared = runner(root.path(), "shared", false, &storage);
+    let folder = unstated("aruna://project/index");
+    let ask = || shared.request(&folder, folder.image.clone());
+    *aruna.outages.lock().unwrap() = 1;
+    let (first, second, third) = tokio::join!(ask(), ask(), ask());
+    for failed in [first, second, third].into_iter().filter_map(Result::err) {
+        assert!(failed.retryable(), "{failed}");
+    }
+    assert!(ask().await.is_ok());
+    // A read that works after a failed lookup is the only one, and nothing is asked again.
+    *aruna.outages.lock().unwrap() = 1;
+    let before = (*aruna.lookups.lock().unwrap(), aruna.downloads());
+    let file = unstated("aruna://project/index/genome.fa");
+    let storage = Storage::default().with_provider(aruna.clone());
+    let reading = runner(root.path(), "reading", false, &storage);
+    for _ in 0..2 {
+        let prepared = reading.request(&file, file.image.clone()).await.unwrap();
+        assert_eq!(prepared.request.spec.inputs[0].kind, FileKind::File);
+    }
+    let after = (*aruna.lookups.lock().unwrap(), aruna.downloads());
+    assert_eq!(after, (before.0 + 1, before.1 + 1));
+}
+
+/// An input that its workflow declares as a file, like a `File` of CWL, never becomes the folder
+/// of the same name.
+#[tokio::test]
+async fn keeps_declared_files() {
+    let root = tempfile::tempdir().unwrap();
+    for (digests, direct) in [(true, true), (true, false), (false, false)] {
+        let aruna = Aruna::new(&[("aruna://project/index/genome.fa", "ACGT\n")], digests);
+        let storage = Storage::default().with_provider(aruna);
+        let runner = runner(root.path(), "files", direct, &storage);
+        let file = task("aruna://project/index", false);
+        let failed = runner.request(&file, file.image.clone()).await;
+        let error = failed.expect_err("no such file").to_string();
+        assert_eq!(error, "aruna://project/index does not exist (aruna)");
+    }
+}
+
+/// A provider that fails to read a folder in words of its own, like the one of a local folder,
+/// gives the folder too.
+#[tokio::test]
+async fn finds_provider_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let raw = root.path().join("lab/raw");
+    std::fs::create_dir_all(raw.join("void")).unwrap();
+    std::fs::write(raw.join("a b.txt"), "a").unwrap();
+    let text = format!(
+        "[storage.lab]\ntype = \"folder\"\npath = {:?}\nprefixes = [\"s3://lab/\"]\n",
+        root.path().join("lab")
+    );
+    let config = config_file::ConfigFile::parse(&text, Path::new("/config.toml")).unwrap();
+    let runner = |run| {
+        let storage = Storage::from_config(&config).unwrap();
+        runner(root.path(), run, false, &storage)
+    };
+    let spec = async |run, directory| {
+        let mut task = unstated("s3://lab/raw");
+        task.inputs[0].directory = directory;
+        let prepared = runner(run).request(&task, task.image.clone()).await;
+        prepared.unwrap().request.spec
+    };
+    let declared = spec("declared", true).await;
+    assert_eq!(declared.inputs[0].kind, FileKind::Directory);
+    assert_eq!(spec("found", false).await.inputs, declared.inputs);
+    std::fs::write(raw.join("a b.txt"), "b").unwrap();
+    assert_ne!(spec("changed", false).await.inputs, declared.inputs);
+}
+
+/// A file costs the one lookup and the one read that it always did, and an address without
+/// anything is reported in the words of its provider.
+#[tokio::test]
+async fn asks_files_once() {
+    let root = tempfile::tempdir().unwrap();
+    let aruna = Aruna::new(&[("aruna://project/reads.fq", "ACGT\n")], false);
+    let storage = Storage::default().with_provider(aruna.clone());
+    let runner = runner(root.path(), "files", false, &storage);
+    let file = unstated("aruna://project/reads.fq");
+    let prepared = runner.request(&file, file.image.clone()).await.unwrap();
+    assert_eq!(prepared.request.spec.inputs[0].kind, FileKind::File);
+    assert_eq!((*aruna.lookups.lock().unwrap(), aruna.downloads()), (1, 1));
+    let absent = unstated("aruna://project/none");
+    let failed = runner.request(&absent, absent.image.clone()).await;
+    let error = failed.expect_err("nothing is there").to_string();
+    assert_eq!(error, "aruna://project/none does not exist (aruna)");
+    assert_eq!((*aruna.lookups.lock().unwrap(), aruna.downloads()), (2, 1));
 }
 
 #[tokio::test]

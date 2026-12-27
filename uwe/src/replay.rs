@@ -160,9 +160,10 @@ fn replayed_task(
         if input.content.is_some() {
             continue;
         }
-        let recorded = (detail.inputs.iter())
-            .find(|file| file.path == input.path)
-            .and_then(|file| file.digest.clone());
+        let recorded = (detail.inputs.iter()).find(|file| file.path == input.path);
+        // The run may have found a folder where the task does not say so.
+        input.directory |= recorded.is_some_and(|file| file.directory);
+        let recorded = recorded.and_then(|file| file.digest.clone());
         let gone = || {
             failure(format!(
                 "uwe: the recorded input `{}` cannot be restored or verified: {}",
@@ -593,7 +594,16 @@ mod tests {
         std::fs::write(&local, "original").unwrap();
         let store = Store::local(&root.path().join("store")).unwrap();
         let runtime = crate::changes::runtime().unwrap();
-        let (digest, _) = runtime.block_on(store.put_file(&local)).unwrap();
+        let (digest, size) = runtime.block_on(store.put_file(&local)).unwrap();
+        let tree = task_model::Tree {
+            entries: vec![TreeEntry::File {
+                path: "reference.fa".into(),
+                digest: digest.clone(),
+                size,
+                executable: false,
+            }],
+        };
+        let folder = runtime.block_on(store.put_tree(&tree)).unwrap();
         let path = root.path().join("runs.sqlite");
         let start = RunStart {
             id: "recorded".into(),
@@ -633,6 +643,8 @@ mod tests {
                 Writable::InPlace,
                 &path_digest,
             ),
+            // A `path` of Nextflow that the run found to be a folder.
+            (4, "s3://bucket/reference".into(), Writable::No, &folder),
         ] {
             let task = Task {
                 id: TaskId(id),
@@ -650,6 +662,10 @@ mod tests {
                 &Outcome {
                     id: task.id,
                     inputs: [("reference.fa".into(), digest.to_string())].into(),
+                    input_folders: (id == 4)
+                        .then(|| "reference.fa".into())
+                        .into_iter()
+                        .collect(),
                     ..Outcome::default()
                 },
                 1,
@@ -670,6 +686,11 @@ mod tests {
                 replayed_task(&detail, &empty, &root.path().join(format!("missing-{id}"))).is_err()
             );
         }
+        let detail = database.task("recorded", 4).unwrap().unwrap();
+        let (task, _) = replayed_task(&detail, &store, &root.path().join("folder")).unwrap();
+        let restored = Path::new(&task.inputs[0].source).join("reference.fa");
+        assert_eq!(std::fs::read(restored).unwrap(), b"original");
+        assert!(task.inputs[0].directory);
         let detail = database.task("recorded", 3).unwrap().unwrap();
         let empty = Store::local(&root.path().join("empty")).unwrap();
         let folder = root.path().join("in-place");

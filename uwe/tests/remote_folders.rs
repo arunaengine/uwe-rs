@@ -295,6 +295,49 @@ async fn keeps_declared_files() {
     assert!(hosts.1.staged.lock().unwrap().is_empty());
 }
 
+/// The record of a run names the folder that the task got as one, so its crate holds the files.
+#[tokio::test]
+async fn exports_bucket_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let hosts = (&Bucket::reef(), &keeper(root.path()));
+    let given = ("file(params.input)", "s3://reef-files/raw");
+    assert_eq!(count(root.path(), hosts, given, false).await, None);
+    let database = root.path().join("cache/uwe/runs.sqlite");
+    let database = run_database::Database::open(&database).unwrap();
+    let run = database.runs(1).unwrap()[0].id.clone();
+    let task = database.tasks(&run).unwrap()[0].id;
+    let recorded = database.task(&run, task).unwrap().unwrap().inputs;
+    let row = recorded.iter().find(|file| file.path == "raw").unwrap();
+    let output = super::common::command()
+        .args(["export", &run, "-output", "crate"])
+        .current_dir(root.path())
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{text}");
+    let written = std::fs::read(root.path().join("crate/ro-crate-metadata.json")).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    let entities = written["@graph"].as_array().unwrap();
+    let named = entities.iter().find(|entity| entity["name"] == "raw");
+    let named = named.unwrap_or_else(|| panic!("no entity of the folder: {written:#}"));
+    assert_eq!(named["@type"], "Dataset", "{named}");
+    let data = root
+        .path()
+        .join("crate")
+        .join(named["@id"].as_str().unwrap());
+    for (path, text) in [
+        ("a.txt", "a"),
+        ("b c?d#e%20f.txt", "b"),
+        ("deep/d.txt", "d"),
+    ] {
+        let copied = std::fs::read_to_string(data.join(path)).ok();
+        assert_eq!(copied.as_deref(), Some(text), "{path} of {named}");
+    }
+    assert!(data.join("void").is_dir());
+    assert!(row.directory, "{row:?}");
+}
+
 /// An artifact of Argo names a key, which may be that of a folder.
 #[tokio::test]
 async fn stages_artifact_folders() {

@@ -695,11 +695,12 @@ pub(crate) fn write(
                 ])?;
             }
             let mut update = connection.prepare_cached(
-                "UPDATE files SET digest = ?4
+                "UPDATE files SET digest = ?4, directory = directory OR ?5
              WHERE run = ?1 AND task = ?2 AND role = 'input' AND attempt IS NULL AND path = ?3",
             )?;
             for (path, digest) in &outcome.inputs {
-                update.execute(params![run, task, path, digest])?;
+                let folder = outcome.input_folders.contains(path);
+                update.execute(params![run, task, path, digest, folder])?;
             }
             if let Some(check) = &outcome.reproducibility {
                 let (verdict, differing, exit_code) = match &check.verdict {

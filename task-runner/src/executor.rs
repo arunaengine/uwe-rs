@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use content_store::Store;
 use executor::{Backend, ExecutorError};
-use task_model::{Digest, KeptResults, Measured, ReuseScope};
+use task_model::{Digest, FileKind, KeptResults, Measured, ReuseScope};
 use workflow_graph::{
     Attempt, CancellationToken, ContainerOutcome, ExecuteError, Executor, Files, Network, Outcome,
     OutputFile, ReproducibilityCheck, Running, Task, TaskId, Verdict,
@@ -436,6 +436,10 @@ async fn outcome<B: Backend>(
         .map_err(failed)?;
     outcome.inputs = (prepared.request.spec.inputs.iter())
         .map(|input| (input.path.clone(), input.digest.to_string()))
+        .collect();
+    outcome.input_folders = (prepared.request.spec.inputs.iter())
+        .filter(|input| input.kind == FileKind::Directory)
+        .map(|input| input.path.clone())
         .collect();
     if lowered && killed {
         // Even a task that ended well may have lost a part of its work with a killed process.

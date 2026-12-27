@@ -28,6 +28,11 @@ fn aged(work: &Path, name: &str, text: &str, hours: u64) {
 
 /// The driver of a run of `snakefile` in `work`, which compiles it as a whole.
 fn driver(folder: &Path, work: &Path, snakefile: &str) -> Box<dyn Driver> {
+    going_driver(folder, work, snakefile, false)
+}
+
+/// Such a driver of a run that may keep going after a failure.
+fn going_driver(folder: &Path, work: &Path, snakefile: &str, keep_going: bool) -> Box<dyn Driver> {
     let target = work.join("Snakefile");
     std::fs::write(&target, snakefile).unwrap();
     let run = RunSettings {
@@ -40,6 +45,7 @@ fn driver(folder: &Path, work: &Path, snakefile: &str) -> Box<dyn Driver> {
     let launch = Launch {
         target,
         scratch: scratch.clone(),
+        keep_going,
         ..Launch::default()
     };
     let settings = Settings::default();
@@ -84,6 +90,79 @@ fn steps(tasks: &[Task]) -> Vec<&str> {
     let mut steps: Vec<_> = tasks.iter().map(|task| task.step.as_str()).collect();
     steps.sort_unstable();
     steps
+}
+
+/// Three jobs that each take the only `slots` of the run, and one that takes none.
+fn limited(work: &Path) -> &'static str {
+    let profile = work.join("profiles/default");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "resources: [slots=1]\n").unwrap();
+    "rule all:\n    input: expand('o{i}', i=range(3)), 'free'\nrule make:\n    output: 'o{i}'\n    resources: slots=1\n    shell: 'unused'\nrule free:\n    output: 'free'\n    shell: 'unused'\n"
+}
+
+/// The jobs of a compiled run share the global resources of its profile, as in a native run.
+#[test]
+fn shares_global_resources() {
+    let (folder, work) = working();
+    let mut driver = driver(folder.path(), &work, limited(&work));
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(steps(&tasks), ["free", "make"]);
+    end(driver.as_mut(), &mut tasks, "free", "made");
+    assert_eq!(steps(&tasks), ["make"], "the slot is still taken");
+    for _ in 0..2 {
+        end(driver.as_mut(), &mut tasks, "make", "made");
+        assert_eq!(steps(&tasks), ["make"]);
+    }
+    end(driver.as_mut(), &mut tasks, "make", "made");
+    end(driver.as_mut(), &mut tasks, "all", "");
+    driver.finish().unwrap();
+}
+
+/// Snakemake's scheduler holds a group job back as well; the jobs of one layer add up.
+#[test]
+fn shares_group_resources() {
+    let (folder, work) = working();
+    limited(&work);
+    let snakefile = "rule all:\n    input: expand('b{i}', i=range(2))\nrule a:\n    output: 'a{i}'\n    group: lambda wildcards: 'g' + wildcards.i\n    resources: slots=1\n    shell: 'unused'\nrule b:\n    input: 'a{i}'\n    output: 'b{i}'\n    group: lambda wildcards: 'g' + wildcards.i\n    shell: 'unused'\n";
+    let mut driver = driver(folder.path(), &work, snakefile);
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 1, "one group at a time: {:?}", steps(&tasks));
+    let step = tasks[0].step.clone();
+    end(driver.as_mut(), &mut tasks, &step, "made");
+    assert_eq!(tasks.len(), 1, "the other group: {:?}", steps(&tasks));
+    assert_ne!(tasks[0].step, "all");
+}
+
+/// After a failed job a waiting one starts only in a run that keeps going, and else its old
+/// output stays and it counts as no failure.
+#[test]
+fn holds_failed_runs() {
+    for keep_going in [false, true] {
+        let (folder, work) = working();
+        let snakefile = limited(&work);
+        let mut driver = going_driver(folder.path(), &work, snakefile, keep_going);
+        let mut tasks = driver.start().unwrap();
+        end(driver.as_mut(), &mut tasks, "free", "made");
+        for (index, step) in ["o0", "o1", "o2"].iter().enumerate() {
+            aged(&work, step, "old", index as u64 + 1);
+        }
+        let outcome = Outcome {
+            id: tasks[0].id,
+            attempt: 1,
+            exit_code: 1,
+            ..Outcome::default()
+        };
+        let next = driver.complete(outcome).unwrap();
+        assert_eq!(next.len(), usize::from(keep_going), "{:?}", steps(&next));
+        if !keep_going {
+            let error = driver.finish().unwrap_err().message;
+            assert!(!error.contains("more ops failed"), "{error}");
+            let kept = ["o0", "o1", "o2"]
+                .iter()
+                .filter(|file| work.join(file).exists());
+            assert_eq!(kept.count(), 2, "the outputs of the waiting jobs");
+        }
+    }
 }
 
 /// A checkpoint that runs while another one ends is not up to date: the jobs after it read

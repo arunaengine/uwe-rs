@@ -109,6 +109,8 @@ pub struct Session {
     /// The jobs that wait for global resources, which running jobs free when they end.
     held: Vec<usize>,
     gate: crate::scheduling::Gate,
+    /// What the job held back last takes of the limited resources, for jobs that run one by one.
+    refused: Option<crate::scheduling::Usage>,
     publications: Vec<SignaturePublication>,
     protections: Vec<Delivery>,
     /// The files that stay even when they are temporary, as Snakemake's `derived_targetfiles`:
@@ -308,6 +310,7 @@ impl Session {
             usages: HashMap::new(),
             held: Vec::new(),
             gate: crate::scheduling::Gate::default(),
+            refused: None,
             publications: Vec::new(),
             protections: Vec::new(),
             kept: Vec::new(),
@@ -1953,19 +1956,18 @@ impl Session {
             })
     }
 
-    /// Whether a task of several jobs fits beside the running ones; a job of it waits for the
-    /// global resources otherwise, as Snakemake's scheduler holds a group job back. A retry
-    /// keeps what its task took.
+    /// Whether a task of several jobs, or of a job that runs by its key, fits beside the running
+    /// ones; a job of it waits for the global resources otherwise, as Snakemake's scheduler
+    /// holds a group job back. A retry keeps what its task took.
     fn admit(&mut self, anchor: usize, retry: bool, usage: &crate::scheduling::Usage) -> bool {
-        // Jobs that run one by one, by their keys, leave scheduling to the caller.
-        if !self.keys.is_empty() {
-            return true;
-        }
         let limits = crate::scheduling::limits(&self.state.borrow().global_resources);
-        if !retry && !self.gate.fits(&self.tallied(usage.clone()), &limits) {
+        let mut usage = self.tallied(usage.clone());
+        if !retry && !self.gate.fits(&usage, &limits) {
             if !self.held.contains(&anchor) {
                 self.held.push(anchor);
             }
+            usage.retain(|(name, _)| limits.contains_key(name));
+            self.refused = Some(usage);
             return false;
         }
         self.held.retain(|held| *held != anchor);

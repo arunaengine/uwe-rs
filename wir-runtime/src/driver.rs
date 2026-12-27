@@ -1791,14 +1791,18 @@ impl Driver for WirDriver {
             let failures = &mut self.progress.failures;
             failures.push(format!("op {path}: its runs never ended"));
         }
+        // A run that failed starts no task that its language held back, which is no failure.
+        let failed = !self.progress.failures.is_empty();
         for at in self.dialects.open_calls() {
             if matches!(self.progress.states[at], State::Ended(..)) {
                 continue;
             }
             let path = self.progress.node(at).path.clone();
             self.progress.end(at, Status::Cancelled, Map::new(), None);
-            let failures = &mut self.progress.failures;
-            failures.push(format!("op {path}: its task never ended"));
+            if !failed {
+                let failures = &mut self.progress.failures;
+                failures.push(format!("op {path}: its task never ended"));
+            }
         }
         let failure = self.progress.failures.first().cloned();
         if let Err(error) = self.dialects.end(failure.as_deref()) {

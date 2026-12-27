@@ -59,3 +59,4 @@ pub use locks::release_locks;
 pub const ENVIRONMENT_NAMES: &str = "UWE_ENVIRONMENT_NAMES";
 pub use pattern::{Matcher, Wildcards, apply as apply_wildcards, regex_text, wildcard_names};
 pub use python::{ContainerStarter, DEFAULT_IMAGE, PythonContainers};
+pub use scheduling::Usage;

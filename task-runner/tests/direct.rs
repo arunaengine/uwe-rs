@@ -19,11 +19,13 @@ use workflow_graph::{Input, Task, TaskId};
 
 /// Objects of `aruna://` addresses in memory, with or without their digests, and a count of
 /// the downloads and of the lookups. An address that ends with `/` marks an empty folder.
+/// The next lookups fail for a moment, as many as `outages` says.
 struct Aruna {
     objects: BTreeMap<String, Vec<u8>>,
     digests: bool,
     downloads: Mutex<usize>,
     lookups: Mutex<usize>,
+    outages: Mutex<usize>,
 }
 
 impl Aruna {
@@ -36,6 +38,7 @@ impl Aruna {
             digests,
             downloads: Mutex::new(0),
             lookups: Mutex::new(0),
+            outages: Mutex::new(0),
         })
     }
 
@@ -63,6 +66,17 @@ impl StorageProvider for Aruna {
     ) -> BoxFuture<'a, Result<Option<Details>, StorageError>> {
         Box::pin(async move {
             *self.lookups.lock().unwrap() += 1;
+            let outages = *self.outages.lock().unwrap();
+            if outages > 0 {
+                *self.outages.lock().unwrap() -= 1;
+                return Err(StorageError::Failed {
+                    action: "find",
+                    address: address.to_owned(),
+                    provider: "aruna".into(),
+                    message: "no answer".into(),
+                    retryable: true,
+                });
+            }
             let metadata = |directory, size| Metadata {
                 directory,
                 modified: None,
@@ -465,6 +479,57 @@ async fn finds_undeclared_folders() {
     let prepared = changed.request(&folder, folder.image.clone()).await;
     let key = prepared.unwrap().request.spec.cache_key().unwrap();
     assert_ne!(key, keys[0]);
+}
+
+/// A lookup that fails for a moment is no answer: when the read finds no file either, the next
+/// attempt asks again.
+#[tokio::test]
+async fn repeats_failed_lookups() {
+    let root = tempfile::tempdir().unwrap();
+    let objects = [("aruna://project/index/genome.fa", "ACGT\n")];
+    let aruna = Aruna::new(&objects, false);
+    let storage = Storage::default().with_provider(aruna.clone());
+    let runner = runner(root.path(), "outage", false, &storage);
+    *aruna.outages.lock().unwrap() = 2;
+    let folder = unstated("aruna://project/index");
+    for _ in 0..2 {
+        let failed = runner.request(&folder, folder.image.clone()).await;
+        let error = failed.expect_err("the storage gave no answer");
+        assert!(error.retryable(), "{error}");
+    }
+    let prepared = runner.request(&folder, folder.image.clone()).await;
+    let inputs = prepared.unwrap().request.spec.inputs;
+    assert_eq!(inputs[0].kind, FileKind::Directory);
+}
+
+/// Tasks that start together share the failed lookup of a folder, and each may try again.
+#[tokio::test]
+async fn shares_failed_lookups() {
+    let root = tempfile::tempdir().unwrap();
+    let objects = [("aruna://project/index/genome.fa", "ACGT\n")];
+    let aruna = Aruna::new(&objects, false);
+    let storage = Storage::default().with_provider(aruna.clone());
+    let shared = runner(root.path(), "shared", false, &storage);
+    let folder = unstated("aruna://project/index");
+    let ask = || shared.request(&folder, folder.image.clone());
+    *aruna.outages.lock().unwrap() = 1;
+    let (first, second, third) = tokio::join!(ask(), ask(), ask());
+    for failed in [first, second, third].into_iter().filter_map(Result::err) {
+        assert!(failed.retryable(), "{failed}");
+    }
+    assert!(ask().await.is_ok());
+    // A read that works after a failed lookup is the only one, and nothing is asked again.
+    *aruna.outages.lock().unwrap() = 1;
+    let before = (*aruna.lookups.lock().unwrap(), aruna.downloads());
+    let file = unstated("aruna://project/index/genome.fa");
+    let storage = Storage::default().with_provider(aruna.clone());
+    let reading = runner(root.path(), "reading", false, &storage);
+    for _ in 0..2 {
+        let prepared = reading.request(&file, file.image.clone()).await.unwrap();
+        assert_eq!(prepared.request.spec.inputs[0].kind, FileKind::File);
+    }
+    let after = (*aruna.lookups.lock().unwrap(), aruna.downloads());
+    assert_eq!(after, (before.0 + 1, before.1 + 1));
 }
 
 /// An input that its workflow declares as a file, like a `File` of CWL, never becomes the folder

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::error::local;
+use crate::error::{Problem, local};
 use crate::journal::{self, Fetched};
 use crate::{Metadata, Storage, StorageError, address};
 
@@ -203,7 +203,7 @@ impl Storage {
             return Ok(copy);
         }
         self.hold(downloads).await?;
-        self.observe(target).await;
+        let unanswered = self.observe(target).await;
         let (name, expected) = self.download_identity(target)?;
         let bundle = downloads.join(name);
         let copy = bundle.join("content");
@@ -215,7 +215,19 @@ impl Storage {
             tokio::fs::create_dir_all(downloads)
                 .await
                 .map_err(local(downloads))?;
-            let (temporary, downloaded) = self.download_private(target, &bundle).await?;
+            let read = self.download_private(target, &bundle).await;
+            // Without an answer to the lookup, "no such file" is none: the next try asks again,
+            // also that of another read that shared the lookup.
+            if let (Err(_), Some(error)) = (&read, unanswered) {
+                (self.inner.observed.lock())
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(target);
+                return Err(error);
+            }
+            if read.is_err() && downloads.join(self.download_name(target)?) != bundle {
+                return Err(self.read_failed(target, Problem::passing("it gave no answer")));
+            }
+            let (temporary, downloaded) = read?;
             if let Some(expected) = expected.as_ref()
                 && expected.version.is_some()
                 && (expected.version != downloaded.version

@@ -938,9 +938,10 @@ impl Session {
                 .iter()
                 .any(|job| planner.jobs[*job].needs_groupid)
         {
-            // A finished job gets the id of the group that it ran in, so its inputs stay the same.
+            // The id is that of the whole group, also when only a part of it runs, so the inputs
+            // of a job stay the same from run to run.
             let all: HashMap<usize, bool> = self.order.iter().map(|job| (*job, true)).collect();
-            let finished = crate::groups::components(
+            let whole = crate::groups::components(
                 &mut self.interpreter,
                 planner,
                 &self.order,
@@ -957,7 +958,7 @@ impl Session {
                 let job_key = crate::plan::key(entry.rule, &entry.wildcards);
                 if !planner.groupids.contains_key(&job_key) {
                     // As in Snakemake, a job without a group gets the id of local jobs.
-                    let id = match self.components.get(job).or(finished.get(job)) {
+                    let id = match whole.get(job) {
                         Some(members) => crate::groups::group_jobid(planner, members),
                         None => crate::plan::GROUP_ID.to_owned(),
                     };
@@ -2259,11 +2260,12 @@ impl Session {
         if !sent.is_empty() {
             for record in &sent {
                 let output = &record.output;
-                // The mark of the running job would stop the next run; this one repeats the job.
-                let _ = crate::metadata::clear_incomplete(&self.workdir, output);
                 crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
                     DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
                 })?;
+                // The mark of the running job would stop the next run, this one repeats the job.
+                let running = crate::metadata::snakemake_incomplete(&self.workdir, output);
+                let _ = std::fs::remove_file(running);
             }
             self.publications.push(SignaturePublication {
                 deliveries,

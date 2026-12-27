@@ -13,6 +13,18 @@ use serde_json::{Map, Value as Json, json};
 /// A value as JSON. A path becomes a File, and group keys, map entries and sets their reserved
 /// forms. A value that cannot leave the script, like a closure or a duration, is an error.
 pub fn to_json(value: &Value) -> Result<Json, String> {
+    convert(value, false)
+}
+
+/// An output value of a task as JSON, in which memory and time values have reserved forms too.
+pub(crate) fn output_json(value: &Value) -> Result<Json, String> {
+    convert(value, true)
+}
+
+fn convert(value: &Value, units: bool) -> Result<Json, String> {
+    if let Some(unit) = unit_form(value).filter(|_| units) {
+        return Ok(unit);
+    }
     Ok(match value {
         Value::Null => Json::Null,
         Value::Boolean(value) => Json::Bool(*value),
@@ -23,13 +35,14 @@ pub fn to_json(value: &Value) -> Result<Json, String> {
             None => return Err(format!("the number {value} is not finite")),
         },
         Value::String(text) | Value::GString(text) => json!(text.as_ref()),
-        Value::List(list) => Json::Array(items(list.borrow().items.iter())?),
+        Value::List(list) => Json::Array(items(list.borrow().items.iter(), units)?),
         Value::Set(set) => {
             let set = set.borrow();
-            json!({"class": "Set", "items": items(set.items.iter().map(|key| &key.0))?})
+            json!({"class": "Set", "items": items(set.items.iter().map(|key| &key.0), units)?})
         }
         Value::MapEntry(entry) => {
-            json!({"class": "MapEntry", "key": to_json(&entry.0)?, "value": to_json(&entry.1)?})
+            let (key, value) = (convert(&entry.0, units)?, convert(&entry.1, units)?);
+            json!({"class": "MapEntry", "key": key, "value": value})
         }
         Value::Map(map) => {
             let mut object = Map::new();
@@ -37,7 +50,7 @@ pub fn to_json(value: &Value) -> Result<Json, String> {
                 let (Value::String(name) | Value::GString(name)) = &key.0 else {
                     return Err(format!("the map key {} is no text", key.0));
                 };
-                object.insert(name.to_string(), to_json(item)?);
+                object.insert(name.to_string(), convert(item, units)?);
             }
             Json::Object(object)
         }
@@ -46,12 +59,35 @@ pub fn to_json(value: &Value) -> Result<Json, String> {
         }
         Value::Object(object) => match &object.borrow().state {
             State::GroupKey(target, size) => {
-                json!({"class": "GroupKey", "target": to_json(target)?, "size": size})
+                json!({"class": "GroupKey", "target": convert(target, units)?, "size": size})
             }
             _ => return Err(format!("a {} cannot leave the script", value.class_name())),
         },
         other => return Err(format!("a {} cannot leave the script", other.class_name())),
     })
+}
+
+/// The reserved form of a memory or time value, with its exact bytes or milliseconds.
+pub fn unit_form(value: &Value) -> Option<Json> {
+    match value {
+        Value::MemoryUnit(bytes) => Some(json!({"class": "MemoryUnit", "bytes": bytes})),
+        Value::Duration(millis) => Some(json!({"class": "Duration", "millis": millis})),
+        _ => None,
+    }
+}
+
+/// The memory or time value of a reserved form, `None` for any other object, such as a record
+/// with more fields.
+pub fn unit_value(object: &Map<String, Json>) -> Option<Value> {
+    if object.len() != 2 {
+        return None;
+    }
+    let count = |name: &str| object.get(name)?.as_i64();
+    match object.get("class")?.as_str()? {
+        "MemoryUnit" => count("bytes").map(Value::MemoryUnit),
+        "Duration" => count("millis").map(Value::Duration),
+        _ => None,
+    }
 }
 
 /// The location of a path in wir values: a local path, or the address with its scheme, like
@@ -109,12 +145,12 @@ fn reserved(object: &Map<String, Json>) -> Option<Value> {
                 state: State::GroupKey(from_json(field("target")?), size),
             })))
         }
-        _ => return None,
+        _ => return unit_value(object),
     })
 }
 
-fn items<'a>(values: impl Iterator<Item = &'a Value>) -> Result<Vec<Json>, String> {
-    values.map(to_json).collect()
+fn items<'a>(values: impl Iterator<Item = &'a Value>, units: bool) -> Result<Vec<Json>, String> {
+    values.map(|value| convert(value, units)).collect()
 }
 
 #[cfg(test)]
@@ -157,6 +193,21 @@ mod tests {
             "0.5",
             "a decimal as Groovy writes it"
         );
+    }
+
+    #[test]
+    fn keeps_exact_units() {
+        let form = json!({"m": [{"class": "MemoryUnit", "bytes": 1610612737_i64}], "t": {
+            "class": "Set", "items": [{"class": "Duration", "millis": 5400001}]}});
+        let value = from_json(&form);
+        assert_eq!(output_json(&value).unwrap(), form);
+        assert!(to_json(&value).is_err(), "a compile still keeps them out");
+        for other in [
+            json!({"class": "Duration", "text": "1h"}),
+            json!({"class": "Duration", "millis": 5, "note": "a record of the user"}),
+        ] {
+            assert_eq!(output_json(&from_json(&other)).unwrap(), other);
+        }
     }
 
     #[test]

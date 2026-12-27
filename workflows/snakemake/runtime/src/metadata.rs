@@ -32,6 +32,32 @@ pub(crate) fn snakemake_incomplete(workdir: &Path, output: &str) -> PathBuf {
     workdir.join(record_path(output).replacen(FOLDER, ".snakemake/incomplete", 1))
 }
 
+/// Whether an output has an incomplete marker from an interrupted run. The one of Snakemake
+/// counts only while the output is there.
+pub(crate) fn is_incomplete(interpreter: &Interpreter, output: &str) -> bool {
+    let (host, record) = (&interpreter.host, record_path(output));
+    let there = |path: &str| host.stat(&host.resolve(path)).is_some();
+    let marked = |folder: &str| there(&record.replacen(FOLDER, folder, 1));
+    marked(".snakemake/uwe-incomplete")
+        || marked(".snakemake/incomplete") && there(output.trim_end_matches('/'))
+}
+
+/// Whether a temporary output in outside storage was remade without being uploaded.
+pub(crate) fn is_undelivered(interpreter: &Interpreter, output: &str) -> bool {
+    let path = interpreter.host.resolve(&record_path(output).replacen(
+        FOLDER,
+        ".snakemake/uwe-signatures",
+        1,
+    ));
+    let Ok(bytes) = interpreter.host.read(&path) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|record| record.get("undelivered")?.as_bool())
+        .unwrap_or(false)
+}
+
 pub(crate) fn mark_incomplete(workdir: &Path, output: &str) -> std::io::Result<()> {
     write_mark(workdir, &incomplete_path(workdir, output), b"")
 }

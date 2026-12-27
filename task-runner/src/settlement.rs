@@ -28,6 +28,8 @@ pub(crate) struct Pending {
     pub task: Arc<Task>,
     pub cancel: CancellationToken,
     pub candidate: Mutex<Option<Candidate>>,
+    /// Where the driver finds the files of the attempt.
+    pub locations: Mutex<Vec<String>>,
     pub terminal: AtomicBool,
 }
 

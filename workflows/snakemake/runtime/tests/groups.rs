@@ -417,3 +417,201 @@ fn refuses_repeated_benchmarks() {
     assert!(error.unsupported, "{error}");
     assert!(error.message.contains("repeat()"), "{error}");
 }
+
+/// As in Snakemake 9.27's test_groupid_expand_cluster, remote groups get the UUID5 of their
+/// last job, while local runs still pass `local`.
+#[test]
+fn assigns_remote_groupids() {
+    let snakefile = r#"
+rule all:
+    input: expand("bar{i}.txt", i=range(3))
+rule grouplocal:
+    output: "foo.{groupid}.txt"
+    group: "foo"
+    shell: "echo {wildcards.groupid} > {output}"
+def get_input(wildcards, groupid):
+    return f"foo.{groupid}.txt"
+rule consumer:
+    input: get_input
+    output: "bar{i}.txt"
+    group: "foo"
+    shell: "cp {input} {output}"
+"#;
+    let expected = [
+        "foo.5792af91-9d58-5430-a941-2d29860112e7.txt",
+        "foo.e1a9b7a0-f48e-568a-bc42-d6c2078055be.txt",
+        "foo.412c59b9-e2fc-51ea-9a84-d055fb244f80.txt",
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut executor = Simulator::new(folder.path().join("made"));
+    let run = execute("group", driver.as_mut(), &mut executor);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.graph.nodes.len(), 4, "3 remote groups plus all");
+    for (node, file) in run.graph.nodes[..3].iter().zip(expected) {
+        assert!(
+            node.task.outputs.iter().any(|output| output == file),
+            "expected {file} in {:?}",
+            node.task.outputs
+        );
+    }
+
+    // With group-components: foo=2, the first two consumers share the second one's UUID5.
+    let profile = folder.path().join("profiles/default");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "group-components: [foo=2]\n").unwrap();
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut executor = Simulator::new(folder.path().join("made-joined"));
+    let run = execute("group", driver.as_mut(), &mut executor);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    let outputs: Vec<&str> = run
+        .graph
+        .nodes
+        .iter()
+        .flat_map(|node| node.task.outputs.iter().map(String::as_str))
+        .collect();
+    assert!(!outputs.contains(&expected[0]), "{outputs:?}");
+    assert!(outputs.contains(&expected[1]), "{outputs:?}");
+    assert!(outputs.contains(&expected[2]), "{outputs:?}");
+
+    // Local runs pass `local` and form no group jobs.
+    let options = snakemake_runtime::RunSettings {
+        local: true,
+        ..Default::default()
+    };
+    let mut driver =
+        snakemake_runtime::driver_with_options(&launch, Default::default(), options).unwrap();
+    let mut executor = Simulator::new(folder.path().join("made-local"));
+    let run = execute("group", driver.as_mut(), &mut executor);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(
+        run.graph
+            .nodes
+            .iter()
+            .any(|node| node.task.outputs.iter().any(|o| o == "foo.local.txt")),
+        "local run passes groupid=local"
+    );
+}
+
+/// A job without a group gets `local` in a remote run too, so it never runs without the input
+/// files that its function names, and a finished one runs again when they changed.
+#[test]
+fn passes_local_ungrouped() {
+    let snakefile = r#"
+rule consumer:
+    input: lambda wildcards, groupid: f"foo.{groupid}.txt"
+    output: "bar.txt"
+    shell: "cp {input} {output}"
+rule producer:
+    output: "foo.{groupid}.txt"
+    shell: "echo {wildcards.groupid} > {output}"
+"#;
+    for finished in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        if finished {
+            let output = std::fs::File::create(folder.path().join("bar.txt")).unwrap();
+            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(50);
+            output.set_modified(old).unwrap();
+            std::fs::write(folder.path().join("foo.local.txt"), "newer").unwrap();
+        }
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let tasks = driver.start().unwrap();
+        assert_eq!(tasks.len(), 1, "output there: {finished}");
+        match finished {
+            false => assert_eq!(tasks[0].outputs, ["foo.local.txt"]),
+            true => assert!(
+                (tasks[0].inputs.iter()).any(|input| input.path == "foo.local.txt"),
+                "{:?}",
+                tasks[0].inputs
+            ),
+        }
+    }
+}
+
+/// A finished remote run is still finished when it is asked again, also after a part of it ran
+/// once more: its jobs keep the id of their whole group, so their input files are the same.
+#[test]
+fn keeps_finished_groupids() {
+    use workflow_graph::{Files, LocalFiles, Outcome, OutputFile};
+
+    let snakefile = r#"
+rule all:
+    input: expand("bar{i}.txt", i=range(3))
+rule grouplocal:
+    output: "foo.{groupid}.txt"
+    group: "foo"
+    shell: "echo {wildcards.groupid} > {output}"
+rule consumer:
+    input: lambda wildcards, groupid: f"foo.{groupid}.txt"
+    output: "bar{i}.txt"
+    group: "foo"
+    shell: "cp {input} {output}"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    // The first two consumers share one id.
+    let profile = folder.path().join("profiles/default");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "group-components: [foo=2]\n").unwrap();
+    for (removed, count) in [(None, 1), (Some("bar0.txt"), 1), (None, 0)] {
+        if let Some(removed) = removed {
+            std::fs::remove_file(folder.path().join(removed)).unwrap();
+        }
+        assert_eq!(
+            run_groups(folder.path(), &launch),
+            count,
+            "without {removed:?}"
+        );
+    }
+
+    /// Runs the workflow and answers how many tasks made files.
+    fn run_groups(folder: &std::path::Path, launch: &Launch) -> usize {
+        let mut driver = snakemake_runtime::driver(launch).unwrap();
+        let mut tasks = driver.start().unwrap();
+        let mut count = 0;
+        while let Some(task) = tasks.pop() {
+            count += usize::from(!task.outputs.is_empty());
+            let files = (task.outputs.iter().enumerate())
+                .map(|(index, output)| {
+                    let made = folder.join(format!("made-{}-{index}", task.id));
+                    std::fs::write(&made, output).unwrap();
+                    OutputFile {
+                        path: output.clone(),
+                        location: made.to_string_lossy().into_owned(),
+                        ..OutputFile::default()
+                    }
+                })
+                .collect();
+            let outcome = Outcome {
+                id: task.id,
+                files,
+                ..Outcome::default()
+            };
+            tasks.extend(driver.complete(outcome).unwrap());
+            for delivery in driver.deliveries() {
+                LocalFiles.deliver(&delivery).unwrap();
+                driver.delivered(&delivery).unwrap();
+            }
+        }
+        driver.finish().unwrap();
+        count
+    }
+}

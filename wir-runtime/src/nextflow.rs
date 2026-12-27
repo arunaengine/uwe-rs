@@ -497,15 +497,14 @@ pub(crate) fn params_file(folder: &Path, params: &Json) -> Result<PathBuf, Drive
     Ok(path)
 }
 
-/// The op inputs as Nextflow params: a File or a Directory becomes its path, and a null
-/// input stays out, so that the default of the pipeline holds.
+/// The op inputs as Nextflow params: a File or a Directory becomes its path, a memory or time
+/// value its text, and a null input stays out, so that the default of the pipeline holds.
 pub(crate) fn params(bound: &Map<String, Json>) -> Json {
     let given = bound.iter().filter(|(_, value)| !value.is_null());
-    Json::Object(
-        given
-            .map(|(name, value)| (name.clone(), param(value)))
-            .collect(),
-    )
+    let given = given.map(|(name, value)| (name.clone(), param(value)));
+    let mut params = Json::Object(given.collect());
+    crate::groovy::print_units(&mut params);
+    params
 }
 
 fn param(value: &Json) -> Json {

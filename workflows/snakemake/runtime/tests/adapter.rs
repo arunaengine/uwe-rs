@@ -114,6 +114,7 @@ impl Single {
                         tasks.extend(more);
                     }
                     Prepared::Skipped(made) => self.files[index] = Some(made),
+                    Prepared::Waiting(_) => return Err(DriverError::new("no run here has limits")),
                     Prepared::Failed(message) => return Err(DriverError::new(message)),
                 }
             }

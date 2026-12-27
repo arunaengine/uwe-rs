@@ -133,6 +133,11 @@ pub trait Host {
         }
     }
 
+    /// What the host knows of a remote file without downloading it, for task cache keys.
+    fn remote_state(&mut self, _path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        Ok(None)
+    }
+
     /// The entries of a directory: each name and whether it is a directory. The default lists
     /// local directories.
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {
@@ -302,6 +307,15 @@ pub struct FileMetadata {
     pub modified: i64,
     /// The Unix permission bits, or all of them when not known.
     pub mode: u32,
+}
+
+/// What a host knows of a remote file for cache keys: its version, else size and time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteState {
+    pub version: Option<String>,
+    pub size: u64,
+    /// When the file last changed, in milliseconds since 1970, when known.
+    pub modified: Option<i64>,
 }
 
 impl FileMetadata {

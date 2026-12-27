@@ -15,6 +15,7 @@ use workflow_graph::{
     OutputFile, ReproducibilityCheck, Running, Task, TaskId, Verdict,
 };
 
+use crate::files::Unreached;
 use crate::settlement::{Candidate, Completing, Pending};
 use crate::{NetworkRule, Runner, RunnerError, SiteRule, StorageFiles, TaskResult};
 
@@ -24,6 +25,7 @@ pub struct RunnerExecutor<B> {
     /// The image of tasks that name none, from `-default-image`.
     default_image: Option<String>,
     pending: HashMap<(TaskId, u32), Arc<Pending>>,
+    unreached: Arc<Unreached>,
     /// Prints a line when a task ends.
     pub verbose: bool,
     /// How soon the tasks of each step should start when tasks wait for the machine: the time
@@ -56,6 +58,7 @@ impl<B: Backend> RunnerExecutor<B> {
             runner,
             default_image,
             pending: HashMap::new(),
+            unreached: Arc::default(),
             verbose: false,
             priorities: Arc::default(),
             reuse: true,
@@ -143,6 +146,7 @@ impl<B: Backend> Executor for RunnerExecutor<B> {
             task: task.clone(),
             cancel: attempt.cancel.child_token(),
             candidate: Mutex::new(None),
+            locations: Mutex::default(),
             terminal: Default::default(),
         });
         self.pending
@@ -187,6 +191,16 @@ impl<B: Backend> Executor for RunnerExecutor<B> {
             let result = result.map(|(outcome, candidate)| {
                 if !pending.cancel.is_cancelled() {
                     completing.retained = candidate.is_some();
+                    *(pending.locations.lock()).unwrap_or_else(|error| error.into_inner()) =
+                        (outcome.files.iter().map(|file| &file.location))
+                            .chain(
+                                [&outcome.stdout_log, &outcome.stderr_log]
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|stream| &stream.location),
+                            )
+                            .cloned()
+                            .collect();
                     *pending
                         .candidate
                         .lock()
@@ -218,10 +232,20 @@ impl<B: Backend> Executor for RunnerExecutor<B> {
         self.pending.retain(|_, pending| !pending.terminal());
         let settling = self.pending.get(&(task, attempt)).and_then(Pending::take);
         let runner = self.runner.clone();
+        // A failed download says nothing about a saved result, which stays for a later run.
+        let unreached = settling.as_ref().is_some_and(|settling| {
+            let locations = settling.pending.locations.lock();
+            (self.unreached).take(&locations.unwrap_or_else(|error| error.into_inner()))
+        });
         Box::pin(async move {
             let Some(mut settling) = settling else {
                 return Ok(());
             };
+            if unreached && !accepted {
+                settling.candidate = None;
+                settling.pending.finish();
+                return Ok(());
+            }
             let candidate = settling.candidate.as_ref().expect("retained candidate");
             let result = runner
                 .settle(candidate, accepted, &settling.pending.cancel)
@@ -239,7 +263,8 @@ impl<B: Backend> Executor for RunnerExecutor<B> {
     /// addresses of the storage providers.
     fn files(&self) -> Option<Arc<dyn Files>> {
         let settings = &self.runner.settings;
-        let files = StorageFiles::new(&settings.storage, settings.downloads.clone());
+        let mut files = StorageFiles::new(&settings.storage, settings.downloads.clone());
+        files.unreached = self.unreached.clone();
         Some(Arc::new(files))
     }
 

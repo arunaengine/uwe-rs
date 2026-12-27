@@ -13,6 +13,7 @@ use nextflow_evaluator::lower::lower_module;
 use nextflow_evaluator::lowered::Module;
 use nextflow_evaluator::number::Number;
 use nextflow_evaluator::value::{Object, PathValue, State, Value};
+use nextflow_runtime::bridge::{unit_form, unit_value};
 use serde_json::{Map, Value as Json, json};
 
 use crate::engine::Context;
@@ -247,6 +248,19 @@ pub fn text(value: &Json, base: &Path) -> String {
     to_value(value, base).to_string()
 }
 
+/// A value whose memory and time values are texts, as Nextflow prints them, for readers
+/// outside of Nextflow code.
+pub fn print_units(value: &mut Json) {
+    match value {
+        Json::Array(items) => items.iter_mut().for_each(print_units),
+        Json::Object(object) => match unit_value(object) {
+            Some(unit) => *value = json!(unit.to_string()),
+            None => object.values_mut().for_each(print_units),
+        },
+        _ => {}
+    }
+}
+
 /// The sum of two values by Groovy's `+`, as Nextflow's `sum` adds them.
 pub fn add(left: &Json, right: &Json, base: &Path) -> Result<Json, String> {
     let plus = compile("{ a, b -> a + b }", &[], Scope::Text(None), Vec::new())?;
@@ -270,6 +284,7 @@ pub fn to_value(json: &Json, base: &Path) -> Value {
         Json::String(text) => Value::string(text.as_str()),
         Json::Array(items) => Value::list(items.iter().map(|item| to_value(item, base)).collect()),
         Json::Object(object) => match object.get("class").and_then(Json::as_str) {
+            Some("MemoryUnit" | "Duration") if let Some(unit) = unit_value(object) => unit,
             // A variable of a script, which only a Nextflow scope shares between callbacks.
             Some("Script") => to_value(object.get("value").unwrap_or(&Json::Null), base),
             Some("File" | "Directory") => {
@@ -328,7 +343,8 @@ pub fn to_json(value: &Value) -> Result<Json, String> {
             None => return Err(format!("the number {value} has no wir value")),
         },
         Value::String(text) | Value::GString(text) => json!(text.as_ref()),
-        Value::Character(_) | Value::MemoryUnit(_) | Value::Duration(_) => json!(value.to_string()),
+        Value::Character(_) => json!(value.to_string()),
+        Value::MemoryUnit(_) | Value::Duration(_) => unit_form(value).unwrap_or_default(),
         Value::List(list) => Json::Array(
             list.borrow()
                 .items
@@ -429,6 +445,8 @@ mod tests {
             json!({"class": "GroupKey", "target": "s1", "size": 2}),
             json!({"class": "MapEntry", "key": "a", "value": [1]}),
             json!({"class": "Set", "items": [1, 2]}),
+            json!({"class": "MemoryUnit", "bytes": 1610612737_i64}),
+            json!({"class": "Duration", "millis": 5400001}),
             json!({"class": "File", "location": "/data/a.txt", "basename": "a.txt"}),
             json!({"n": 1.5, "list": [true, null, "x"]}),
         ];

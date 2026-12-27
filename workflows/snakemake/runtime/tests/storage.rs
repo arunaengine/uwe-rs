@@ -637,3 +637,121 @@ fn accepts_pacing_settings() {
         }
     }
 }
+
+/// A temporary output in outside storage that was asked for earlier is remade when asked for
+/// again after a later run remade it with new parameters without uploading it.
+#[test]
+fn remakes_remote_temporary() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let raw = folder.path().join("raw.txt");
+    std::fs::write(&raw, "raw").unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(50);
+    std::fs::File::options()
+        .write(true)
+        .open(&raw)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let remote = format!("{}/tmp", server.address);
+    let first = format!(
+        "storage:\n    provider='http'\nrule finish:\n    input: storage.http('{remote}')\n    output: 'final.txt'\n    shell: 'unused'\nrule prep:\n    input: 'raw.txt'\n    output: temp(storage.http('{remote}'))\n    params: version=1\n    shell: 'unused'\n"
+    );
+    let run = |targets: &[&str], workflow: &str, text: &[u8]| {
+        let mut launch = launch(folder.path(), workflow);
+        launch.targets = targets.iter().map(|name| (*name).into()).collect();
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let mut steps = Vec::new();
+        let mut tasks = driver.start().unwrap();
+        while let Some(task) = tasks.pop() {
+            let made = folder.path().join(format!("made-{}", task.step));
+            std::fs::write(&made, text).unwrap();
+            let outcome = Outcome {
+                id: task.id,
+                files: vec![OutputFile {
+                    path: task.outputs[0].clone(),
+                    location: made.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                }],
+                ..Outcome::default()
+            };
+            tasks.extend(driver.complete(outcome).unwrap());
+            for delivery in driver.deliveries() {
+                if delivery.target == remote {
+                    let bytes = std::fs::read(&delivery.location).unwrap();
+                    server.files.lock().unwrap().insert("/tmp".into(), bytes);
+                } else {
+                    workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+                }
+                driver.delivered(&delivery).unwrap();
+            }
+            steps.push(task.step);
+        }
+        driver.finish().unwrap();
+        steps
+    };
+    assert_eq!(run(&["prep"], &first, b"v1"), ["prep"]);
+    assert_eq!(server.files.lock().unwrap().get("/tmp").unwrap(), b"v1");
+    let second = first.replace("version=1", "version=2");
+    assert_eq!(run(&["finish"], &second, b"v2"), ["prep", "finish"]);
+    assert_eq!(server.files.lock().unwrap().get("/tmp").unwrap(), b"v1");
+    assert!(run(&["finish"], &second, b"v2").is_empty());
+    assert_eq!(run(&["prep"], &second, b"v2"), ["prep"]);
+    assert_eq!(server.files.lock().unwrap().get("/tmp").unwrap(), b"v2");
+    assert!(run(&["prep"], &second, b"v2").is_empty());
+}
+
+/// In a shared directory a result whose upload failed is made again, as the storage still holds
+/// the old one.
+#[test]
+fn repeats_failed_uploads() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let remote = format!("{}/out", server.address);
+    let workflow = format!(
+        "storage:\n    provider='http'\nrule make:\n    output: storage.http('{remote}')\n    params: version=2\n    shell: 'unused'\n"
+    );
+    let mut launch = launch(folder.path(), &workflow);
+    launch.forceall = true;
+    let start = |launch: &Launch| {
+        let options = snakemake_runtime::RunSettings {
+            shared_workdir: true,
+            ..Default::default()
+        };
+        snakemake_runtime::driver_with_options(launch, Default::default(), options).unwrap()
+    };
+    let mut driver = start(&launch);
+    let task = driver.start().unwrap().remove(0);
+    let made = folder.path().join("made");
+    std::fs::write(&made, "new output").unwrap();
+    // The job writes in place, and the file stays there when the upload fails.
+    let placed = folder.path().join(&task.outputs[0]);
+    std::fs::create_dir_all(placed.parent().unwrap()).unwrap();
+    std::fs::write(&placed, "new output").unwrap();
+    let outcome = Outcome {
+        id: task.id,
+        files: vec![OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    driver.complete(outcome.clone()).unwrap();
+    let uploads = driver.deliveries();
+    assert!(uploads.iter().any(|upload| upload.target == remote));
+    drop(driver);
+
+    launch.forceall = false;
+    let mut driver = start(&launch);
+    let tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 1, "the failed upload is repeated");
+    let id = tasks[0].id;
+    driver.complete(Outcome { id, ..outcome }).unwrap();
+    for upload in driver.deliveries() {
+        driver.delivered(&upload).unwrap();
+    }
+    driver.finish().unwrap();
+    drop(driver);
+    assert!(start(&launch).start().unwrap().is_empty());
+}

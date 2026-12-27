@@ -848,3 +848,86 @@ fn conda_config_channels() {
         assert_eq!(value["channels"], serde_json::json!(["custom", "bioconda"]));
     }
 }
+
+#[test]
+fn keys_pod_mounts() {
+    let first_task = |script: &str| {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("main.nf"), script).unwrap();
+        let mut driver = nextflow_runtime::driver(&Launch {
+            target: root.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        driver.start().unwrap().remove(0)
+    };
+    let fp = |task: &workflow_graph::Task| run_database::fingerprint(task, &[]);
+
+    let plain = first_task("process P {\n script:\n 'true'\n}\nworkflow { P() }");
+    let scheduled = first_task(
+        "process P {\n pod nodeSelector: 'disktype=ssd'\n script:\n 'true'\n}\nworkflow { P() }",
+    );
+    assert_eq!(plain.input_digest, None);
+    assert_eq!(scheduled.input_digest, None);
+    assert_eq!(
+        fp(&plain),
+        "sha256:3193be1901ad9c66f9cfee79606535c02d75d773c534e890375418e6721188a2"
+    );
+    assert_eq!(fp(&plain), fp(&scheduled));
+
+    let vol_a = first_task(
+        "process P {\n pod volumeClaim: 'refs-a', mountPath: '/refs'\n script:\n 'true'\n}\nworkflow { P() }",
+    );
+    let vol_b = first_task(
+        "process P {\n pod volumeClaim: 'refs-b', mountPath: '/refs'\n script:\n 'true'\n}\nworkflow { P() }",
+    );
+    let vol_swap = first_task(
+        "process P {\n pod mountPath: '/refs', volumeClaim: 'refs-a'\n script:\n 'true'\n}\nworkflow { P() }",
+    );
+    assert_ne!(fp(&vol_a), fp(&plain));
+    assert_ne!(fp(&vol_a), fp(&vol_b));
+    assert_eq!(fp(&vol_a), fp(&vol_swap));
+
+    let sec_a = first_task(
+        "process P {\n pod secret: 'creds-a/token', mountPath: '/etc/creds/token'\n script:\n 'true'\n}\nworkflow { P() }",
+    );
+    let sec_b = first_task(
+        "process P {\n pod secret: 'creds-b/token', mountPath: '/etc/creds/token'\n script:\n 'true'\n}\nworkflow { P() }",
+    );
+    assert_ne!(fp(&sec_a), fp(&plain));
+    assert_ne!(fp(&sec_a), fp(&sec_b));
+
+    let val_plain =
+        first_task("process P {\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(1) }");
+    let val_sched = first_task(
+        "process P {\n pod nodeSelector: 'disktype=ssd'\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(1) }",
+    );
+    let val_vol = first_task(
+        "process P {\n pod volumeClaim: 'refs-a', mountPath: '/refs'\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(1) }",
+    );
+    let val_other = first_task(
+        "process P {\n pod volumeClaim: 'refs-a', mountPath: '/refs'\n input:\n val x\n script:\n 'true'\n}\nworkflow { P(2) }",
+    );
+    assert_eq!(val_plain.input_digest, val_sched.input_digest);
+    assert_eq!(fp(&val_plain), fp(&val_sched));
+    assert_ne!(fp(&val_plain), fp(&val_vol));
+    assert_ne!(fp(&val_vol), fp(&val_other));
+}
+
+#[test]
+fn simulates_bracket_brace() {
+    let root = tempfile::tempdir().unwrap();
+    let script = "process P {\n output:\n path '{a,b}.txt', glob: false\n script:\n 'touch \"{a,b}.txt\"'\n}\nworkflow { P() }";
+    std::fs::write(root.path().join("main.nf"), script).unwrap();
+    let launch = Launch {
+        target: root.path().to_owned(),
+        simulated: true,
+        ..Default::default()
+    };
+    let graph = run(root.path(), launch);
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(
+        workflow_graph::simulator::file_name("[{]a,b}.txt"),
+        "{a,b}.txt"
+    );
+}

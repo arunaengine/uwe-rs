@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, OutputOptions};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, OutputOptions, RemoteState};
 use nextflow_evaluator::lowered::{Module, Process};
 use nextflow_evaluator::value::{PathValue, Value};
 use workflow_graph::Note;
@@ -65,6 +65,10 @@ impl Host for Noting<'_> {
 
     fn metadata(&mut self, path: &PathValue) -> Result<Option<FileMetadata>, Error> {
         self.host.metadata(path)
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        self.host.remote_state(path)
     }
 
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {

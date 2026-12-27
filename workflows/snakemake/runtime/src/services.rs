@@ -60,6 +60,11 @@ pub(crate) fn combine(members: &[Task], services: &[String], id: TaskId) -> Resu
             }
         }
     }
+    let reuse = members
+        .iter()
+        .fold(workflow_graph::Reuse::Allowed, |reuse, task| {
+            crate::groups::stricter_reuse(reuse, task.reuse)
+        });
     let script = script(service, users, services);
     Ok(Task {
         id,
@@ -76,6 +81,7 @@ pub(crate) fn combine(members: &[Task], services: &[String], id: TaskId) -> Resu
         outputs,
         resources: resources(members),
         after,
+        reuse,
         ..Task::default()
     })
 }

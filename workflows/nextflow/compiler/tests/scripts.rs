@@ -47,6 +47,16 @@ fn run(script: &str) -> Result<Vec<String>, String> {
 
 /// Runs `script` as [`run`] does, with `config` as its `nextflow.config` when it is not empty.
 fn run_configured(script: &str, config: &str) -> Result<Vec<String>, String> {
+    ran(script, config, None).map(|(scripts, _)| scripts)
+}
+
+/// Runs `script` as [`run_configured`] does, or its workflow `entry` in a run that keeps its
+/// results: the scripts of its tasks and the results.
+fn ran(
+    script: &str,
+    config: &str,
+    entry: Option<&str>,
+) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
     let directory = tempfile::tempdir().unwrap();
     let folder = directory.path();
     std::fs::write(folder.join("main.nf"), script).unwrap();
@@ -59,7 +69,11 @@ fn run_configured(script: &str, config: &str) -> Result<Vec<String>, String> {
         simulated: true,
         ..Launch::default()
     };
-    let compiled = nextflow_compiler::compile(&launch(folder), settings(folder), folder)
+    let compiling = Launch {
+        targets: entry.map(str::to_owned).into_iter().collect(),
+        ..launch(folder)
+    };
+    let compiled = nextflow_compiler::compile(&compiling, settings(folder), folder)
         .map_err(|error| error.message)?;
     let document = folder.join("compiled.wir.json");
     let text = serde_json::to_string(&compiled.document).unwrap();
@@ -76,6 +90,7 @@ fn run_configured(script: &str, config: &str) -> Result<Vec<String>, String> {
     };
     let running = Launch {
         output_dir: Some(folder.join("output")),
+        simulated: entry.is_none(),
         ..launch(&document)
     };
     let mut driver = wir_runtime::WirDriver::new(&running, wir).map_err(|error| error.message)?;
@@ -84,7 +99,37 @@ fn run_configured(script: &str, config: &str) -> Result<Vec<String>, String> {
     let graph = execution.into_result().map_err(|error| error.to_string())?;
     let scripts = (graph.nodes.iter()).flat_map(|node| &node.task.inputs);
     let scripts = scripts.filter(|input| input.path == ".command.sh");
-    Ok(scripts.filter_map(|input| input.content.clone()).collect())
+    let scripts = scripts.filter_map(|input| input.content.clone()).collect();
+    Ok((scripts, workflow_graph::Driver::results(&driver)))
+}
+
+/// Memory and time values cross the ports of callbacks and processes with their exact bytes
+/// and milliseconds, and a result shows them as Nextflow prints them.
+#[test]
+fn keeps_exact_units() {
+    let script = "process first {\n    input:\n    tuple val(size), val(time)\n    output:\n    \
+                  tuple val(size), val([time: time])\n    script:\n    \
+                  \"echo first ${size.toBytes()} ${time.toMillis()}\"\n}\n\
+                  process second {\n    input:\n    tuple val(size), val(map)\n    script:\n    \
+                  \"echo second ${size.toBytes()} ${map.time.toMillis()}\"\n}\n\
+                  workflow UNITS {\n    main:\n    sizes = channel.of(1).map { n ->\n        \
+                  [MemoryUnit.of(1610612736 + n), Duration.of(5400000 + n)] }\n    \
+                  second(first(sizes))\n    emit:\n    sizes = sizes\n}\n";
+    let (mut scripts, results) = ran(script, "", Some("UNITS")).unwrap();
+    scripts.sort_unstable();
+    let shown: Vec<&str> = (scripts.iter())
+        .filter_map(|script| script.lines().find(|line| line.starts_with("echo")))
+        .collect();
+    let exact = "1610612737 5400001";
+    assert_eq!(
+        shown,
+        [
+            format!("echo first {exact}"),
+            format!("echo second {exact}")
+        ]
+    );
+    let expected = serde_json::json!([["1.5 GB", "1h 30m"]]);
+    assert_eq!(results.unwrap()["sizes"], expected);
 }
 
 /// As nf-core viralrecon, the cases of a `branch` write into a map of the script.

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use nextflow_evaluator::exception::Exception;
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, RemoteState};
 use nextflow_evaluator::lowered::{Module, Process};
 use nextflow_evaluator::value::{PathValue, Value};
 
@@ -108,6 +108,10 @@ impl Host for Session<'_> {
 
     fn metadata(&mut self, path: &PathValue) -> Result<Option<FileMetadata>, Error> {
         self.base.metadata(path)
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        self.base.remote_state(path)
     }
 
     fn write(&mut self, path: &PathValue, bytes: &[u8]) -> Result<(), Error> {

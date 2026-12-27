@@ -233,7 +233,11 @@ impl Recorder {
 
     /// A result of the run went to `target`. A target that gets a result twice keeps the last.
     pub fn delivered(&mut self, target: &str, location: &str) {
-        self.record(Change::Delivered { target, location });
+        self.record(Change::Delivered {
+            target,
+            location,
+            overwrite: true,
+        });
     }
 
     /// The run replays one task of an earlier run. It is no event of the engine.
@@ -460,7 +464,11 @@ impl Observer for Recorder {
             } => self.validated(task, attempt, accepted),
             Event::Marked { task, marker } => self.marked(task, marker.kind.name(), &marker.reason),
             Event::Ended { error } => self.finish(error),
-            Event::Delivered { delivery } => self.delivered(&delivery.target, &delivery.location),
+            Event::Delivered { delivery } => self.record(Change::Delivered {
+                target: &delivery.target,
+                location: &delivery.location,
+                overwrite: delivery.overwrite,
+            }),
         }
     }
 }
@@ -895,7 +903,9 @@ pub(crate) fn write(
             }
             Ok(())
         }
-        Change::Delivered { target, location } => {
+        Change::Delivered {
+            target, location, ..
+        } => {
             connection
                 .prepare_cached(
                     "INSERT OR REPLACE INTO deliveries (run, target, location) VALUES (?1, ?2, ?3)",

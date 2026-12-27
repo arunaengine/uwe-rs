@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use nextflow_evaluator::exception::Exception;
-use nextflow_evaluator::interpreter::{self, Error, FileMetadata, Host};
+use nextflow_evaluator::interpreter::{self, Error, FileMetadata, Host, RemoteState};
 use nextflow_evaluator::value::{PathValue, Value};
 use nextflow_runtime::driver::{Nextflow, Settings, run_folder};
 use storage::{Blocking, StorageError};
@@ -16,6 +16,8 @@ use workflow_graph::{Driver, DriverError, Language, Launch};
 use crate::arguments::Arguments;
 use crate::run::driver::{isolation, shared_folders};
 use crate::setup::Setup;
+
+type RemoteFiles = std::collections::HashMap<String, Option<storage::Metadata>>;
 
 /// Prints what the workflow prints, and downloads remote files into a cache.
 #[derive(Clone)]
@@ -41,9 +43,17 @@ struct Console {
     roots: Option<workflow_graph::Roots>,
     /// Takes what the workflow prints instead of the standard output or error of the process.
     sink: Option<crate::run::PrintSink>,
+    /// What task keys count of remote files, asked once per file; none for unreadable files.
+    remote: std::sync::Arc<std::sync::Mutex<RemoteFiles>>,
 }
 
 impl Console {
+    fn remote(&self) -> std::sync::MutexGuard<'_, RemoteFiles> {
+        self.remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Refuses a local path outside the folders of an isolated run.
     fn reach(&self, path: &PathValue) -> Result<(), Error> {
         match (&self.roots, &path.prefix) {
@@ -267,12 +277,38 @@ impl Host for Console {
         let uri = path.uri();
         let found = (self.storage.metadata(&uri, &self.downloads))
             .map_err(|error| storage_error(&uri, error))?;
+        if found.is_some() {
+            self.remote().insert(uri, found.clone());
+        }
         Ok(found.map(|found| FileMetadata {
             directory: found.directory,
             size: found.size,
             modified: 0,
             mode: 0o777,
         }))
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        if path.prefix.is_none() {
+            return Ok(None);
+        }
+        let uri = path.uri();
+        let cached = self.remote().get(&uri).cloned();
+        let found = match cached {
+            Some(found) => found,
+            None => {
+                let found = self.storage.current(&uri).ok().flatten();
+                self.remote().insert(uri, found.clone());
+                found
+            }
+        };
+        Ok(found
+            .filter(|found| !found.directory)
+            .map(|found| RemoteState {
+                version: found.version,
+                size: found.size,
+                modified: modified_millis(found.modified),
+            }))
     }
 
     fn write(&mut self, path: &PathValue, bytes: &[u8]) -> Result<(), Error> {
@@ -285,9 +321,11 @@ impl Host for Console {
         }
         let file = tempfile::NamedTempFile::new().map_err(|error| io_error(error.to_string()))?;
         std::fs::write(file.path(), bytes).map_err(|error| io_error(error.to_string()))?;
+        let uri = path.uri();
+        self.remote().remove(&uri);
         self.storage
-            .upload(file.path(), &path.uri())
-            .map_err(|error| storage_error(&path.uri(), error))
+            .upload(file.path(), &uri)
+            .map_err(|error| storage_error(&uri, error))
     }
 
     fn copy_file(&mut self, source: &PathValue, target: &PathValue) -> Result<(), Error> {
@@ -298,10 +336,12 @@ impl Host for Console {
             None => PathBuf::from(&source.path),
         };
         if target.prefix.is_some() {
+            let uri = target.uri();
+            self.remote().remove(&uri);
             return self
                 .storage
-                .upload(&local, &target.uri())
-                .map_err(|error| storage_error(&target.uri(), error));
+                .upload(&local, &uri)
+                .map_err(|error| storage_error(&uri, error));
         }
         if let Some(parent) = std::path::Path::new(&target.path).parent() {
             std::fs::create_dir_all(parent).map_err(|error| io_error(error.to_string()))?;
@@ -320,6 +360,14 @@ impl Host for Console {
         }
         Ok(())
     }
+}
+
+fn modified_millis(time: Option<std::time::SystemTime>) -> Option<i64> {
+    let time = time?;
+    Some(match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(error) => -(error.duration().as_millis() as i64),
+    })
 }
 
 /// An error of storage as an error of the workflow: an address that no storage provider
@@ -477,6 +525,7 @@ fn console(quiet: bool, setup: &Setup, variables: &config_file::SecretValues) ->
         launch: None,
         roots: None,
         sink: None,
+        remote: Default::default(),
     }
 }
 
@@ -1548,5 +1597,164 @@ mod tests {
         assert!(
             super::conda_file(&serde_json::to_string("/opt/conda/envs/existing").unwrap()).is_err()
         );
+    }
+
+    #[test]
+    fn keys_s3_values() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let reply = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reply_copy, seen_copy, stop_copy) = (reply.clone(), seen.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_copy.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                seen_copy.lock().unwrap().push(line.trim_end().to_owned());
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let response = reply_copy.lock().unwrap().clone();
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let script = "process FIRST {\n input:\n val ref_file\n script:\n 'true'\n}\n\
+                      process SECOND {\n input:\n val ref_file\n script:\n 'true'\n}\n\
+                      workflow {\n def ch = channel.fromPath('s3://bucket/ref.fa', checkIfExists: true)\n \
+                      FIRST(ch)\n SECOND(ch)\n}\n";
+        std::fs::write(root.path().join("main.nf"), script).unwrap();
+        let config = format!(
+            "[storage.s3]\ntype = \"s3\"\nprefixes = [\"s3://bucket/\"]\n\
+             endpoint = \"http://{address}\"\naccess_key_id = \"k\"\nsecret_access_key = \"s\"\n"
+        );
+        let parsed =
+            config_file::ConfigFile::parse(&config, std::path::Path::new("uwe.toml")).unwrap();
+        let run_once = |head: &str, name: &str| {
+            *reply.lock().unwrap() = head.to_owned();
+            seen.lock().unwrap().clear();
+            let setup = crate::setup::Setup {
+                storage: storage::Storage::from_config(&parsed).unwrap(),
+                cache_folder: Some(root.path().join(name)),
+                ..Default::default()
+            };
+            let launch = workflow_graph::Launch {
+                target: root.path().to_owned(),
+                scratch: root.path().join("scratch"),
+                ..Default::default()
+            };
+            let args = crate::arguments::Arguments::default();
+            let mut driver = super::driver(&launch, name, true, &args, &setup).unwrap();
+            let tasks = driver.start().unwrap();
+            let first = tasks.iter().find(|t| t.step == "FIRST").unwrap();
+            run_database::fingerprint(first, &[])
+        };
+
+        let v1 = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\n\
+             Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+            "r1",
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "one HEAD per file and run: {requests:?}");
+        assert!(requests[0].starts_with("HEAD "), "{requests:?}");
+
+        let v2 = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v2\"\r\n\
+             Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+            "r2",
+        );
+        assert_ne!(v1, v2, "changed ETag must change fingerprint");
+
+        let v1_later = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\n\
+             Last-Modified: Tue, 02 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+            "r3",
+        );
+        assert_eq!(v1, v1_later, "ETag wins over modified time");
+
+        let no_etag_a = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+             Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+            "r4",
+        );
+        let no_etag_b = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+             Last-Modified: Tue, 02 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+            "r5",
+        );
+        assert_ne!(no_etag_a, no_etag_b, "modified time counts without ETag");
+
+        let size_a = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+            "r6",
+        );
+        let size_b = run_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n",
+            "r7",
+        );
+        assert_ne!(size_a, size_b, "size counts without ETag or time");
+
+        let plain_root = tempfile::tempdir().unwrap();
+        let missing_script = "process FIRST {\n input:\n val ref_file\n script:\n 'true'\n}\n\
+                              process PLAIN {\n script:\n 'true'\n}\n\
+                              workflow {\n FIRST(file('s3://bucket/ref.fa'))\n PLAIN()\n}\n";
+        std::fs::write(plain_root.path().join("main.nf"), missing_script).unwrap();
+        *reply.lock().unwrap() =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into();
+        seen.lock().unwrap().clear();
+        let setup = crate::setup::Setup {
+            storage: storage::Storage::from_config(&parsed).unwrap(),
+            cache_folder: Some(plain_root.path().join("r8")),
+            ..Default::default()
+        };
+        let launch = workflow_graph::Launch {
+            target: plain_root.path().to_owned(),
+            scratch: plain_root.path().join("scratch"),
+            ..Default::default()
+        };
+        let args = crate::arguments::Arguments::default();
+        let mut driver = super::driver(&launch, "r8", true, &args, &setup).unwrap();
+        let tasks = driver.start().unwrap();
+        let first = tasks.iter().find(|t| t.step == "FIRST").unwrap();
+        let plain = tasks.iter().find(|t| t.step == "PLAIN").unwrap();
+        assert_eq!(
+            run_database::fingerprint(first, &[]),
+            "sha256:0520ee4980e591c30f3538b094f6d69bc497b31a035f7814fc2e1b80f3b6b8e0",
+            "unreadable S3 object keeps existing key"
+        );
+        assert_eq!(plain.input_digest, None);
+
+        let mut host = super::console(true, &setup, &Default::default());
+        let path = nextflow_evaluator::value::PathValue::parse("s3://bucket/later.fa", "/");
+        assert!(host.metadata(&path).unwrap().is_none());
+        assert!(host.remote_state(&path).unwrap().is_none());
+        *reply.lock().unwrap() =
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".into();
+        assert!(
+            host.metadata(&path).unwrap().is_some(),
+            "a script that waits for a file sees it once it is there"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(address);
+        server.join().unwrap();
     }
 }

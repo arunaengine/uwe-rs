@@ -14,6 +14,7 @@ use workflow_graph::{DriverError, Outcome, Task, TaskId};
 use super::{Session, SnakemakeDriver, Taken};
 use crate::commands::{Reply, Request};
 use crate::files::Produced;
+use crate::scheduling::Usage;
 
 /// The identity of a planned job: its rule, its wildcard values and the files it makes.
 /// Positions in the plan are no identity, since a new plan may order jobs differently.
@@ -89,6 +90,9 @@ pub enum Prepared {
     /// The tasks of the CWL run of a `cwl:` job, whose outcomes end the job.
     Tasks(Vec<Task>),
     Skipped(Vec<Json>),
+    /// It waits for global resources that running jobs hold, with what it takes of them; the
+    /// caller prepares it again once a job ended.
+    Waiting(Usage),
     Failed(String),
 }
 
@@ -487,17 +491,28 @@ impl Session {
                     }
                     Prepared::Run(Box::new(task))
                 }
-                None => Prepared::Failed(self.failures.last().cloned().unwrap_or_else(|| {
-                    format!("the group of rule {} did not run in one task", key.rule)
-                })),
+                None => match self.refused.take() {
+                    Some(usage) => Prepared::Waiting(usage),
+                    None => Prepared::Failed(self.failures.last().cloned().unwrap_or_else(|| {
+                        format!("the group of rule {} did not run in one task", key.rule)
+                    })),
+                },
             });
         }
         let task = self.prepare_job(job)?;
+        let usage = self.usages.remove(&job).unwrap_or_default();
+        if !self.admit(job, false, &usage) {
+            self.prepared.insert(job, task);
+            self.usages.insert(job, usage);
+            return Ok(Prepared::Waiting(self.refused.take().unwrap_or_default()));
+        }
+        let usage = self.tallied(usage);
         if let Some(cwl) = self.cwl_jobs.remove(&job) {
             let Some(task) = self.start_job(job, task)? else {
                 let failure = self.failures.last().cloned().unwrap_or_default();
                 return Ok(Prepared::Failed(failure));
             };
+            self.gate.take(task.id, usage);
             let tasks = self.start_cwl(job, task.id, cwl)?;
             return Ok(match self.cwl_ended.take() {
                 None => Prepared::Tasks(tasks),
@@ -511,6 +526,7 @@ impl Session {
         }
         match self.start_job(job, task)? {
             Some(task) => {
+                self.gate.take(task.id, usage);
                 self.recorded.insert(task.id, recorded);
                 Ok(Prepared::Run(Box::new(task)))
             }

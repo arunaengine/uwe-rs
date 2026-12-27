@@ -1372,6 +1372,58 @@ fn delivers_checkpoint_temp() {
     );
 }
 
+/// A checkpoint function that returns a relative path like `./tmp` matches `tmp` and keeps it.
+#[test]
+fn normalizes_checkpoint_inputs() {
+    let snakefile = "def chosen(wildcards):\n    return open(checkpoints.pick.get().output[0]).read().strip()\nrule all:\n    input: 'mid.txt', chosen\nrule prep:\n    input: 'raw.txt'\n    output: temp('tmp')\n    shell: 'unused'\nrule mid:\n    input: 'tmp'\n    output: 'mid.txt'\n    shell: 'unused'\ncheckpoint pick:\n    input: 'mid.txt'\n    output: 'choice.txt'\n    shell: 'unused'\n";
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("raw.txt"), "raw").unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut tasks = driver.start().unwrap();
+    while let Some(task) = tasks.pop() {
+        let mut files = Vec::new();
+        for output in &task.outputs {
+            let made = folder.path().join(format!("made-{}", task.step));
+            let text = match task.step.as_str() {
+                "pick" => "./tmp\n",
+                "prep" => "fresh",
+                _ => "mid",
+            };
+            std::fs::write(&made, text).unwrap();
+            files.push(workflow_graph::OutputFile {
+                path: output.clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+        let outcome = workflow_graph::Outcome {
+            id: task.id,
+            files,
+            ..Default::default()
+        };
+        tasks.extend(driver.complete(outcome).unwrap());
+        for delivery in driver.deliveries() {
+            workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+    }
+    driver.finish().unwrap();
+    for delivery in driver.deliveries() {
+        workflow_graph::Files::deliver(&workflow_graph::LocalFiles, &delivery).unwrap();
+        driver.delivered(&delivery).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("tmp")).unwrap(),
+        "fresh"
+    );
+}
+
 /// An old incomplete marker on a temporary output is cleared after a good run, so the next run
 /// does nothing.
 #[test]
@@ -1415,4 +1467,199 @@ fn clears_temp_incomplete() {
         "incomplete marker cleared"
     );
     assert!(ran_steps(folder.path(), snakefile).is_empty());
+}
+
+/// A checkpoint whose output has an incomplete marker is not finished, so a resumed run makes
+/// it again instead of reading its half-written output.
+#[test]
+fn reruns_incomplete_checkpoints() {
+    use workflow_graph::{Files, LocalFiles, Outcome, OutputFile};
+
+    let snakefile = r#"
+def selected(wildcards):
+    with open(checkpoints.pick.get().output[0]) as manifest:
+        return manifest.read().strip() + ".txt"
+rule aggregate:
+    input: selected
+    output: "aggregate.txt"
+    shell: "cat {input} > {output}"
+checkpoint pick:
+    input: "source.txt"
+    output: "selection.txt"
+    shell: "cp {input} {output}"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    std::fs::write(folder.path().join("source.txt"), "A").unwrap();
+    std::fs::write(folder.path().join("A.txt"), "good\n").unwrap();
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut first = snakemake_runtime::driver(&launch).unwrap();
+    let task = first.start().unwrap().remove(0);
+    assert_eq!(task.step, "pick");
+    let made = folder.path().join("made-half");
+    std::fs::write(&made, "BAD").unwrap();
+    let outcome = Outcome {
+        id: task.id,
+        files: vec![OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    let _ = first.complete(outcome);
+    for delivery in first.deliveries() {
+        LocalFiles.deliver(&delivery).unwrap();
+    }
+    drop(first);
+    // The resumed run must plan the checkpoint again without reading the half-written file.
+    let mut second = snakemake_runtime::driver(&launch).unwrap();
+    let tasks = second
+        .start()
+        .expect("resumed run plans incomplete checkpoint again");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].step, "pick");
+    let fresh = folder.path().join("made-fresh");
+    std::fs::write(&fresh, "A").unwrap();
+    let next = second
+        .complete(Outcome {
+            id: tasks[0].id,
+            files: vec![OutputFile {
+                path: tasks[0].outputs[0].clone(),
+                location: fresh.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            }],
+            ..Outcome::default()
+        })
+        .unwrap();
+    for delivery in second.deliveries() {
+        LocalFiles.deliver(&delivery).unwrap();
+        second.delivered(&delivery).unwrap();
+    }
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].step, "aggregate");
+    assert!(next[0].inputs.iter().any(|input| input.path == "A.txt"));
+    drop(second);
+
+    // A Snakemake incomplete marker blocks by default and reruns with rerun-incomplete.
+    let marker = folder
+        .path()
+        .join(".snakemake/incomplete/c2VsZWN0aW9uLnR4dA==");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(folder.path().join("selection.txt"), "BAD").unwrap();
+    std::fs::write(&marker, r#"{"external_jobid": null}"#).unwrap();
+    let error = snakemake_runtime::driver(&launch)
+        .unwrap()
+        .start()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("IncompleteFilesException"),
+        "unexpected error: {error}"
+    );
+    let profile = folder.path().join("profile");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "rerun-incomplete: true\n").unwrap();
+    let rerun = Launch {
+        profiles: vec![profile.to_string_lossy().into_owned()],
+        ..launch
+    };
+    let tasks = snakemake_runtime::driver(&rerun)
+        .unwrap()
+        .start()
+        .expect("rerun-incomplete plans checkpoint again");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].step, "pick");
+}
+
+/// Snakemake's mark of an unfinished file says nothing once the file is gone, so the mark of a
+/// removed temporary file does not keep a finished checkpoint from its reader.
+#[test]
+fn ignores_stale_marks() {
+    let snakefile = r#"
+def selected(wildcards):
+    with open(checkpoints.pick.get().output[0]) as manifest:
+        return manifest.read().strip() + ".txt"
+rule aggregate:
+    input: selected
+    output: "aggregate.txt"
+    shell: "cat {input} > {output}"
+checkpoint pick:
+    input: "up.txt"
+    output: "selection.txt"
+    shell: "cp {input} {output}"
+rule up:
+    output: temp("up.txt")
+    shell: "echo A > {output}"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    std::fs::write(folder.path().join("selection.txt"), "A").unwrap();
+    std::fs::write(folder.path().join("A.txt"), "good\n").unwrap();
+    let marks = folder.path().join(".snakemake/incomplete");
+    std::fs::create_dir_all(&marks).unwrap();
+    std::fs::write(marks.join("dXAudHh0"), r#"{"external_jobid": null}"#).unwrap();
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    let steps: Vec<_> = tasks.iter().map(|task| task.step.as_str()).collect();
+    assert_eq!(steps, ["aggregate"]);
+    assert!(tasks[0].inputs.iter().any(|input| input.path == "A.txt"));
+}
+
+/// The parameters of a job read the benchmark that the job before it just made, not the one of
+/// an earlier run, also when the files are delivered only later.
+#[test]
+fn reads_fresh_benchmark() {
+    use workflow_graph::{Outcome, OutputFile};
+
+    let snakefile = r#"
+rule read:
+    input: "out.txt", "times.tsv"
+    output: "final.txt"
+    params: seen=lambda wildcards, input: open(input[1]).read().splitlines()[-1]
+    shell: "echo '{params.seen}'"
+rule make:
+    output: "out.txt"
+    benchmark: "times.tsv"
+    shell: "unused"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    std::fs::write(folder.path().join("times.tsv"), "s\told\n99.00\tstale\n").unwrap();
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        forceall: true,
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let task = driver.start().unwrap().remove(0);
+    assert_eq!(task.step, "make");
+    let made = folder.path().join("made");
+    std::fs::write(&made, "new").unwrap();
+    let started = std::time::SystemTime::UNIX_EPOCH;
+    let next = driver
+        .complete(Outcome {
+            id: task.id,
+            files: vec![OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            }],
+            started: Some(started),
+            ended: Some(started + std::time::Duration::from_secs(2)),
+            ..Outcome::default()
+        })
+        .unwrap();
+    let command = next[0].command.join(" ");
+    assert_eq!(next[0].step, "read");
+    assert!(command.contains("2.00\t"), "{command}");
+    assert!(!command.contains("stale"), "{command}");
 }

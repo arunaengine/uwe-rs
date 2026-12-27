@@ -3,12 +3,12 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use serde_json::Value as Json;
 use snakemake_runtime::{
-    Answer, JobResult, PlannedJob, Prepared, RunSettings, Settings, SnakemakeDriver,
+    Answer, JobResult, PlannedJob, Prepared, RunSettings, Settings, SnakemakeDriver, Usage,
 };
 use wir::reserved::{Identity, PlanUpdate};
 use wir::{RuleTask, Status, TaskBuilder};
@@ -58,6 +58,7 @@ pub fn register(adapters: &mut Adapters, options: Options) {
 }
 
 /// A call of the job adapter, which commands of workflow code may hold up.
+#[derive(Clone)]
 enum Step {
     Prepare(CallId, Box<RuleTask>, Vec<(String, Json)>),
     Take(Box<Outcome>),
@@ -75,6 +76,11 @@ struct Jobs {
     commands: HashSet<TaskId>,
     steps: VecDeque<Step>,
     ready: Vec<(CallId, Task)>,
+    /// The step that prepares a job last, and the steps of the jobs that wait for global
+    /// resources with what each takes; `refused` did not fit since a job ended last.
+    preparing: Option<Step>,
+    waiting: BTreeMap<CallId, (Usage, Step)>,
+    refused: Vec<Usage>,
     /// The call of each job task, and the output port of each output selector of a call.
     owners: HashMap<TaskId, CallId>,
     ports: HashMap<CallId, HashMap<String, String>>,
@@ -85,6 +91,8 @@ struct Jobs {
     ended: HashSet<String>,
     /// Whether the run is simulated, which delivers no files.
     simulated: bool,
+    /// Whether waiting jobs still start after a job failed.
+    keep_going: bool,
 }
 
 impl Jobs {
@@ -126,12 +134,16 @@ impl Jobs {
             commands: HashSet::new(),
             steps: VecDeque::new(),
             ready: Vec::new(),
+            preparing: None,
+            waiting: BTreeMap::new(),
+            refused: Vec::new(),
             owners: HashMap::new(),
             ports: HashMap::new(),
             rule: rule.clone(),
             revision: None,
             ended: HashSet::new(),
             simulated: opening.launch.simulated,
+            keep_going: opening.launch.keep_going,
         })
     }
 
@@ -171,7 +183,7 @@ impl Jobs {
     /// Runs the steps that wait while no command holds them up.
     fn drive(&mut self, mut changes: Changes) -> Result<Changes, DriverError> {
         while self.held.is_none() {
-            let Some(step) = self.steps.pop_front() else {
+            let Some(step) = self.steps.pop_front().or_else(|| self.next_waiting()) else {
                 changes.tasks.append(&mut self.ready);
                 break;
             };
@@ -188,13 +200,32 @@ impl Jobs {
                     }
                     let key = snakemake_compiler::job_key(&rule);
                     let group = snakemake_compiler::group_keys(&rule);
+                    self.preparing = Some(Step::Prepare(call, rule, staged.clone()));
                     (call, self.driver.prepare_job(&key, &group, staged)?)
                 }
-                Step::Take(outcome) => (self.owners[&outcome.id], self.driver.take_job(*outcome)?),
+                Step::Take(outcome) => {
+                    self.refused.clear();
+                    (self.owners[&outcome.id], self.driver.take_job(*outcome)?)
+                }
             };
             self.answered(call, answer, &mut changes);
         }
         Ok(changes)
+    }
+
+    /// The next waiting job that may fit: not one that takes as much as one that did not fit
+    /// since a job ended last, so that a run of many jobs stays fast.
+    fn next_waiting(&mut self) -> Option<Step> {
+        let covers = |usage: &Usage, refused: &Usage| {
+            let taken = |(name, least): &(String, i64)| {
+                (usage.iter()).any(|(used, amount)| used == name && amount >= least)
+            };
+            refused.iter().all(taken)
+        };
+        let fits = |usage: &Usage| !(self.refused.iter()).any(|refused| covers(usage, refused));
+        let waiting = self.waiting.iter().find(|(_, (usage, _))| fits(usage));
+        let call = *waiting?.0;
+        self.waiting.remove(&call).map(|(_, step)| step)
     }
 
     /// Takes what a call of `call` gave into `changes`.
@@ -230,7 +261,17 @@ impl Jobs {
                 };
                 changes.ended.push((call, ending));
             }
+            Answer::Prepared(Prepared::Waiting(usage)) => {
+                if let Some(step) = self.preparing.take() {
+                    self.refused.push(usage.clone());
+                    self.waiting.insert(call, (usage, step));
+                }
+            }
             Answer::Prepared(Prepared::Failed(why)) | Answer::Taken(JobResult::Failed(why)) => {
+                // As in Snakemake, no waiting job starts then unless the run keeps going.
+                if !self.keep_going {
+                    self.waiting.clear();
+                }
                 changes.ended.push((call, Ending::Failed(why)));
             }
         }

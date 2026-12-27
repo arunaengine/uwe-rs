@@ -109,6 +109,8 @@ pub struct Session {
     /// The jobs that wait for global resources, which running jobs free when they end.
     held: Vec<usize>,
     gate: crate::scheduling::Gate,
+    /// What the job held back last takes of the limited resources, for jobs that run one by one.
+    refused: Option<crate::scheduling::Usage>,
     publications: Vec<SignaturePublication>,
     protections: Vec<Delivery>,
     /// The files that stay even when they are temporary, as Snakemake's `derived_targetfiles`:
@@ -308,6 +310,7 @@ impl Session {
             usages: HashMap::new(),
             held: Vec::new(),
             gate: crate::scheduling::Gate::default(),
+            refused: None,
             publications: Vec::new(),
             protections: Vec::new(),
             kept: Vec::new(),
@@ -512,6 +515,7 @@ impl Session {
             if let Some(planner) = self.planner.as_mut() {
                 planner.allowed = state.profile.allowed_rules.clone();
                 planner.batch = state.profile.batch.clone();
+                planner.local = self.local;
             }
         }
         let mut targets = {
@@ -665,7 +669,10 @@ impl Session {
                 if entry.dependencies.iter().any(waits) {
                     self.needrun.insert(*job, true);
                 }
-                if self.needrun.get(job).copied().unwrap_or(false) || self.done.contains(job) {
+                if self.needrun.get(job).copied().unwrap_or(false)
+                    || self.done.contains(job)
+                    || entry.needs_groupid
+                {
                     continue;
                 }
                 let outputs: Vec<_> = entry
@@ -924,6 +931,45 @@ impl Session {
             )
             .map_err(|error| driver_error(&error, &self.workdir))?,
         };
+        let mut assigned = false;
+        if !self.local
+            && self
+                .order
+                .iter()
+                .any(|job| planner.jobs[*job].needs_groupid)
+        {
+            // The id is that of the whole group, also when only a part of it runs, so the inputs
+            // of a job stay the same from run to run.
+            let all: HashMap<usize, bool> = self.order.iter().map(|job| (*job, true)).collect();
+            let whole = crate::groups::components(
+                &mut self.interpreter,
+                planner,
+                &self.order,
+                &all,
+                &self.tasks,
+                &profile,
+            )
+            .map_err(|error| driver_error(&error, &self.workdir))?;
+            for job in &self.order {
+                let entry = &planner.jobs[*job];
+                if !entry.needs_groupid {
+                    continue;
+                }
+                let job_key = crate::plan::key(entry.rule, &entry.wildcards);
+                if !planner.groupids.contains_key(&job_key) {
+                    // As in Snakemake, a job without a group gets the id of local jobs.
+                    let id = match whole.get(job) {
+                        Some(members) => crate::groups::group_jobid(planner, members),
+                        None => crate::plan::GROUP_ID.to_owned(),
+                    };
+                    planner.groupids.insert(job_key, id);
+                    assigned = true;
+                }
+            }
+        }
+        if assigned {
+            return self.plan();
+        }
         crate::pipes::components(
             planner,
             &self.order,
@@ -1207,7 +1253,7 @@ impl Session {
             self.notes.push(Note::Mark(id, marker));
         }
         if self.forced.contains(&job) {
-            task.reuse = workflow_graph::Reuse::Denied;
+            task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         }
         // A job whose input function looked into a checkpoint's outputs runs after it,
         // even when it reads none of its files.
@@ -1928,19 +1974,18 @@ impl Session {
             })
     }
 
-    /// Whether a task of several jobs fits beside the running ones; a job of it waits for the
-    /// global resources otherwise, as Snakemake's scheduler holds a group job back. A retry
-    /// keeps what its task took.
+    /// Whether a task of several jobs, or of a job that runs by its key, fits beside the running
+    /// ones; a job of it waits for the global resources otherwise, as Snakemake's scheduler
+    /// holds a group job back. A retry keeps what its task took.
     fn admit(&mut self, anchor: usize, retry: bool, usage: &crate::scheduling::Usage) -> bool {
-        // Jobs that run one by one, by their keys, leave scheduling to the caller.
-        if !self.keys.is_empty() {
-            return true;
-        }
         let limits = crate::scheduling::limits(&self.state.borrow().global_resources);
-        if !retry && !self.gate.fits(&self.tallied(usage.clone()), &limits) {
+        let mut usage = self.tallied(usage.clone());
+        if !retry && !self.gate.fits(&usage, &limits) {
             if !self.held.contains(&anchor) {
                 self.held.push(anchor);
             }
+            usage.retain(|(name, _)| limits.contains_key(name));
+            self.refused = Some(usage);
             return false;
         }
         self.held.retain(|held| *held != anchor);
@@ -2152,7 +2197,7 @@ impl Session {
             .planner
             .as_ref()
             .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
-        let (mut sent, mut kept) = (Vec::new(), Vec::new());
+        let (mut placed, mut sent, mut kept) = (Vec::new(), Vec::new(), Vec::new());
         for job in jobs {
             let Some(signature) = self.signatures.get(job) else {
                 continue;
@@ -2178,32 +2223,39 @@ impl Session {
                 let delivered = deliveries.iter().any(|delivery| {
                     delivery.target.trim_end_matches('/') == target.trim_end_matches('/')
                 });
-                let record = OutputRecord {
+                let mut record = OutputRecord {
                     output: output.to_owned(),
                     signature: signature.clone(),
                     temporary: value.tag("temp").is_some() || value.tag("pipe").is_some(),
                     directory: value.tag("directory").is_some(),
                     storage,
                 };
-                match self.shared || delivered {
-                    true => sent.push(record),
-                    false => kept.push(record),
+                if self.shared
+                    && !delivered
+                    && record.temporary
+                    && record.storage.is_some()
+                    && !self.state.borrow().profile.notemp
+                    && let Some(fields) = record.signature.as_object_mut()
+                {
+                    fields.insert("undelivered".into(), serde_json::Value::Bool(true));
+                }
+                let uploaded = delivered && record.storage.is_some();
+                match (self.shared && !uploaded, delivered) {
+                    (true, _) => placed.push(record),
+                    (_, true) => sent.push(record),
+                    (_, false) => kept.push(record),
                 }
             }
         }
-        // In the shared directory the outputs are in place already.
-        if self.shared {
-            for record in &sent {
-                let output = &record.output;
-                crate::metadata::publish_signature(&self.workdir, output, &record.signature)
-                    .map_err(|error| {
-                        DriverError::new(format!(
-                            "cannot record successful output {output}: {error}"
-                        ))
-                    })?;
-                let _ = crate::metadata::clear_incomplete(&self.workdir, output);
-            }
-            return Ok(());
+        // In the shared directory the outputs are in place already, but for uploads.
+        for record in &placed {
+            let output = &record.output;
+            crate::metadata::publish_signature(&self.workdir, output, &record.signature).map_err(
+                |error| {
+                    DriverError::new(format!("cannot record successful output {output}: {error}"))
+                },
+            )?;
+            let _ = crate::metadata::clear_incomplete(&self.workdir, output);
         }
         if !sent.is_empty() {
             for record in &sent {
@@ -2211,6 +2263,9 @@ impl Session {
                 crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
                     DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
                 })?;
+                // The mark of the running job would stop the next run, this one repeats the job.
+                let running = crate::metadata::snakemake_incomplete(&self.workdir, output);
+                let _ = std::fs::remove_file(running);
             }
             self.publications.push(SignaturePublication {
                 deliveries,
@@ -2536,7 +2591,7 @@ impl Session {
                 .iter()
                 .any(|(member, _)| self.forced.contains(member))
         {
-            task.reuse = workflow_graph::Reuse::Denied;
+            task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         }
         for (member, _) in &declared {
             self.planner
@@ -2794,7 +2849,7 @@ impl Session {
         let usage = self.tallied(usage);
         self.gate.take(id, usage);
         if retry.is_some() || jobs.iter().any(|job| self.forced.contains(job)) {
-            task.reuse = workflow_graph::Reuse::Denied;
+            task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         }
         for job in jobs {
             self.planner.as_mut().unwrap().fixed.insert(*job);
@@ -3054,6 +3109,13 @@ impl Session {
         std::fs::create_dir_all(&self.launch.scratch)
             .and_then(|()| std::fs::write(&file, text))
             .map_err(|error| DriverError::new(error.to_string()))?;
+        self.files.add_output(
+            &path,
+            Produced {
+                location: file.clone(),
+                directory: false,
+            },
+        );
         let mut deliveries = self
             .deliveries
             .lock()
@@ -3180,7 +3242,7 @@ impl Session {
         else {
             return Ok(None);
         };
-        task.reuse = workflow_graph::Reuse::Denied;
+        task.reuse = crate::groups::stricter_reuse(task.reuse, workflow_graph::Reuse::Denied);
         // The new attempt may take more of the global resources; it does not wait for them.
         let usage = self.tallied(usage);
         self.gate.take(id, usage);
@@ -3223,7 +3285,7 @@ impl Session {
         }
         self.publications = remaining;
         let clean = !self.shared && !self.launch.simulated && !self.state.borrow().profile.notemp;
-        for record in undelivered {
+        for mut record in undelivered {
             let output = &record.output;
             if clean && record.temporary {
                 let path = self.interpreter.host.resolve(output.trim_end_matches('/'));
@@ -3266,6 +3328,8 @@ impl Session {
                             "cannot remove temporary output {output}: {error}"
                         ))
                     })?;
+                } else if let Some(fields) = record.signature.as_object_mut() {
+                    fields.insert("undelivered".into(), serde_json::Value::Bool(true));
                 }
             }
             match crate::metadata::clear_incomplete(&self.workdir, output) {

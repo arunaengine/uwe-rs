@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, Interpreter};
+use nextflow_evaluator::interpreter::{Error, FileMetadata, Host, Interpreter, RemoteState};
 use nextflow_evaluator::lowered::{Module, Process};
 use nextflow_evaluator::value::{PathValue, Value};
 use nextflow_plugins::observer;
@@ -323,7 +323,7 @@ impl Adapter {
                     flight.typed_values(interpreter, &mut values)?;
                     let outputs = values
                         .iter()
-                        .map(|value| value.as_ref().map(bridge::to_json));
+                        .map(|value| value.as_ref().map(bridge::output_json));
                     let outputs = outputs.map(Option::transpose).collect::<Result<_, _>>();
                     let outputs = outputs.map_err(|message| Error::Unsupported {
                         message: format!("an output value: {message}"),
@@ -600,6 +600,10 @@ impl Host for Printed<'_> {
 
     fn metadata(&mut self, path: &PathValue) -> Result<Option<FileMetadata>, Error> {
         self.base.metadata(path)
+    }
+
+    fn remote_state(&mut self, path: &PathValue) -> Result<Option<RemoteState>, Error> {
+        self.base.remote_state(path)
     }
 
     fn list(&mut self, directory: &PathValue) -> Result<Vec<(String, bool)>, Error> {

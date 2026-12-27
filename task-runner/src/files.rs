@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,23 @@ pub struct StorageFiles {
     downloads: PathBuf,
     /// The copy of each directory that this process made, by its download name.
     copied: Mutex<HashMap<String, Arc<Mutex<Option<PathBuf>>>>>,
+    pub(crate) unreached: Arc<Unreached>,
+}
+
+/// The addresses that could not be read here, though they may still be there.
+#[derive(Default)]
+pub(crate) struct Unreached(Mutex<HashSet<String>>);
+
+impl Unreached {
+    /// Whether one of these locations, or a file below one, could not be read; forgets them.
+    pub fn take(&self, locations: &[String]) -> bool {
+        let mut failed = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let before = failed.len();
+        failed.retain(|address| {
+            !(locations.iter()).any(|location| Path::new(address).starts_with(location))
+        });
+        failed.len() < before
+    }
 }
 
 impl StorageFiles {
@@ -25,6 +42,7 @@ impl StorageFiles {
             storage: storage.blocking(),
             downloads,
             copied: Mutex::default(),
+            unreached: Arc::default(),
         }
     }
 
@@ -129,7 +147,14 @@ impl Files for StorageFiles {
         }
         match address::scheme(location) {
             None => Ok(PathBuf::from(location)),
-            Some(_) => self.copy_here(location),
+            Some(_) => self.copy_here(location).inspect_err(|error| {
+                let source = error.get_ref().and_then(|error| error.downcast_ref());
+                if !matches!(source, Some(StorageError::Missing { .. })) {
+                    let failed = self.unreached.0.lock();
+                    let mut failed = failed.unwrap_or_else(|poison| poison.into_inner());
+                    failed.insert(location.to_owned());
+                }
+            }),
         }
     }
 
@@ -156,7 +181,7 @@ impl Files for StorageFiles {
 }
 
 fn other(error: StorageError) -> io::Error {
-    io::Error::other(error.to_string())
+    io::Error::other(error)
 }
 
 #[cfg(test)]

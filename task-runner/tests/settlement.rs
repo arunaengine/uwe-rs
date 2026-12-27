@@ -31,6 +31,7 @@ impl Backend for Fake {
         std::fs::create_dir_all(root.join("work"))?;
         std::fs::create_dir_all(root.join("control"))?;
         std::fs::write(root.join("work/out"), job.name)?;
+        std::fs::write(root.join("control/stdout"), "printed")?;
         Ok(Finished {
             address: None,
             exit_code: Some(self.exit_code.load(Ordering::SeqCst)),
@@ -282,9 +283,10 @@ async fn removes_observed_version() {
 async fn keeps_unreachable_results() {
     // No provider serves `memory://`, and the folder of `s3://store/` lacks the file.
     for (base, download, kept) in [
-        ("memory://settling", true, true),
-        ("memory://settling", false, false),
-        ("s3://store/cache", true, false),
+        ("memory://settling", Some("file"), true),
+        ("memory://settling", Some("stdout"), true),
+        ("memory://settling", None, false),
+        ("s3://store/cache", Some("file"), false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let operator = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
@@ -294,14 +296,17 @@ async fn keeps_unreachable_results() {
         let cancel = CancellationToken::new();
         let found = executor.run(attempt(1, 1, &cancel)).await.unwrap();
         assert!(found.cached);
-        if download {
+        if let Some(download) = download {
             let files = executor.files().unwrap();
-            let location = found.files[0].location.clone();
+            let location = match download {
+                "stdout" => found.stdout_log.unwrap().location,
+                _ => found.files[0].location.clone(),
+            };
             let read = tokio::task::spawn_blocking(move || files.local(&location));
             assert!(read.await.unwrap().is_err(), "{base}");
         }
         executor.settle(TaskId(1), 1, false).await.unwrap();
-        assert_eq!(cached(&store).await.is_some(), kept, "{base} {download}");
+        assert_eq!(cached(&store).await.is_some(), kept, "{base} {download:?}");
     }
 }
 

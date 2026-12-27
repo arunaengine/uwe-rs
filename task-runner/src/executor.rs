@@ -192,8 +192,14 @@ impl<B: Backend> Executor for RunnerExecutor<B> {
                 if !pending.cancel.is_cancelled() {
                     completing.retained = candidate.is_some();
                     *(pending.locations.lock()).unwrap_or_else(|error| error.into_inner()) =
-                        (outcome.files.iter())
-                            .map(|file| file.location.clone())
+                        (outcome.files.iter().map(|file| &file.location))
+                            .chain(
+                                [&outcome.stdout_log, &outcome.stderr_log]
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|stream| &stream.location),
+                            )
+                            .cloned()
                             .collect();
                     *pending
                         .candidate

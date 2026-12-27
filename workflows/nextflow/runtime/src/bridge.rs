@@ -76,8 +76,12 @@ pub fn unit_form(value: &Value) -> Option<Json> {
     }
 }
 
-/// The memory or time value of a reserved form, `None` for any other object.
+/// The memory or time value of a reserved form, `None` for any other object, such as a record
+/// with more fields.
 pub fn unit_value(object: &Map<String, Json>) -> Option<Value> {
+    if object.len() != 2 {
+        return None;
+    }
     let count = |name: &str| object.get(name)?.as_i64();
     match object.get("class")?.as_str()? {
         "MemoryUnit" => count("bytes").map(Value::MemoryUnit),
@@ -198,8 +202,12 @@ mod tests {
         let value = from_json(&form);
         assert_eq!(output_json(&value).unwrap(), form);
         assert!(to_json(&value).is_err(), "a compile still keeps them out");
-        let other = json!({"class": "Duration", "text": "1h"});
-        assert_eq!(output_json(&from_json(&other)).unwrap(), other);
+        for other in [
+            json!({"class": "Duration", "text": "1h"}),
+            json!({"class": "Duration", "millis": 5, "note": "a record of the user"}),
+        ] {
+            assert_eq!(output_json(&from_json(&other)).unwrap(), other);
+        }
     }
 
     #[test]

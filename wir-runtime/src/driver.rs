@@ -1843,6 +1843,7 @@ impl Driver for WirDriver {
         }
         if !self.launch.simulated {
             let mut results = Json::Object(results);
+            crate::groovy::print_units(&mut results);
             let root = self.output_root();
             let mut planned = Vec::new();
             let mut places = BTreeMap::new();

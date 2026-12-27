@@ -323,7 +323,7 @@ impl Adapter {
                     flight.typed_values(interpreter, &mut values)?;
                     let outputs = values
                         .iter()
-                        .map(|value| value.as_ref().map(bridge::to_json));
+                        .map(|value| value.as_ref().map(bridge::output_json));
                     let outputs = outputs.map(Option::transpose).collect::<Result<_, _>>();
                     let outputs = outputs.map_err(|message| Error::Unsupported {
                         message: format!("an output value: {message}"),

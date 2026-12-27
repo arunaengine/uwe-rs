@@ -217,6 +217,10 @@ pub struct Input {
     /// like `https://`, `s3://` or `gs://`.
     pub source: String,
     pub directory: bool,
+    /// Whether the workflow does not say if this is a file or a directory, like a `path` of
+    /// Nextflow. Never serialized, so that the fingerprints of recorded tasks stay valid.
+    #[serde(skip)]
+    pub kind_unstated: bool,
     /// Literal content, for a file that the workflow writes itself, like a CWL
     /// `InitialWorkDir` entry or an Argo `raw` artifact.
     pub content: Option<String>,

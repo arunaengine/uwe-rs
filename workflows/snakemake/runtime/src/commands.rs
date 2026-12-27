@@ -149,6 +149,7 @@ impl CommandRunner {
                 directory: true,
                 content: None,
                 writable: Writable::InPlace,
+                ..Default::default()
             })
             .chain(
                 self.settings

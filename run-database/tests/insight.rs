@@ -389,6 +389,7 @@ fn compares_producer_identity() {
             directory: false,
             content: None,
             writable: workflow_graph::Writable::No,
+            ..Default::default()
         }];
         let finished = Outcome {
             id: read.id,

@@ -482,9 +482,10 @@ impl Inputs<'_> {
                     return Ok(passed);
                 }
                 let copy = match self.remote(&input.source).await {
-                    // Nextflow does not say what a `path` is. The lookup before the read did.
+                    // The lookup before the read said what the workflow leaves open.
                     Err(error)
-                        if !error.retryable()
+                        if input.kind_unstated
+                            && !error.retryable()
                             && self.settings.storage.known_directory(&input.source) =>
                     {
                         let mut folder = input.clone();

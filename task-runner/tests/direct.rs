@@ -249,6 +249,13 @@ fn task(source: &str, directory: bool) -> Task {
     }
 }
 
+/// The task of a workflow that does not say whether its input is a file or a folder.
+fn unstated(source: &str) -> Task {
+    let mut task = task(source, false);
+    task.inputs[0].kind_unstated = true;
+    task
+}
+
 /// Runs the task once with the runner and says whether the cache answered it.
 async fn run(runner: &Runner<Remote>, task: &Task) -> Result<bool, RunnerError> {
     let prepared = runner.request(task, task.image.clone()).await?;
@@ -416,8 +423,8 @@ async fn passes_remote_trees() {
     assert_eq!(files["parts/a.bin"], "a");
 }
 
-/// A remote folder that its workflow does not declare as one, like a `path` of Nextflow, is
-/// the same input as a declared one, for a backend that reads it itself and for one that does not.
+/// A remote folder whose workflow does not say what it is, like a `path` of Nextflow, is the
+/// same input as a declared one, for a backend that reads it itself and for one that does not.
 #[tokio::test]
 async fn finds_undeclared_folders() {
     let root = tempfile::tempdir().unwrap();
@@ -440,7 +447,7 @@ async fn finds_undeclared_folders() {
             let declared = declared.unwrap().request.spec;
             assert_eq!(declared.inputs[0].kind, FileKind::Directory);
             for source in [source.to_owned(), format!("{source}/")] {
-                let found = task(&source, false);
+                let found = unstated(&source);
                 let found = runner.request(&found, found.image.clone()).await;
                 let found = found.unwrap().request.spec;
                 assert_eq!(found.inputs, declared.inputs, "{source}");
@@ -454,10 +461,26 @@ async fn finds_undeclared_folders() {
     objects[1].1 = "b";
     let storage = Storage::default().with_provider(Aruna::new(&objects, false));
     let changed = runner(root.path(), "changed", false, &storage);
-    let folder = task("aruna://project/index", false);
+    let folder = unstated("aruna://project/index");
     let prepared = changed.request(&folder, folder.image.clone()).await;
     let key = prepared.unwrap().request.spec.cache_key().unwrap();
     assert_ne!(key, keys[0]);
+}
+
+/// An input that its workflow declares as a file, like a `File` of CWL, never becomes the folder
+/// of the same name.
+#[tokio::test]
+async fn keeps_declared_files() {
+    let root = tempfile::tempdir().unwrap();
+    for (digests, direct) in [(true, true), (true, false), (false, false)] {
+        let aruna = Aruna::new(&[("aruna://project/index/genome.fa", "ACGT\n")], digests);
+        let storage = Storage::default().with_provider(aruna);
+        let runner = runner(root.path(), "files", direct, &storage);
+        let file = task("aruna://project/index", false);
+        let failed = runner.request(&file, file.image.clone()).await;
+        let error = failed.expect_err("no such file").to_string();
+        assert_eq!(error, "aruna://project/index does not exist (aruna)");
+    }
 }
 
 /// A provider that fails to read a folder in words of its own, like the one of a local folder,
@@ -478,7 +501,8 @@ async fn finds_provider_folders() {
         runner(root.path(), run, false, &storage)
     };
     let spec = async |run, directory| {
-        let task = task("s3://lab/raw", directory);
+        let mut task = unstated("s3://lab/raw");
+        task.inputs[0].directory = directory;
         let prepared = runner(run).request(&task, task.image.clone()).await;
         prepared.unwrap().request.spec
     };
@@ -497,11 +521,11 @@ async fn asks_files_once() {
     let aruna = Aruna::new(&[("aruna://project/reads.fq", "ACGT\n")], false);
     let storage = Storage::default().with_provider(aruna.clone());
     let runner = runner(root.path(), "files", false, &storage);
-    let file = task("aruna://project/reads.fq", false);
+    let file = unstated("aruna://project/reads.fq");
     let prepared = runner.request(&file, file.image.clone()).await.unwrap();
     assert_eq!(prepared.request.spec.inputs[0].kind, FileKind::File);
     assert_eq!((*aruna.lookups.lock().unwrap(), aruna.downloads()), (1, 1));
-    let absent = task("aruna://project/none", false);
+    let absent = unstated("aruna://project/none");
     let failed = runner.request(&absent, absent.image.clone()).await;
     let error = failed.expect_err("nothing is there").to_string();
     assert_eq!(error, "aruna://project/none does not exist (aruna)");

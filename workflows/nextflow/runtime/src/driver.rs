@@ -1377,6 +1377,7 @@ fn task_for(
             },
             source,
             directory,
+            kind_unstated: true,
             content: None,
             writable,
         });

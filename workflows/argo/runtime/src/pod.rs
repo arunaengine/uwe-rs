@@ -1026,12 +1026,14 @@ pub(crate) fn input_of(artifact: &ArtifactValue) -> Option<Input> {
             directory: artifact.directory || file.is_dir(),
             content: None,
             writable: Writable::Copy,
+            ..Default::default()
         },
         Location::Url(url) => Input {
             executable: false,
             path,
             source: url.clone(),
             directory: artifact.directory,
+            kind_unstated: true,
             content: None,
             writable: Writable::Copy,
         },

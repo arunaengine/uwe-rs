@@ -155,15 +155,26 @@ async fn count(
          stdout\n    script:\n    \"ls $folder\"\n}}\n\nworkflow {{ COUNT({value}) }}\n"
     );
     std::fs::write(root.join("main.nf"), script).unwrap();
-    let mut settings = Settings::new(root.join("main.nf"));
+    let inputs = json!({"input": address});
+    run(root, (bucket, keeper), ("main.nf", inputs), cache).await
+}
+
+/// Runs a workflow file with its inputs, and gives the error of the run.
+async fn run(
+    root: &Path,
+    (bucket, keeper): (&Arc<Bucket>, &Arc<Keeper>),
+    (workflow, inputs): (&str, serde_json::Value),
+    cache: bool,
+) -> Option<String> {
+    let mut settings = Settings::new(root.join(workflow));
     settings.host_executor = Some(HostExecutor::new(keeper.clone()));
     settings.host_storage = vec![HostStorage::new(bucket.clone())];
-    settings.database = Some(root.join("runs.sqlite"));
+    settings.database = Some(root.join("cache/uwe/runs.sqlite"));
     settings.store = Some(root.join("store").to_string_lossy().into_owned());
     settings.cache_folder = Some(root.join("cache"));
     settings.output_dir = Some(root.join("out"));
     settings.setup = Some(Setup::default());
-    settings.inputs = Some(json!({"input": address}));
+    settings.inputs = Some(inputs);
     settings.cache = cache;
     settings.network = Some(task_runner::NetworkRule {
         none_by_default: true,
@@ -257,4 +268,45 @@ async fn reruns_changed_folders() {
         let kept = hosts.1.staged.lock().unwrap().len();
         assert_eq!(kept, tasks, "tasks that ran after {change:?}");
     }
+}
+
+/// A `File` of CWL or WDL, or an artifact, is what its workflow says it is.
+#[tokio::test]
+async fn keeps_declared_files() {
+    let root = tempfile::tempdir().unwrap();
+    let hosts = (&Bucket::reef(), &keeper(root.path()));
+    let cwl = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: cat\ninputs:\n  data:\n    \
+               type: File\n    inputBinding: {position: 1}\noutputs: []\n";
+    let wdl = "version 1.1\ntask read {\n  input { File data }\n  command <<< cat ~{data} >>>\n  \
+               runtime { container: \"tool:1\" }\n}\n";
+    std::fs::write(root.path().join("read.cwl"), cwl).unwrap();
+    std::fs::write(root.path().join("read.wdl"), wdl).unwrap();
+    let address = "s3://reef-files/raw";
+    let file = json!({"data": {"class": "File", "location": address}});
+    for (workflow, inputs) in [
+        ("read.cwl", file),
+        ("read.wdl", json!({"read.data": address})),
+    ] {
+        let failed = run(root.path(), hosts, (workflow, inputs), false).await;
+        let failed = failed.expect("no such file");
+        let told = "s3://reef-files/raw does not exist (reef)";
+        assert!(failed.contains(told), "{workflow}: {failed}");
+    }
+    assert!(hosts.1.staged.lock().unwrap().is_empty());
+}
+
+/// An artifact of Argo names a key, which may be that of a folder.
+#[tokio::test]
+async fn stages_artifact_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let hosts = (&Bucket::reef(), &keeper(root.path()));
+    let workflow = "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {name: read}\nspec:\n  \
+                    entrypoint: main\n  templates:\n  - name: main\n    inputs:\n      artifacts:\n      \
+                    - {name: raw, path: /data/raw, s3: {bucket: reef-files, key: raw}}\n    \
+                    container: {image: 'tool:1', command: [ls, /data/raw]}\n";
+    std::fs::write(root.path().join("read.yaml"), workflow).unwrap();
+    let failed = run(root.path(), hosts, ("read.yaml", json!({})), false).await;
+    assert_eq!(failed, None);
+    let kept = hosts.1.staged.lock().unwrap().pop().unwrap();
+    assert_eq!(kept["/data/raw/deep/d.txt"], "d", "{kept:?}");
 }

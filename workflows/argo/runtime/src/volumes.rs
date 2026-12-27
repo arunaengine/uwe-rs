@@ -394,6 +394,7 @@ impl Run {
                                 directory: false,
                                 content: None,
                                 writable,
+                                ..Default::default()
                             });
                         }
                     }

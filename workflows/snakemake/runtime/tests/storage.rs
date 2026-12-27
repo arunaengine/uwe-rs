@@ -700,3 +700,54 @@ fn remakes_remote_temporary() {
     assert_eq!(server.files.lock().unwrap().get("/tmp").unwrap(), b"v2");
     assert!(run(&["prep"], &second, b"v2").is_empty());
 }
+
+/// In a shared directory a result whose upload failed is made again, as the storage still holds
+/// the old one.
+#[test]
+fn repeats_failed_uploads() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let remote = format!("{}/out", server.address);
+    let workflow = format!(
+        "storage:\n    provider='http'\nrule make:\n    output: storage.http('{remote}')\n    params: version=2\n    shell: 'unused'\n"
+    );
+    let mut launch = launch(folder.path(), &workflow);
+    launch.forceall = true;
+    let start = |launch: &Launch| {
+        let options = snakemake_runtime::RunSettings {
+            shared_workdir: true,
+            ..Default::default()
+        };
+        snakemake_runtime::driver_with_options(launch, Default::default(), options).unwrap()
+    };
+    let mut driver = start(&launch);
+    let task = driver.start().unwrap().remove(0);
+    let made = folder.path().join("made");
+    std::fs::write(&made, "new output").unwrap();
+    let outcome = Outcome {
+        id: task.id,
+        files: vec![OutputFile {
+            path: task.outputs[0].clone(),
+            location: made.to_string_lossy().into_owned(),
+            ..OutputFile::default()
+        }],
+        ..Outcome::default()
+    };
+    driver.complete(outcome.clone()).unwrap();
+    let uploads = driver.deliveries();
+    assert!(uploads.iter().any(|upload| upload.target == remote));
+    drop(driver);
+
+    launch.forceall = false;
+    let mut driver = start(&launch);
+    let tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 1, "the failed upload is repeated");
+    let id = tasks[0].id;
+    driver.complete(Outcome { id, ..outcome }).unwrap();
+    for upload in driver.deliveries() {
+        driver.delivered(&upload).unwrap();
+    }
+    driver.finish().unwrap();
+    drop(driver);
+    assert!(start(&launch).start().unwrap().is_empty());
+}

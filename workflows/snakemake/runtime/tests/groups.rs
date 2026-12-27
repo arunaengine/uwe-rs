@@ -499,3 +499,44 @@ rule consumer:
         "local run passes groupid=local"
     );
 }
+
+/// A job without a group gets `local` in a remote run too, so it never runs without the input
+/// files that its function names, and a finished one runs again when they changed.
+#[test]
+fn passes_local_ungrouped() {
+    let snakefile = r#"
+rule consumer:
+    input: lambda wildcards, groupid: f"foo.{groupid}.txt"
+    output: "bar.txt"
+    shell: "cp {input} {output}"
+rule producer:
+    output: "foo.{groupid}.txt"
+    shell: "echo {wildcards.groupid} > {output}"
+"#;
+    for finished in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+        if finished {
+            let output = std::fs::File::create(folder.path().join("bar.txt")).unwrap();
+            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(50);
+            output.set_modified(old).unwrap();
+            std::fs::write(folder.path().join("foo.local.txt"), "newer").unwrap();
+        }
+        let launch = Launch {
+            target: folder.path().into(),
+            scratch: folder.path().join("scratch"),
+            ..Launch::default()
+        };
+        let mut driver = snakemake_runtime::driver(&launch).unwrap();
+        let tasks = driver.start().unwrap();
+        assert_eq!(tasks.len(), 1, "output there: {finished}");
+        match finished {
+            false => assert_eq!(tasks[0].outputs, ["foo.local.txt"]),
+            true => assert!(
+                (tasks[0].inputs.iter()).any(|input| input.path == "foo.local.txt"),
+                "{:?}",
+                tasks[0].inputs
+            ),
+        }
+    }
+}

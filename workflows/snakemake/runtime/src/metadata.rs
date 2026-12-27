@@ -32,17 +32,14 @@ pub(crate) fn snakemake_incomplete(workdir: &Path, output: &str) -> PathBuf {
     workdir.join(record_path(output).replacen(FOLDER, ".snakemake/incomplete", 1))
 }
 
-/// Whether an output has an incomplete marker from an interrupted run.
+/// Whether an output has an incomplete marker from an interrupted run. The one of Snakemake
+/// counts only while the output is there.
 pub(crate) fn is_incomplete(interpreter: &Interpreter, output: &str) -> bool {
-    let record = record_path(output);
-    [".snakemake/incomplete", ".snakemake/uwe-incomplete"]
-        .iter()
-        .any(|folder| {
-            let path = interpreter
-                .host
-                .resolve(&record.replacen(FOLDER, folder, 1));
-            interpreter.host.stat(&path).is_some()
-        })
+    let (host, record) = (&interpreter.host, record_path(output));
+    let there = |path: &str| host.stat(&host.resolve(path)).is_some();
+    let marked = |folder: &str| there(&record.replacen(FOLDER, folder, 1));
+    marked(".snakemake/uwe-incomplete")
+        || marked(".snakemake/incomplete") && there(output.trim_end_matches('/'))
 }
 
 /// Whether a temporary output in outside storage was remade without being uploaded.

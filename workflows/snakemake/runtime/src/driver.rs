@@ -938,12 +938,14 @@ impl Session {
                 if !entry.needs_groupid {
                     continue;
                 }
-                let Some(members) = self.components.get(job) else {
-                    continue;
-                };
                 let job_key = crate::plan::key(entry.rule, &entry.wildcards);
                 if !planner.groupids.contains_key(&job_key) {
-                    let id = crate::groups::group_jobid(planner, members);
+                    // As in Snakemake, a job that no group takes, such as a finished one, gets
+                    // the id of local jobs.
+                    let id = match self.components.get(job) {
+                        Some(members) => crate::groups::group_jobid(planner, members),
+                        None => crate::plan::GROUP_ID.to_owned(),
+                    };
                     planner.groupids.insert(job_key, id);
                     assigned = true;
                 }
@@ -2179,7 +2181,7 @@ impl Session {
             .planner
             .as_ref()
             .ok_or_else(|| DriverError::new("the Snakemake session has not planned its jobs"))?;
-        let (mut sent, mut kept) = (Vec::new(), Vec::new());
+        let (mut placed, mut sent, mut kept) = (Vec::new(), Vec::new(), Vec::new());
         for job in jobs {
             let Some(signature) = self.signatures.get(job) else {
                 continue;
@@ -2221,25 +2223,23 @@ impl Session {
                 {
                     fields.insert("undelivered".into(), serde_json::Value::Bool(true));
                 }
-                match self.shared || delivered {
-                    true => sent.push(record),
-                    false => kept.push(record),
+                let uploaded = delivered && record.storage.is_some();
+                match (self.shared && !uploaded, delivered) {
+                    (true, _) => placed.push(record),
+                    (_, true) => sent.push(record),
+                    (_, false) => kept.push(record),
                 }
             }
         }
-        // In the shared directory the outputs are in place already.
-        if self.shared {
-            for record in &sent {
-                let output = &record.output;
-                crate::metadata::publish_signature(&self.workdir, output, &record.signature)
-                    .map_err(|error| {
-                        DriverError::new(format!(
-                            "cannot record successful output {output}: {error}"
-                        ))
-                    })?;
-                let _ = crate::metadata::clear_incomplete(&self.workdir, output);
-            }
-            return Ok(());
+        // In the shared directory the outputs are in place already, but for uploads.
+        for record in &placed {
+            let output = &record.output;
+            crate::metadata::publish_signature(&self.workdir, output, &record.signature).map_err(
+                |error| {
+                    DriverError::new(format!("cannot record successful output {output}: {error}"))
+                },
+            )?;
+            let _ = crate::metadata::clear_incomplete(&self.workdir, output);
         }
         if !sent.is_empty() {
             for record in &sent {
@@ -3090,6 +3090,13 @@ impl Session {
         std::fs::create_dir_all(&self.launch.scratch)
             .and_then(|()| std::fs::write(&file, text))
             .map_err(|error| DriverError::new(error.to_string()))?;
+        self.files.add_output(
+            &path,
+            Produced {
+                location: file.clone(),
+                directory: false,
+            },
+        );
         let mut deliveries = self
             .deliveries
             .lock()

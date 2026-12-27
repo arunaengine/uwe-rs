@@ -1574,3 +1574,92 @@ checkpoint pick:
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].step, "pick");
 }
+
+/// Snakemake's mark of an unfinished file says nothing once the file is gone, so the mark of a
+/// removed temporary file does not keep a finished checkpoint from its reader.
+#[test]
+fn ignores_stale_marks() {
+    let snakefile = r#"
+def selected(wildcards):
+    with open(checkpoints.pick.get().output[0]) as manifest:
+        return manifest.read().strip() + ".txt"
+rule aggregate:
+    input: selected
+    output: "aggregate.txt"
+    shell: "cat {input} > {output}"
+checkpoint pick:
+    input: "up.txt"
+    output: "selection.txt"
+    shell: "cp {input} {output}"
+rule up:
+    output: temp("up.txt")
+    shell: "echo A > {output}"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    std::fs::write(folder.path().join("selection.txt"), "A").unwrap();
+    std::fs::write(folder.path().join("A.txt"), "good\n").unwrap();
+    let marks = folder.path().join(".snakemake/incomplete");
+    std::fs::create_dir_all(&marks).unwrap();
+    std::fs::write(marks.join("dXAudHh0"), r#"{"external_jobid": null}"#).unwrap();
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let tasks = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    let steps: Vec<_> = tasks.iter().map(|task| task.step.as_str()).collect();
+    assert_eq!(steps, ["aggregate"]);
+    assert!(tasks[0].inputs.iter().any(|input| input.path == "A.txt"));
+}
+
+/// The parameters of a job read the benchmark that the job before it just made, not the one of
+/// an earlier run, also when the files are delivered only later.
+#[test]
+fn reads_fresh_benchmark() {
+    use workflow_graph::{Outcome, OutputFile};
+
+    let snakefile = r#"
+rule read:
+    input: "out.txt", "times.tsv"
+    output: "final.txt"
+    params: seen=lambda wildcards, input: open(input[1]).read().splitlines()[-1]
+    shell: "echo '{params.seen}'"
+rule make:
+    output: "out.txt"
+    benchmark: "times.tsv"
+    shell: "unused"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    std::fs::write(folder.path().join("times.tsv"), "s\told\n99.00\tstale\n").unwrap();
+    let launch = Launch {
+        target: folder.path().to_owned(),
+        scratch: folder.path().join("scratch"),
+        forceall: true,
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let task = driver.start().unwrap().remove(0);
+    assert_eq!(task.step, "make");
+    let made = folder.path().join("made");
+    std::fs::write(&made, "new").unwrap();
+    let started = std::time::SystemTime::UNIX_EPOCH;
+    let next = driver
+        .complete(Outcome {
+            id: task.id,
+            files: vec![OutputFile {
+                path: task.outputs[0].clone(),
+                location: made.to_string_lossy().into_owned(),
+                ..OutputFile::default()
+            }],
+            started: Some(started),
+            ended: Some(started + std::time::Duration::from_secs(2)),
+            ..Outcome::default()
+        })
+        .unwrap();
+    let command = next[0].command.join(" ");
+    assert_eq!(next[0].step, "read");
+    assert!(command.contains("2.00\t"), "{command}");
+    assert!(!command.contains("stale"), "{command}");
+}

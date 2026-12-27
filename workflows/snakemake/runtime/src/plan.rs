@@ -1167,7 +1167,7 @@ fn modified(interpreter: &Interpreter, file: &str, input: bool) -> Option<f64> {
 
 /// The group id that input functions with a `groupid` parameter get in a local run or for a
 /// `localrule`; remote groups receive their `GroupJob.jobid` UUID5 after grouping.
-const GROUP_ID: &str = "local";
+pub(crate) const GROUP_ID: &str = "local";
 
 /// The input files of a job: patterns with wildcards filled in, and what input functions
 /// return. Also whether a function waits for a checkpoint, whose output then stands in.

@@ -694,6 +694,12 @@ impl Storage {
         observed.contains_key(target)
     }
 
+    /// Whether the provider called this address a directory in this session; asks nothing.
+    pub fn known_directory(&self, target: &str) -> bool {
+        let observed = (self.inner.observed.lock()).unwrap_or_else(|poison| poison.into_inner());
+        (observed.get(target)).is_some_and(|entry| entry.metadata.directory)
+    }
+
     /// What the provider of an address says of it: a host provider may know the verified
     /// digest, the endpoints and a direct reference. Others give the metadata of [`Self::current`],
     /// so that a pinned address gives its pin and a later fetch asks nothing again.

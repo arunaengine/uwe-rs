@@ -481,7 +481,18 @@ impl Inputs<'_> {
                 if let Some(passed) = self.passed(input).await? {
                     return Ok(passed);
                 }
-                let copy = self.remote(&input.source).await?;
+                let copy = match self.remote(&input.source).await {
+                    // Nextflow does not say what a `path` is. The lookup before the read did.
+                    Err(error)
+                        if !error.retryable()
+                            && self.settings.storage.known_directory(&input.source) =>
+                    {
+                        let mut folder = input.clone();
+                        folder.directory = true;
+                        return Box::pin(self.input(&folder, siblings)).await;
+                    }
+                    copy => copy?,
+                };
                 let snapshot = self.private(&copy, false, siblings).await?;
                 executable |= input.writable != Writable::Copy
                     && tokio::fs::metadata(&snapshot).await?.permissions().mode() & 0o111 != 0;

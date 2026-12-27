@@ -58,12 +58,23 @@ fn executor(root: &Path, store: Store, run: &str) -> RunnerExecutor<Fake> {
             Settings {
                 downloads: root.join("downloads"),
                 import_inputs: false,
-                storage: storage::Storage::default(),
+                storage: folder(root),
                 digests: None,
             },
         ),
         None,
     )
+}
+
+/// Storage whose `s3://store/` is a folder below `root`.
+fn folder(root: &Path) -> storage::Storage {
+    let path = root.join("objects");
+    std::fs::create_dir_all(&path).unwrap();
+    let text = format!(
+        "[storage.store]\ntype = \"folder\"\nprefixes = [\"s3://store/\"]\npath = {path:?}\n"
+    );
+    let config = config_file::ConfigFile::parse(&text, Path::new("config.toml")).unwrap();
+    storage::Storage::from_config(&config).unwrap()
 }
 
 fn task(id: u64) -> Task {
@@ -262,6 +273,35 @@ async fn removes_observed_version() {
         if let Some(shared) = store.shared() {
             assert!(cached(shared).await.is_none());
         }
+    }
+}
+
+/// A saved result that was rejected after its download failed stays; one whose file is known
+/// to be gone, or that was rejected for another reason, goes.
+#[tokio::test]
+async fn keeps_unreachable_results() {
+    // No provider serves `memory://`, and the folder of `s3://store/` lacks the file.
+    for (base, download, kept) in [
+        ("memory://settling", true, true),
+        ("memory://settling", false, false),
+        ("s3://store/cache", true, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let operator = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let store = Store::remote(operator, base).unwrap();
+        seed(root.path(), &store).await;
+        let mut executor = executor(root.path(), store.clone(), "run");
+        let cancel = CancellationToken::new();
+        let found = executor.run(attempt(1, 1, &cancel)).await.unwrap();
+        assert!(found.cached);
+        if download {
+            let files = executor.files().unwrap();
+            let location = found.files[0].location.clone();
+            let read = tokio::task::spawn_blocking(move || files.local(&location));
+            assert!(read.await.unwrap().is_err(), "{base}");
+        }
+        executor.settle(TaskId(1), 1, false).await.unwrap();
+        assert_eq!(cached(&store).await.is_some(), kept, "{base} {download}");
     }
 }
 

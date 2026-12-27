@@ -62,6 +62,9 @@ pub struct Setup {
     /// What workflow code may reach while uwe interprets it; `None` reaches what the process
     /// can, as on the command line.
     pub isolation: Option<crate::hosted::Isolation>,
+    /// Whether results of an earlier run replace the files at their targets where the workflow says
+    /// nothing, for a host that keeps the delivered files itself.
+    pub replaces_saved: bool,
     pub argo_policy: argo_runtime::Policy,
     pub argo_locks: argo_runtime::SharedLocks,
     pub cluster: Option<kubernetes_executor::Cluster>,

@@ -716,6 +716,7 @@ workflow { MAKE() }
 fn keeps_published_files() {
     let directory = tempfile::tempdir().unwrap();
     let launched = directory.path().to_owned();
+    let replaces = std::cell::Cell::new(false);
     let deliver = |option: &str, folder: bool, (resume, cached): (bool, bool)| {
         let path = if folder {
             "s3://bucket/results"
@@ -727,7 +728,7 @@ fn keeps_published_files() {
         );
         std::fs::write(launched.join("main.nf"), script).unwrap();
         let settings = nextflow_runtime::driver::Settings {
-            host: Box::new(Launched(launched.clone())),
+            host: Box::new(Keeper(Launched(launched.clone()), replaces.get())),
             resume,
             ..Default::default()
         };
@@ -758,4 +759,25 @@ fn keeps_published_files() {
     assert!(!deliver(", overwrite: false", false, (false, false)));
     // A storage provider cannot keep an existing folder, so a folder there is written again.
     assert!(deliver("", true, (true, true)), "a remote folder");
+    // A host that keeps the delivered files itself hears only what the workflow says.
+    replaces.set(true);
+    assert!(deliver("", false, (true, true)), "a host that replaces");
+    assert!(!deliver(", overwrite: false", false, (true, true)));
+}
+
+/// A host that may look after the delivered files itself.
+struct Keeper(Launched, bool);
+
+impl nextflow_evaluator::interpreter::Host for Keeper {
+    fn print(&mut self, text: &str) {
+        self.0.print(text);
+    }
+
+    fn launch_dir(&self) -> String {
+        self.0.launch_dir()
+    }
+
+    fn replaces_saved(&self) -> bool {
+        self.1
+    }
 }

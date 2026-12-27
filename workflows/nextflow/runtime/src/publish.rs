@@ -92,9 +92,9 @@ pub(crate) fn rules(
     Ok(rules)
 }
 
-/// Where each output of a finished task goes by the rules: each file whose name matches the
-/// pattern, under the name that `saveAs` gives it, in the folder of the rule. A file that is
-/// there stays by default when a resumed run took the task from an earlier run.
+/// Where each output of a finished task goes by the rules, under the name that `saveAs` gives it.
+/// A file that is there stays by default when a resumed run took the task from an earlier run,
+/// unless the host replaces it.
 pub(crate) fn deliveries(
     interpreter: &mut Interpreter,
     (frame, task_object): (&TaskFrame, &Value),
@@ -131,7 +131,9 @@ pub(crate) fn deliveries(
             let target = rule.path.join(path_text(&saved));
             let target = target.to_string_lossy().into_owned();
             // A storage provider refuses a folder that must not replace anything.
-            let replaced = !outcome.cached || folder && target.contains("://");
+            let host = interpreter.host();
+            let replaced =
+                !outcome.cached || host.replaces_saved() || folder && target.contains("://");
             deliveries.push(Delivery {
                 // The address of a remote file, like one in a store on S3.
                 location: location.uri(),

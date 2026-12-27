@@ -932,7 +932,23 @@ impl Session {
             .map_err(|error| driver_error(&error, &self.workdir))?,
         };
         let mut assigned = false;
-        if !self.local {
+        if !self.local
+            && self
+                .order
+                .iter()
+                .any(|job| planner.jobs[*job].needs_groupid)
+        {
+            // A finished job gets the id of the group that it ran in, so its inputs stay the same.
+            let all: HashMap<usize, bool> = self.order.iter().map(|job| (*job, true)).collect();
+            let finished = crate::groups::components(
+                &mut self.interpreter,
+                planner,
+                &self.order,
+                &all,
+                &self.tasks,
+                &profile,
+            )
+            .map_err(|error| driver_error(&error, &self.workdir))?;
             for job in &self.order {
                 let entry = &planner.jobs[*job];
                 if !entry.needs_groupid {
@@ -940,9 +956,8 @@ impl Session {
                 }
                 let job_key = crate::plan::key(entry.rule, &entry.wildcards);
                 if !planner.groupids.contains_key(&job_key) {
-                    // As in Snakemake, a job that no group takes, such as a finished one, gets
-                    // the id of local jobs.
-                    let id = match self.components.get(job) {
+                    // As in Snakemake, a job without a group gets the id of local jobs.
+                    let id = match self.components.get(job).or(finished.get(job)) {
                         Some(members) => crate::groups::group_jobid(planner, members),
                         None => crate::plan::GROUP_ID.to_owned(),
                     };
@@ -2244,6 +2259,8 @@ impl Session {
         if !sent.is_empty() {
             for record in &sent {
                 let output = &record.output;
+                // The mark of the running job would stop the next run; this one repeats the job.
+                let _ = crate::metadata::clear_incomplete(&self.workdir, output);
                 crate::metadata::mark_incomplete(&self.workdir, output).map_err(|error| {
                     DriverError::new(format!("cannot mark output {output} incomplete: {error}"))
                 })?;

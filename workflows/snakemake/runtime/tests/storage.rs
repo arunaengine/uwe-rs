@@ -724,6 +724,10 @@ fn repeats_failed_uploads() {
     let task = driver.start().unwrap().remove(0);
     let made = folder.path().join("made");
     std::fs::write(&made, "new output").unwrap();
+    // The job writes in place, and the file stays there when the upload fails.
+    let placed = folder.path().join(&task.outputs[0]);
+    std::fs::create_dir_all(placed.parent().unwrap()).unwrap();
+    std::fs::write(&placed, "new output").unwrap();
     let outcome = Outcome {
         id: task.id,
         files: vec![OutputFile {

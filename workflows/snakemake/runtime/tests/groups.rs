@@ -540,3 +540,62 @@ rule producer:
         }
     }
 }
+
+/// A finished remote run is still finished when it is asked again: its jobs keep the id of the
+/// group they ran in, so their input files are the same.
+#[test]
+fn keeps_finished_groupids() {
+    use workflow_graph::{Files, LocalFiles, Outcome, OutputFile};
+
+    let snakefile = r#"
+rule all:
+    input: expand("bar{i}.txt", i=range(3))
+rule grouplocal:
+    output: "foo.{groupid}.txt"
+    group: "foo"
+    shell: "echo {wildcards.groupid} > {output}"
+rule consumer:
+    input: lambda wildcards, groupid: f"foo.{groupid}.txt"
+    output: "bar{i}.txt"
+    group: "foo"
+    shell: "cp {input} {output}"
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Snakefile"), snakefile).unwrap();
+    let launch = Launch {
+        target: folder.path().into(),
+        scratch: folder.path().join("scratch"),
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).unwrap();
+    let mut tasks = driver.start().unwrap();
+    assert_eq!(tasks.len(), 3);
+    while let Some(task) = tasks.pop() {
+        let files = (task.outputs.iter().enumerate())
+            .map(|(index, output)| {
+                let made = folder.path().join(format!("made-{}-{index}", task.id));
+                std::fs::write(&made, output).unwrap();
+                OutputFile {
+                    path: output.clone(),
+                    location: made.to_string_lossy().into_owned(),
+                    ..OutputFile::default()
+                }
+            })
+            .collect();
+        let outcome = Outcome {
+            id: task.id,
+            files,
+            ..Outcome::default()
+        };
+        tasks.extend(driver.complete(outcome).unwrap());
+        for delivery in driver.deliveries() {
+            LocalFiles.deliver(&delivery).unwrap();
+            driver.delivered(&delivery).unwrap();
+        }
+    }
+    driver.finish().unwrap();
+    drop(driver);
+    let again = snakemake_runtime::driver(&launch).unwrap().start().unwrap();
+    let steps: Vec<_> = again.iter().map(|task| &task.outputs).collect();
+    assert!(again.is_empty(), "{steps:?}");
+}

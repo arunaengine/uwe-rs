@@ -341,6 +341,17 @@ mod tests {
         );
     }
 
+    // As in Nextflow, a group key stands for its target, whatever the size of the group.
+    #[test]
+    fn join_group_keys() {
+        let key = |size: u32| json!({"class": "GroupKey", "target": "a", "size": size});
+        let items = [("left", json!([key(2), 1])), ("right", json!([key(3), 10]))];
+        let (emitted, _) = paired(json!({"join": {}}), &items, true, None);
+        assert_eq!(emitted, [json!([key(3), 1, 10])]);
+        let (emitted, _) = paired(json!({"combine": {"by": [0]}}), &items, true, None);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+    }
+
     #[test]
     fn join_failures() {
         let twice = [

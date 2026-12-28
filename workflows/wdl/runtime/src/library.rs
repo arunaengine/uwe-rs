@@ -154,7 +154,8 @@ pub fn call(name: &str, arguments: Vec<Value>, env: &mut dyn Environment) -> Res
             let content = env.read(&text(file)?)?;
             let mut entries: Vec<(Value, Value)> = Vec::new();
             for line in lines(&content) {
-                let Some((key, value)) = line.split_once('\t') else {
+                let columns = line.split_once('\t');
+                let Some((key, value)) = columns.filter(|(_, value)| !value.contains('\t')) else {
                     return fail(format!("line `{line}` does not have two columns"));
                 };
                 let key = Value::String(key.to_owned());

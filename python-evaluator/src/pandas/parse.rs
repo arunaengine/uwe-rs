@@ -30,6 +30,8 @@ pub(super) struct Options {
     pub(super) skip_blank: bool,
     pub(super) rows: Option<usize>,
     pub(super) skip_footer: usize,
+    /// Whether `index_col=False` drops the fields beyond the header.
+    pub(super) no_index: bool,
 }
 
 /// Splits one record into fields.
@@ -71,7 +73,7 @@ fn fields(record: &str, options: &Options) -> Vec<String> {
 
 /// The records of the text: lines, joined where a quoted field holds a line break, without
 /// comments, skipped rows and blank lines.
-fn records(text: &str, options: &Options) -> Vec<(usize, String)> {
+fn records(text: &str, options: &Options) -> Result<Vec<(usize, String)>, Error> {
     let mut records = Vec::new();
     let mut pending = String::new();
     let mut first_line = 0;
@@ -205,6 +207,12 @@ pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
         (None, Some(header)) => labels_of_header(header),
         (None, None) => (0..width as i64).map(Value::Int).collect(),
     };
+    if options.no_index {
+        for (_, fields) in &mut rows {
+            fields.truncate(columns.len());
+        }
+        width = width.min(columns.len());
+    }
     // Rows with one field more than the header hold the index in their first field.
     let implicit = header.is_some()
         && options.names.is_none()

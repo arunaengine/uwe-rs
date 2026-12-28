@@ -342,6 +342,8 @@ pub(super) fn read(
             .and_then(|value| value.as_int())
             .unwrap_or(0)
             .max(0) as usize,
+        no_index: (args.keyword("index_col"))
+            .is_some_and(|value| matches!(value.plain(), Value::Bool(false))),
     };
     let (columns, mut data, implicit_index) = table(&text, &options)?;
     let usecols = args

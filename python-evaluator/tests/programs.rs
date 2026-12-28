@@ -649,6 +649,16 @@ fn validates_outer_iterators() {
     assert_eq!(output, "create\niter() returned non-iterator\n");
 }
 
+/// As pandas 3.1.2, `index_col=False` drops fields beyond the header instead of taking the
+/// first column as the index.
+#[test]
+fn drops_extra_fields() {
+    let code = "import io\nimport pandas as pd\nfor text in ['s,n\\nA,1,\\nB,2,\\n', 's,n\\nA,1,x,y\\nB,2\\n']:\n    frame = pd.read_csv(io.StringIO(text), index_col=False)\n    print(frame['s'].tolist(), frame['n'].tolist(), frame.index.tolist())\nframe = pd.read_csv(io.StringIO('A,1,x\\nB,2\\n'), names=['s', 'n'], index_col=False)\nprint(frame['s'].tolist(), frame['n'].tolist())\n";
+    let output = evaluate(code).expect("runs");
+    let row = "['A', 'B'] [1, 2] [0, 1]\n";
+    assert_eq!(output, format!("{row}{row}['A', 'B'] [1, 2]\n"));
+}
+
 /// As pandas 3.1.2, a quote that never closes is an error, so that no sample goes missing.
 #[test]
 fn refuses_open_quotes() {

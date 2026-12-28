@@ -648,3 +648,18 @@ fn validates_outer_iterators() {
     ).expect("outer protocol checks");
     assert_eq!(output, "create\niter() returned non-iterator\n");
 }
+
+/// As pandas 3.1.2, a quote that never closes is an error, so that no sample goes missing.
+#[test]
+fn refuses_open_quotes() {
+    for (engine, message) in [
+        ("c", "EOF inside string starting at row 1"),
+        ("python", "unexpected end of data"),
+    ] {
+        let code = format!(
+            "import io\nimport pandas as pd\npd.read_csv(io.StringIO('s,n\\nA,\"open\\nB,2\\n'), engine='{engine}')\n"
+        );
+        let error = evaluate(&code).expect_err("the quote stays open");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}

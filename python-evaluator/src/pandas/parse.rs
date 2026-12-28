@@ -129,10 +129,19 @@ fn records(text: &str, options: &Options) -> Vec<(usize, String)> {
             records.push((first_line + 1, record));
         }
     }
+    if quoted {
+        let message = match options.python_engine {
+            true => "unexpected end of data".to_owned(),
+            false => format!(
+                "Error tokenizing data. C error: EOF inside string starting at row {first_line}"
+            ),
+        };
+        return Err(Error::new("ParserError", message));
+    }
     if !pending.is_empty() {
         records.push((first_line + 1, pending));
     }
-    records
+    Ok(records)
 }
 
 /// The fields of a column as read, `None` where a row has no field for it.
@@ -143,7 +152,7 @@ pub(super) type RawColumn = Vec<Option<String>>;
 type Table = (Vec<Value>, Vec<RawColumn>, Option<Vec<String>>);
 
 pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
-    let records = records(text, options);
+    let records = records(text, options)?;
     let mut rows: Vec<(usize, Vec<String>)> = records
         .iter()
         .map(|(line, record)| (*line, fields(record, options)))
@@ -186,7 +195,7 @@ pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
     if let Some(limit) = options.rows {
         rows.truncate(limit);
     }
-    let width = rows
+    let mut width = rows
         .iter()
         .map(|(_, fields)| fields.len())
         .max()

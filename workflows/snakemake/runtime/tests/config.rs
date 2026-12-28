@@ -41,6 +41,32 @@ fn merges_config_values() {
     );
 }
 
+/// Snakemake 9.27 reads a list with YAML's base loader, so sample names keep their zeros.
+#[test]
+fn keeps_listed_text() {
+    let scratch = tempfile::tempdir().expect("a temporary directory");
+    let snakefile = "rule all:\n    output: 'config.txt'\n    shell: \"echo {config[samples]} {config[ages]} > {output}\"\n";
+    std::fs::write(scratch.path().join("Snakefile"), snakefile).expect("writes the Snakefile");
+    let launch = Launch {
+        target: scratch.path().to_path_buf(),
+        params: vec![
+            ("samples".into(), "[001, 1.10, no, '']".into()),
+            ("ages".into(), "{010: 010, b: }".into()),
+        ],
+        scratch: scratch.path().to_path_buf(),
+        simulated: true,
+        ..Launch::default()
+    };
+    let mut driver = snakemake_runtime::driver(&launch).expect("a driver");
+    let mut executor = Simulator::new(scratch.path().join("simulator"));
+    let target = scratch.path().to_string_lossy();
+    let execution = execute(&target, driver.as_mut(), &mut executor);
+    assert!(execution.error.is_none(), "{:?}", execution.error);
+    let command = execution.graph.nodes[0].task.command.join(" ");
+    let expected = "echo 001 1.10 no  {'010': '010', 'b': ''} > config.txt";
+    assert!(command.ends_with(expected), "{command}");
+}
+
 const YTE: &str = r#"__use_yte__: true
 ?if True: null
 ?if False: {unexpected: true}

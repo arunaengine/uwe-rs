@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The uwe Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use python_evaluator::modules::data::{load_yaml, parse_json};
+use python_evaluator::modules::data::{load_yaml, load_yaml_text, parse_json};
 use python_evaluator::{Dict, Error, Interpreter, Key, Value};
 
 use crate::workflow::workflow_error;
@@ -90,27 +90,9 @@ pub fn parse_value(text: &str) -> Value {
         _ => {}
     }
     if text.starts_with(['[', '{'])
-        && let Ok(value) = load_yaml(text)
+        && let Ok(value) = load_yaml_text(text)
     {
-        return stringify(value);
+        return value;
     }
     Value::str(text)
-}
-
-/// Makes every scalar text, as YAML's base loader reads them.
-fn stringify(value: Value) -> Value {
-    match value.plain() {
-        Value::List(items) => Value::list(items.borrow().iter().cloned().map(stringify).collect()),
-        Value::Dict(dict) => {
-            let mut result = Dict::default();
-            for (key, item) in dict.borrow().entries.iter() {
-                let key = Key(Value::str(python_evaluator::format::plain_str(&key.0)));
-                result.entries.insert(key, stringify(item.clone()));
-            }
-            Value::dict(result)
-        }
-        Value::Str(_) => value,
-        Value::None => Value::str(""),
-        other => Value::str(python_evaluator::format::plain_str(other)),
-    }
 }

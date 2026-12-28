@@ -468,6 +468,12 @@ pub fn load_yaml(text: &str) -> Result<Value, Error> {
     Ok(documents.into_iter().next().unwrap_or(Value::None))
 }
 
+/// The first document with every scalar as its text, as PyYAML's base loader reads it.
+pub fn load_yaml_text(text: &str) -> Result<Value, Error> {
+    let documents = load_documents(text, true, |text| Value::str(text))?;
+    Ok(documents.into_iter().next().unwrap_or(Value::None))
+}
+
 struct Collection {
     mapping: bool,
     anchor: usize,
@@ -477,6 +483,11 @@ struct Collection {
 
 /// Reads the documents of a YAML stream; with `first`, only the first one.
 pub fn load_yaml_all(text: &str, first: bool) -> Result<Vec<Value>, Error> {
+    load_documents(text, first, yaml_scalar)
+}
+
+/// The documents with their plain scalars read by `scalar`.
+fn load_documents(text: &str, first: bool, scalar: fn(&str) -> Value) -> Result<Vec<Value>, Error> {
     let mut documents = Vec::new();
     let mut stack: Vec<Collection> = Vec::new();
     let mut anchors: HashMap<usize, Value> = HashMap::new();
@@ -548,7 +559,7 @@ pub fn load_yaml_all(text: &str, first: bool) -> Result<Vec<Value>, Error> {
                         {
                             top.merges.push(top.items.len());
                         }
-                        yaml_scalar(&text)
+                        scalar(&text)
                     }
                     _ => Value::str(text.as_ref()),
                 };

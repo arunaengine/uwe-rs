@@ -173,8 +173,8 @@ pub(crate) fn format(format: &Format) -> Result<Json, String> {
             if *separator != ',' {
                 csv["separator"] = json!(separator.to_string());
             }
-            if let Some(quote) = quote.filter(|quote| *quote != '"') {
-                csv["quote"] = json!(quote.to_string());
+            if *quote != Some('"') {
+                csv["quote"] = json!(quote);
             }
             match header {
                 None => {}

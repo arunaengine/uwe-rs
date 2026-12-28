@@ -106,6 +106,19 @@ fn compiles_paired_splits() {
     assert!(!compiled.full(), "wir gives a lone record without its list");
 }
 
+/// Nextflow reads quotes as text unless the script names a quote character.
+#[test]
+fn compiles_csv_quotes() {
+    for (options, quote) in [("", Some(Json::Null)), ("quote: '\"'", None)] {
+        let script = format!("workflow {{ channel.of('1,2').splitCsv({options}).view() }}");
+        let document = full(&script);
+        let ops = graph(&document, "main")["ops"].as_array().unwrap();
+        let split = ops.iter().find_map(|op| op["kind"].get("split"));
+        let csv = &split.expect("a split")["format"]["csv"];
+        assert_eq!(csv.get("quote").cloned(), quote, "{csv}");
+    }
+}
+
 /// The source text of the bytes that a scope names.
 fn scoped<'a>(script: &'a str, scope: &Json) -> &'a str {
     let start = scope["start"].as_u64().unwrap() as usize;

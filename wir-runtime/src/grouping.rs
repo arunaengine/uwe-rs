@@ -130,7 +130,8 @@ impl Operator for Grouping {
                     self.order.push(name.clone());
                 }
             }
-            if group.size != size {
+            // The size of a group key is the one of its first item, as in Nextflow.
+            if self.spec.size_body.is_some() && group.size != size {
                 return Err(
                     turn.failed(format!("the items of the key {name} give different sizes"))
                 );
@@ -307,6 +308,12 @@ mod tests {
             run(json!({"group_tuple": {}}), &["source"], &keyed).0,
             [json!([key("a", 2), [1, 2]])],
             "a group key sets the size"
+        );
+        let mixed = sources(&[json!([key("a", 2), 1]), json!([key("a", 3), 2])]);
+        assert_eq!(
+            run(json!({"group_tuple": {}}), &["source"], &mixed).0,
+            [json!([key("a", 2), [1, 2]])],
+            "the first size counts"
         );
         let computed =
             json!({"group_tuple": {"size_body": {"language": "groovy", "code": "{ it[1] }"}}});

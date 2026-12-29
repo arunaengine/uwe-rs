@@ -146,6 +146,13 @@ fn reads_files() {
             Value::String("y".into())
         ]))
     );
+    env.files.insert("map.tsv".into(), "a\t1\n".into());
+    assert_eq!(text("read_map(\"map.tsv\")[\"a\"]", &mut env), "1");
+    env.files.insert("wide.tsv".into(), "a\t1\tx\n".into());
+    assert!(matches!(
+        value("read_map(\"wide.tsv\")", &mut env),
+        Err(Error::Failed(_))
+    ));
     assert!(matches!(
         value("read_objects(\"x\")", &mut env),
         Err(Error::Unsupported(_))

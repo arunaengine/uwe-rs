@@ -14,6 +14,7 @@ use crate::engine::Context;
 /// Whether two values are equal: records whatever the order of their keys, numbers by value
 /// across ints and floats, and Files and Directories by their location.
 pub fn equal(left: &Json, right: &Json) -> bool {
+    let (left, right) = (target(left), target(right));
     match (left, right) {
         (Json::Number(a), Json::Number(b)) => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a == b,
@@ -32,6 +33,14 @@ pub fn equal(left: &Json, right: &Json) -> bool {
             _ => false,
         },
         _ => left == right,
+    }
+}
+
+/// What a Nextflow group key stands for, whatever the size of its group; else the value itself.
+fn target(value: &Json) -> &Json {
+    match value.get("class").and_then(Json::as_str) {
+        Some("GroupKey") => value.get("target").unwrap_or(value),
+        _ => value,
     }
 }
 
@@ -64,6 +73,7 @@ pub fn compare(left: &Json, right: &Json) -> Result<Ordering, String> {
 /// the same text.
 pub fn canonical(value: &Json) -> String {
     fn form(value: &Json) -> Json {
+        let value = target(value);
         match value {
             Json::Number(number) => match number.as_f64() {
                 Some(float) if !number.is_i64() && float.fract() == 0.0 && float.abs() < 9.0e15 => {

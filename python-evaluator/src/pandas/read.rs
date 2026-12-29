@@ -322,6 +322,14 @@ pub(super) fn read(
         None | Some(Value::Int(0)) => quote,
         Some(_) => return Err(Error::unsupported("pandas.read_csv quoting mode")),
     };
+    // Names beside `usecols` are those of the chosen columns, not of the first ones.
+    let chosen = names.is_some()
+        && args
+            .keyword("usecols")
+            .is_some_and(|value| !value.is_none());
+    let no_index = !chosen
+        && (args.keyword("index_col"))
+            .is_some_and(|value| matches!(value.plain(), Value::Bool(false)));
     let options = Options {
         separator,
         quote,
@@ -342,6 +350,7 @@ pub(super) fn read(
             .and_then(|value| value.as_int())
             .unwrap_or(0)
             .max(0) as usize,
+        no_index,
     };
     let (columns, mut data, implicit_index) = table(&text, &options)?;
     let usecols = args

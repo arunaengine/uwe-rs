@@ -648,3 +648,33 @@ fn validates_outer_iterators() {
     ).expect("outer protocol checks");
     assert_eq!(output, "create\niter() returned non-iterator\n");
 }
+
+/// As pandas 3.1.2, `index_col=False` drops fields beyond the header instead of taking the
+/// first column as the index.
+#[test]
+fn drops_extra_fields() {
+    let code = "import io\nimport pandas as pd\nfor text in ['s,n\\nA,1,\\nB,2,\\n', 's,n\\nA,1,x,y\\nB,2\\n']:\n    frame = pd.read_csv(io.StringIO(text), index_col=False)\n    print(frame['s'].tolist(), frame['n'].tolist(), frame.index.tolist())\nframe = pd.read_csv(io.StringIO('A,1,x\\nB,2\\n'), names=['s', 'n'], index_col=False)\nprint(frame['s'].tolist(), frame['n'].tolist())\n";
+    let output = evaluate(code).expect("runs");
+    let row = "['A', 'B'] [1, 2] [0, 1]\n";
+    assert_eq!(output, format!("{row}{row}['A', 'B'] [1, 2]\n"));
+    let code = "import io\nimport pandas as pd\npd.read_csv(io.StringIO('s,n\\nA,1\\nB,2,3\\n'), index_col=False)\n";
+    let error = evaluate(code).expect_err("a row wider than the first one");
+    assert!(error.to_string().contains("in line 3, saw 3"), "{error}");
+}
+
+/// As pandas 3.1.2, a quote that never closes is an error, so that no sample goes missing.
+#[test]
+fn refuses_open_quotes() {
+    for (engine, message) in [
+        ("c", "EOF inside string starting at row 1"),
+        ("python", "unexpected end of data"),
+    ] {
+        let code = format!(
+            "import io\nimport pandas as pd\npd.read_csv(io.StringIO('s,n\\nA,\"open\\nB,2\\n'), engine='{engine}')\n"
+        );
+        let error = evaluate(&code).expect_err("the quote stays open");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let code = "import io\nimport pandas as pd\nprint(pd.read_csv(io.StringIO('s,n\\nA,1\\nB,\"open\\n'), nrows=1).values.tolist())\n";
+    assert_eq!(evaluate(code).expect("reads one row"), "[['A', 1]]\n");
+}

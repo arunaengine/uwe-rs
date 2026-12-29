@@ -316,6 +316,10 @@ fn records_command_bindings() {
     let explicit_bool = parsed("tool --verbose true");
     assert_eq!(explicit_bool.inputs[0].kind, Kind::String);
     assert_eq!(explicit_bool.inputs[0].default, Some(json!("true")));
+    // A bool without an option in front of it would vanish from the command.
+    let word = parsed("tool true");
+    assert_eq!(word.inputs[0].kind, Kind::String);
+    assert_eq!(word.inputs[0].default, Some(json!("true")));
     // Redirection right after an interpreter does not get swallowed into base_command.
     let redirected = parsed("python3 > version.txt --version");
     assert_eq!(redirected.base_command, ["python3", "--version"]);

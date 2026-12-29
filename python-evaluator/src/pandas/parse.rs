@@ -30,6 +30,8 @@ pub(super) struct Options {
     pub(super) skip_blank: bool,
     pub(super) rows: Option<usize>,
     pub(super) skip_footer: usize,
+    /// Whether `index_col=False` drops the fields beyond the header.
+    pub(super) no_index: bool,
 }
 
 /// Splits one record into fields.
@@ -71,7 +73,7 @@ fn fields(record: &str, options: &Options) -> Vec<String> {
 
 /// The records of the text: lines, joined where a quoted field holds a line break, without
 /// comments, skipped rows and blank lines.
-fn records(text: &str, options: &Options) -> Vec<(usize, String)> {
+fn records(text: &str, options: &Options) -> Result<Vec<(usize, String)>, Error> {
     let mut records = Vec::new();
     let mut pending = String::new();
     let mut first_line = 0;
@@ -129,10 +131,22 @@ fn records(text: &str, options: &Options) -> Vec<(usize, String)> {
             records.push((first_line + 1, record));
         }
     }
+    // The C parser stops once it has the rows it was asked for.
+    let head = options.header.map_or(0, |row| row + 1);
+    let enough = |rows| records.len() >= head + rows && !options.python_engine;
+    if quoted && !options.rows.is_some_and(enough) {
+        let message = match options.python_engine {
+            true => "unexpected end of data".to_owned(),
+            false => format!(
+                "Error tokenizing data. C error: EOF inside string starting at row {first_line}"
+            ),
+        };
+        return Err(Error::new("ParserError", message));
+    }
     if !pending.is_empty() {
         records.push((first_line + 1, pending));
     }
-    records
+    Ok(records)
 }
 
 /// The fields of a column as read, `None` where a row has no field for it.
@@ -143,7 +157,7 @@ pub(super) type RawColumn = Vec<Option<String>>;
 type Table = (Vec<Value>, Vec<RawColumn>, Option<Vec<String>>);
 
 pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
-    let records = records(text, options);
+    let records = records(text, options)?;
     let mut rows: Vec<(usize, Vec<String>)> = records
         .iter()
         .map(|(line, record)| (*line, fields(record, options)))
@@ -186,7 +200,7 @@ pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
     if let Some(limit) = options.rows {
         rows.truncate(limit);
     }
-    let width = rows
+    let mut width = rows
         .iter()
         .map(|(_, fields)| fields.len())
         .max()
@@ -196,6 +210,14 @@ pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
         (None, Some(header)) => labels_of_header(header),
         (None, None) => (0..width as i64).map(Value::Int).collect(),
     };
+    if options.no_index {
+        // A row wider than the first one stays an error.
+        let first = rows.first().map_or(0, |(_, fields)| fields.len());
+        for (_, fields) in rows.iter_mut().filter(|row| row.1.len() <= first) {
+            fields.truncate(columns.len());
+        }
+        width = width.min(columns.len());
+    }
     // Rows with one field more than the header hold the index in their first field.
     let implicit = header.is_some()
         && options.names.is_none()

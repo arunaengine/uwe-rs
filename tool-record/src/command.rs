@@ -159,9 +159,10 @@ fn inputs(words: &[&str], folder: &Path) -> Vec<Input> {
             _ if !flag(word) => {
                 let (value, kind, hinted) = typed(word, folder);
                 let secret = has_secret(value);
-                let kind = match secret && !hinted {
-                    true => Kind::String,
-                    false => kind,
+                // CWL writes no word for a bool without an option, so `true` stays text.
+                let kind = match (secret && !hinted, kind) {
+                    (true, _) | (false, Kind::Boolean) => Kind::String,
+                    (false, other) => other,
                 };
                 secrets += usize::from(secret);
                 Input {

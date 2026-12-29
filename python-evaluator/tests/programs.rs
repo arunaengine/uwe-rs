@@ -657,6 +657,9 @@ fn drops_extra_fields() {
     let output = evaluate(code).expect("runs");
     let row = "['A', 'B'] [1, 2] [0, 1]\n";
     assert_eq!(output, format!("{row}{row}['A', 'B'] [1, 2]\n"));
+    let code = "import io\nimport pandas as pd\npd.read_csv(io.StringIO('s,n\\nA,1\\nB,2,3\\n'), index_col=False)\n";
+    let error = evaluate(code).expect_err("a row wider than the first one");
+    assert!(error.to_string().contains("in line 3, saw 3"), "{error}");
 }
 
 /// As pandas 3.1.2, a quote that never closes is an error, so that no sample goes missing.
@@ -672,4 +675,6 @@ fn refuses_open_quotes() {
         let error = evaluate(&code).expect_err("the quote stays open");
         assert!(error.to_string().contains(message), "{error}");
     }
+    let code = "import io\nimport pandas as pd\nprint(pd.read_csv(io.StringIO('s,n\\nA,1\\nB,\"open\\n'), nrows=1).values.tolist())\n";
+    assert_eq!(evaluate(code).expect("reads one row"), "[['A', 1]]\n");
 }

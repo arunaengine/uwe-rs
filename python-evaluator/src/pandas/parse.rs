@@ -131,7 +131,10 @@ fn records(text: &str, options: &Options) -> Result<Vec<(usize, String)>, Error>
             records.push((first_line + 1, record));
         }
     }
-    if quoted {
+    // The C parser stops once it has the rows it was asked for.
+    let head = options.header.map_or(0, |row| row + 1);
+    let enough = |rows| records.len() >= head + rows && !options.python_engine;
+    if quoted && !options.rows.is_some_and(enough) {
         let message = match options.python_engine {
             true => "unexpected end of data".to_owned(),
             false => format!(
@@ -208,7 +211,9 @@ pub(super) fn table(text: &str, options: &Options) -> Result<Table, Error> {
         (None, None) => (0..width as i64).map(Value::Int).collect(),
     };
     if options.no_index {
-        for (_, fields) in &mut rows {
+        // A row wider than the first one stays an error.
+        let first = rows.first().map_or(0, |(_, fields)| fields.len());
+        for (_, fields) in rows.iter_mut().filter(|row| row.1.len() <= first) {
             fields.truncate(columns.len());
         }
         width = width.min(columns.len());

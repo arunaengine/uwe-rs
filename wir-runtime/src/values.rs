@@ -73,7 +73,8 @@ pub fn compare(left: &Json, right: &Json) -> Result<Ordering, String> {
 /// the same text.
 pub fn canonical(value: &Json) -> String {
     fn form(value: &Json) -> Json {
-        match target(value) {
+        let value = target(value);
+        match value {
             Json::Number(number) => match number.as_f64() {
                 Some(float) if !number.is_i64() && float.fract() == 0.0 && float.abs() < 9.0e15 => {
                     Json::from(float as i64)
